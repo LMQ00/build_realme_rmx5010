@@ -160,8 +160,24 @@ elif old not in s:
     sys.exit("hmbird.c 找不到 get_hmbird_cpu_util 定义")
 else:
     s = s.replace(old, new, 1)
-    open(p, "w", encoding="utf-8").write(s)
     print("  + get_hmbird_cpu_util 改为 static inline（供调速器同 TU 调用）")
+
+old = """\t\t\tget_hmbird_rq(rq)->srq = &per_cpu(hmbird_sched_rq_stats, cpu);
+\t\t\tget_hmbird_rq(rq)->srq->sched_ravg_window_ptr = &hmbird_sched_ravg_window;"""
+new = old + """
+\t\t\tget_hmbird_rq(rq)->prev_runnable_sum_fixed =
+\t\t\t\t&get_hmbird_rq(rq)->srq->prev_runnable_sum;
+\t\t\tget_hmbird_rq(rq)->prev_window_size =
+\t\t\t\t&get_hmbird_rq(rq)->srq->prev_window_size;"""
+if "get_hmbird_rq(rq)->prev_runnable_sum_fixed =" in s:
+    print("  - hmbird_rq util 指针已初始化，跳过")
+elif old not in s:
+    sys.exit("hmbird.c 找不到 hmbird_rq 初始化片段")
+else:
+    s = s.replace(old, new, 1)
+    print("  + hmbird_rq 初始化 prev_runnable_sum_fixed / prev_window_size")
+
+open(p, "w", encoding="utf-8").write(s)
 PY2
 
 python3 - "$COMMON/kernel/sched/hmbird/hmbird_util_track.c" <<'PY'

@@ -89,9 +89,13 @@ struct cpufreq_governor cpufreq_scx_gov;
 static unsigned int hmbird_gov_perf(int cpu)
 {
 	unsigned int perf = 0;
-	u64 util;
+	u64 util = 0;
 
-	util = get_hmbird_cpu_util(cpu);
+	if (slim_walt_ctrl)
+		slim_get_cpu_util(cpu, &util);
+	else
+		util = get_hmbird_cpu_util(cpu);
+
 	if (util > MAX_PERF_VAL)
 		util = MAX_PERF_VAL;
 	perf = (unsigned int)util;
@@ -798,7 +802,9 @@ static int hmbird_gov_start(struct cpufreq_policy *policy)
 	struct hmbird_gov_policy *hg_policy = policy->governor_data;
 	unsigned int cpu, cluster_id;
 
-	hg_policy->next_freq = 0;
+	/* Do not let ->limits() resolve a zero target to policy->min. */
+	hg_policy->next_raw_freq = policy->cur ? policy->cur : policy->cpuinfo.max_freq;
+	hg_policy->next_freq = hg_policy->next_raw_freq;
 
 	for_each_cpu(cpu, policy->cpus) {
 		struct hmbird_gov_cpu *hg_cpu = &per_cpu(hmbird_gov_cpu, cpu);
@@ -893,6 +899,17 @@ void hmbird_freqgov_select(void)
 {
 	int cpu;
 	struct cpufreq_policy *policy;
+
+	/*
+	 * The governor is fed by the WALT window rollover.  The stock
+	 * userspace only opens the WALT window when it writes
+	 * /proc/hmbird_sched/slim_walt_ctrl; do it here as well so that
+	 * selecting the governor alone is sufficient.
+	 */
+	if (!slim_walt_ctrl) {
+		WRITE_ONCE(slim_walt_ctrl, 1);
+		slim_walt_enable(1);
+	}
 
 	for_each_present_cpu(cpu) {
 		policy = cpufreq_cpu_get(cpu);
