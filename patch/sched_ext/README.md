@@ -165,7 +165,9 @@ docker run --rm -v <tree>:/work -w /work rmx-kbuild:clang18 bash -lc '
 - `true`：应用本目录、跳过 Ace 6，构建后检查 `ext_sched_class`/
   `bpf_sched_ext_ops`/`scx_pre_fork`，ABI precheck 以告警（continue-on-error）
   方式运行，然后编译并上传 `hmbird_II_module_<device>`
-  （`oplus_bsp_sched_ext.ko`）；
+  （`oplus_bsp_sched_ext.ko`）；该路径不启用 in-tree hmbird，LZ4KDS
+  步骤里的 `LZ4KDS_HMBIRD_SELECT_GUARD` 检查会跳过（guard 是 Ace 6
+  hmbird 的选择保护，此路径不使用 in-tree hmbird）；
 - `false`：保持原来的 Ace 6 路径不变。
 
 ## 风险（必读）

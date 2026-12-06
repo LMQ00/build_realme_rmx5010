@@ -92,7 +92,8 @@ python3 tools/dtbo/patch_hmbird_dtbo.py \
 ```
 
 - 只改 `oplus,project-id = 0x6018` 的 entry（本机为 entry 1 与 4）。
-- 每个目标 entry 追加 `fragment@154`：`target = <&soc>`，同时写入
+- 每个目标 entry 追加 `fragment@154`：`target = <0xffffffff>`（由
+  `__fixups__/soc` 指回 `&soc`），同时写入
   `oplus,hmbird/version_type/type = HMBIRD_OGKI` 与
   `oplus,hmbird/config_type/type = HMBIRD_EXT`；`--config-type ""` 可只写前者。
 - 其余 entry 逐字节不变；原 `dtbo.img` 不动；重复运行幂等。

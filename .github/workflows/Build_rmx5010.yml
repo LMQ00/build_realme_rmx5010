@@ -746,7 +746,13 @@ jobs:
           echo "=============================================="
           echo " 改动核对"
           echo "=============================================="
-          grep -n 'LZ4KDS_HMBIRD_SELECT_GUARD' kernel/sched/hmbird/hmbird.c
+          if [ "${ENABLE_HMBIRD_EXT}" = "true" ]; then
+            # 该路径不启用 in-tree hmbird（Ace 6），guard 由 fengchi 脚本注入；
+            # 跳过检查并说明 LZ4KDS 的 hmbird select 保护在此路径不生效。
+            echo "sched_ext path: LZ4KDS_HMBIRD_SELECT_GUARD not applied (in-tree hmbird disabled)"
+          else
+            grep -n 'LZ4KDS_HMBIRD_SELECT_GUARD' kernel/sched/hmbird/hmbird.c
+          fi
           grep -n 'CRYPTO_LZ4K' arch/arm64/configs/gki_defconfig
       - name: 🔧 Set gki_defconfig (设置编译配置) 
         run: |

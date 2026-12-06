@@ -8,7 +8,8 @@
 - `/soc/oplus,hmbird/config_type { type = "HMBIRD_EXT"; }`
   —— 6.12 sched_ext + `hmbird_II` 模块的启用开关。
 
-两个节点默认都注入，写在同一个 `target = <&soc>` 的 fragment 里，追加在
+两个节点默认都注入，写在同一个 `target = <0xffffffff>`（`__fixups__/soc`
+指回 `&soc`）的 fragment 里，追加在
 最高 `fragment@N` 之后，现有结构偏移不变。也可以只注入其中一个：
 
 ```bash
