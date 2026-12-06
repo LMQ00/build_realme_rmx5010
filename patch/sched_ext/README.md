@@ -55,7 +55,11 @@ patch/sched_ext/
     fix_prev_slice/task_switch_finish/restore_flags/switching_to_scx），
     供 hmbird_II 模块注册；
   - `update_curr_common()`、`update_other_load_avgs()`、`task_allowed_on_cpu()`
-    等 6.12 辅助函数按 6.6 能力补齐。
+    等 6.12 辅助函数按 6.6 能力补齐；
+  - verifier 补 `KF_RCU_PROTECTED`：`mark_stack_slots_iter()` 按是否在 RCU
+    临界区把 iterator 栈槽标成 `MEM_RCU`/`PTR_UNTRUSTED`，
+    `bpf_iter_scx_dsq_next()` 据此把返回的 task 指针标成 `MEM_RCU`，
+    避免在 RCU 临界区外持有/解引用 DSQ 里的 task。
 
 ### 与 6.12 的刻意差异
 
@@ -81,7 +85,7 @@ Kbuild 编成 `oplus_bsp_sched_ext.ko`：
   和 `BPF_PROG_TYPE_TRACING`）；
 - 频率调速器：`hmbird_II_freqgov.c`（`hmbird_freqgov` 与 sysfs
   `scaling_governor`）；
-- 控制面：`/proc/hmbird_II/*`、`/proc/hmbird_Camera`、CameraScene、
+- 控制面：`/proc/sys/hmbird_II/*`、`/proc/sys/hmbird_Camera`、CameraScene、
   critical task monitor、shadow tick、minidump/dfx；
 - DT 判定：`/soc/oplus,hmbird/config_type` 的 `type` 必须为 `HMBIRD_EXT`。
 
@@ -98,6 +102,10 @@ Kbuild 编成 `oplus_bsp_sched_ext.ko`：
   `hb_tracing_mark_write()` 用 `trace_printk` 兜底；
 - `set_ttwu_callback()` 改为 `symbol_get()` 运行时解析，模块不再对
   `oplus_bsp_waker_identify.ko` 产生链接依赖；
+- Kbuild 显式加 `-DCONFIG_OPLUS_SYSTEM_KERNEL_QCOM`：模块用这个配置区分
+  QCOM/MTK，`move_entity()` 的 RT↔ext 切换处理和
+  `android_vh_scx_restore_flags` 注册都在 QCOM 分支里；RMX5010 是 QCOM，
+  不定义会把这些逻辑整段编掉；
 - proc handler 的 `const struct ctl_table *` 按 6.6 改为 `struct ctl_table *`。
 
 ## 编译验证（Docker，完整 6.6.118 源码树）
@@ -136,7 +144,10 @@ docker run --rm -v <tree>:/work -w /work rmx-kbuild:clang18 bash -lc '
   产出 `out/drivers/oplus/sched_ext/oplus_bsp_sched_ext.ko`，并在 `vmlinux`
   存在时完成模块 BTF 生成；
 - `llvm-nm` 可确认模块里含 `hb_bpf_*`、`hmbird_II_init`、
-  `hmbird_freqgov_init` 等符号。
+  `hmbird_freqgov_init` 等符号；模块未定义符号里有
+  `__tracepoint_android_vh_scx_restore_flags`，说明
+  `CONFIG_OPLUS_SYSTEM_KERNEL_QCOM` 分支（RT↔ext 切换）确实编进来了；
+- `kernel/bpf/verifier.o` 在补 `KF_RCU_PROTECTED` 后单独重编通过。
 
 踩到并修掉的两个真实 modpost 缺口（都已进 `sched_ext_core.patch`）：
 
@@ -189,7 +200,7 @@ docker run --rm -v <tree>:/work -w /work rmx-kbuild:clang18 bash -lc '
    critical task monitor 的 waker/wakee 计数关闭。频率调速器、CameraScene、
    `/proc/hmbird_II`、DSQ/kfunc 主体不受影响。
 4. **未验证运行期**：本仓库不刷机。调度切换、提频、sysctl、CameraScene
-   等行为仍需真机验证；`/proc/hmbird_II` 出现且 `dmesg` 无
+   等行为仍需真机验证；`/proc/sys/hmbird_II` 出现且 `dmesg` 无
    `hmbird_prepare_and_check failed` 只能说明初始化路径走通。
 5. **DTBO**：必须注入 `config_type=HMBIRD_EXT`（见
    `tools/dtbo/README.md`），否则模块 `hmbird_common_init()` 直接返回

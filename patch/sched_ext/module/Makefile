@@ -28,3 +28,5 @@ ccflags-y += -I$(srctree)/drivers/oplus/sched_ext/hmbird_CameraScene
 # conflicting type/enum names. Skip the in-tree hmbird headers for this
 # translation unit; the module only needs the sched_ext core interfaces.
 ccflags-y += -DOPLUS_BSP_SCHED_EXT_KO
+# RMX5010 is QCOM; the module gates RT<->ext move_entity handling on this.
+ccflags-y += -DCONFIG_OPLUS_SYSTEM_KERNEL_QCOM

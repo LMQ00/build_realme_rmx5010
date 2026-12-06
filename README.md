@@ -105,7 +105,7 @@ python3 tools/dtbo/patch_hmbird_dtbo.py \
 - `dtc` 可解析；entry 1/4 各含 1 个 `HMBIRD_OGKI` 与 1 个
   `HMBIRD_EXT`；`__fixups__/soc` 含 `/fragment@154:target:0`。
 - 用 `vendor_boot.img` 里的 Sun 基 DTB + `fdtoverlay` 叠加单 fragment 后，`/soc/oplus,hmbird/version_type` 存在。
-- 当前产物：`/storage/emulated/0/Download/111/dtbo_hmbird.img`，sha256 `ac0f0ad2a8b9f3d7b38e2ef4a91a449e333932270a1d955d27e7ef87f74efa65`。
+- 当前产物：`/storage/emulated/0/Download/111/dtbo_hmbird_ext.img`，sha256 `ca24cbf5294f549fdd4bb78970713f1710b08dbc2e6d388bd353ee43080aaaab`（dtc 1.7.2）。
 
 ## 手动刷入（用户自行操作，本仓库不执行）
 
