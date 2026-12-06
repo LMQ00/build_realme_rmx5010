@@ -14,6 +14,8 @@
 
 - LZ4K / LZ4KD in-tree 压缩 + HybridSwap zram 驱动 + KSU 侧载模块 + RMX5010 原厂 CRC 预检
 - Ace 6 完美风驰 SCX（Numbersf/SCHED_PATCH `fengchi_oneplus_ace_6.patch`）
+- 一加 15 hmbird_II 频率调速器回移（`hmbird` / `scx` governor，见 `patch/oneplus15/`）
+- 一加 15 hmbird_II 调度侧回移（CameraScene、critical task monitor、HEAVY/TOP_TASK/CAMERA 提频触发，见 `patch/oneplus15sched/`）
 - DTBO 注入 `oplus,hmbird/version_type = HMBIRD_OGKI`（仅 0x6018 的两个 overlay）
 - 可选 BakaSU、SUSFS、BBG、ADIOS、Re-Kernel、Droidspaces；输出 AnyKernel3 与 LZ4KDS 模块
 - 源码固定到 `2a4726b11594dd57d0779d2685fad5c81e5ed553`，避免分支漂移破坏移植锚点
@@ -24,6 +26,8 @@
 .github/workflows/Build_rmx5010.yml   # 单机型构建工作流
 patch/lz4kds/                          # LZ4KDS 实现（intree/driver/module/abi/scripts）
 patch/fengchi/                         # Ace 6 风驰补丁、提取文件、apply 脚本
+patch/oneplus15/                       # 一加 15 hmbird_II 频率调速器（6.6.118 回移）
+patch/oneplus15sched/                  # 一加 15 hmbird_II 调度侧（CameraScene / critical task / boost）
 patch/Fix_Screen_Flickering.patch      # 6.6.118 屏幕闪烁修复
 patch/adios_ioscheduler_6.6.patch      # 可选 ADIOS
 tools/dtbo/patch_hmbird_dtbo.py        # DTBO 注入工具（本地）
@@ -65,6 +69,44 @@ tools/dtbo/patch_hmbird_dtbo.py        # DTBO 注入工具（本地）
 - `tick-sched.c` 只在缺入口时补 shadow tick / nohz handler（本基线已有，则跳过）。
 - `hmbird.c` 给 `select_task_rq_hmbird()` 加 `LZ4KDS_HMBIRD_SELECT_GUARD`：结果不在 `task_cpu_possible_mask(p) ∩ cpu_active_mask` 时收敛。
 - 不自带 `FORCE_OGKI`，版本由 DTBO 提供。
+
+## 一加 15 hmbird_II 频率调速器
+
+一加 15 的 hmbird 是 6.12 的 out-of-tree 模块 + 用户态 BPF 调度器，策略在
+`libhmbirdm.so` 的 BPF 对象里，6.6.118 没有对应 ABI。本仓库先回移其中
+可由一加 15 内核源码确定、且与 6.6 in-tree hmbird 兼容的部分：频率调速器。
+
+`patch/oneplus15/apply_oneplus15_hmbird.sh` 在 Ace 6 之后执行：
+
+- 新增 `kernel/sched/hmbird/hmbird_freqgov.c`，把 OnePlus 15
+  `hmbird_II_freqgov.c` 的 `target_loads`/`mul_tl`/soft freq/fast switch
+  算法接到 6.6 hmbird 的 WALT `get_hmbird_cpu_util()`。
+- 注册 `hmbird` governor，并注册原厂用户态使用的 `scx` 兼容别名。
+- `scx_enable=1` 或 `scx_gov_ctrl=1` 时切到 `scx`，写 0 时恢复原 governor。
+- WALT 窗口翻转从“只对 CPU0 触发一次”改为逐 CPU 触发，各 cluster 用
+  自己的 util 更新频率。
+
+## 一加 15 hmbird_II 调度侧
+
+`patch/oneplus15sched/apply_oneplus15_sched.sh` 在频率调速器之后执行，
+回移 6.12 模块里不依赖 sched_ext/BPF ABI 的调度侧控制面：
+
+- `hmbird_CameraScene`：相机 pipeline 延迟状态机，`/proc/sys/hmbird_Camera/`。
+- `hmbird_II_critical_task_monitor`：按 tgid + 线程名/pid 监视关键任务，
+  给最活跃候选打 hmbird deadline `sched_prop`，`/proc/sys/hmbird_II/critical_task`。
+- 频率调速器的 `HMBIRD_CPUFREQ_HEAVY/TOP_TASK/CAMREA_BOOST` 提升分支：
+  6.12 由用户态 BPF 调 `hb_bpf_cpuperf_set()` 触发；6.6 改由窗口翻转时的
+  C 状态判定触发（critical task 的 deadline `sched_prop`、`top-app`/`ss-top`
+  cgroup 内正在运行的 top 任务、CameraScene 延迟状态），
+  `/proc/sys/hmbird_II/heavy_boost` 控制。默认 type=0（关闭）。
+
+未回移：6.12 sched_ext/BPF ABI 本身（`sched_ext_ops`、`rq->scx`、
+`scx_bpf_*` kfuncs、struct_ops link、`ext_sched_class`）、一加 15 用户态
+`libhmbirdm.so` 里的 `hmbird_II_ops`/`CameraScene_ops` BPF 策略，
+以及 `hb_bpf_*` kfuncs。6.6.118 的 in-tree hmbird 是 OPPO 的 sched_ext
+C 分叉，BPF 前端已被 C 策略取代；把这层补回来需要移植 6.12
+`kernel/sched/ext.c` 与 BPF struct_ops/kfunc 基础设施，属于独立的大工程，
+不在本目录范围。详细差异、接口与验证方式见 `patch/oneplus15sched/README.md`。
 
 ## DTBO：HMBIRD_OGKI
 
