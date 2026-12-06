@@ -116,6 +116,8 @@ clang 18 对齐）：
 
 ```bash
 docker build -t rmx-kbuild:clang18 patch/sched_ext/docker
+# 该 Dockerfile 已实测可构建（Ubuntu 24.04 + clang 18.1.3，apt 用 HTTP 镜像，
+# 先装 ca-certificates 再使用；本地镜像名 rmx-kbuild:verify 验证过模块构建）
 
 # 完整源码：cctv18 6.6.118，commit 2a4726b115（CI 用的同一归档）
 bash patch/sched_ext/apply_sched_ext.sh <tree>
