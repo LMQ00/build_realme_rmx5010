@@ -3814,14 +3814,19 @@ static const struct kset_uevent_ops scx_uevent_ops = {
  * Used by sched_fork() and __setscheduler_prio() to pick the matching
  * sched_class. dl/rt are already handled.
  */
+/* Mirror of 6.12 __setscheduler_class(): must be able to return SCX. */
 static const struct sched_class *scx_setscheduler_class(struct task_struct *p)
 {
 	if (p->sched_class == &stop_sched_class)
 		return &stop_sched_class;
 	if (dl_prio(p->prio))
 		return &dl_sched_class;
+	if (scx_vendor_should_pick(p, p->prio))
+		return &ext_sched_class;
 	if (rt_prio(p->prio))
 		return &rt_sched_class;
+	if (task_should_scx(p->policy))
+		return &ext_sched_class;
 	return &fair_sched_class;
 }
 

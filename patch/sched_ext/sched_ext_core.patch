@@ -251,7 +251,7 @@ index 5678a9dd..11864b84 100644
  #include <net/tcp.h>
  BPF_STRUCT_OPS_TYPE(tcp_congestion_ops)
 diff --git a/kernel/fork.c b/kernel/fork.c
-index 6702b599..7661bda9 100755
+index 6702b599..3f3e31ec 100755
 --- a/kernel/fork.c
 +++ b/kernel/fork.c
 @@ -1006,6 +1006,7 @@ void __put_task_struct(struct task_struct *tsk)
@@ -281,6 +281,16 @@ index 6702b599..7661bda9 100755
  	sched_core_free(p);
  	spin_unlock(&current->sighand->siglock);
  	write_unlock_irq(&tasklist_lock);
+@@ -2850,6 +2854,9 @@ __latent_entropy struct task_struct *copy_process(
+ bad_fork_hmbird_cancel_fork:
+ 	hmbird_cancel_fork(p);
+ #endif
++#ifdef CONFIG_SCHED_CLASS_EXT
++	sched_cancel_fork(p);
++#endif
+ bad_fork_cleanup_policy:
+ 	lockdep_free_task(p);
+ #ifdef CONFIG_NUMA
 diff --git a/kernel/sched/Makefile b/kernel/sched/Makefile
 index ff1738ce..bcb00dce 100644
 --- a/kernel/sched/Makefile
@@ -292,7 +302,7 @@ index ff1738ce..bcb00dce 100644
 +obj-$(CONFIG_SCHED_CLASS_EXT) += ext.o
  obj-$(CONFIG_ANDROID_VENDOR_HOOKS) += vendor_hooks.o
 diff --git a/kernel/sched/core.c b/kernel/sched/core.c
-index d0a580c7..0224f2e0 100755
+index d0a580c7..9335619e 100755
 --- a/kernel/sched/core.c
 +++ b/kernel/sched/core.c
 @@ -192,6 +192,10 @@ static inline int __task_prio(const struct task_struct *p)
@@ -378,7 +388,17 @@ index d0a580c7..0224f2e0 100755
  #ifdef CONFIG_PREEMPT_NOTIFIERS
  	INIT_HLIST_HEAD(&p->preempt_notifiers);
  #endif
-@@ -4985,7 +5016,14 @@ int sched_fork(unsigned long clone_flags, struct task_struct *p)
+@@ -4937,6 +4968,9 @@ int sched_fork(unsigned long clone_flags, struct task_struct *p)
+ #ifdef CONFIG_HMBIRD_SCHED
+ 	int ret;
+ #endif
++#ifdef CONFIG_SCHED_CLASS_EXT
++	bool pre_forked = false;
++#endif
+ 
+ 	trace_android_rvh_sched_fork(p);
+ 
+@@ -4985,7 +5019,20 @@ int sched_fork(unsigned long clone_flags, struct task_struct *p)
  	if (dl_prio(p->prio)) {
  		ret = -EAGAIN;
  		goto out_cancel;
@@ -386,7 +406,13 @@ index d0a580c7..0224f2e0 100755
 +	}
 +#ifdef CONFIG_SCHED_CLASS_EXT
 +	scx_pre_fork(p);
-+	if (scx_should_pick_class(p, p->prio)) {
++	pre_forked = true;
++#endif
++#ifdef CONFIG_SCHED_CLASS_EXT
++	if (rt_prio(p->prio) && !scx_vendor_should_pick(p, p->prio)) {
++		p->sched_class = &rt_sched_class;
++	} else if (task_should_scx(p->policy) ||
++		   scx_vendor_should_pick(p, p->prio)) {
 +		p->sched_class = &ext_sched_class;
 +	} else
 +#endif
@@ -394,12 +420,13 @@ index d0a580c7..0224f2e0 100755
  		p->sched_class = &hmbird_sched_class;
  	} else if (rt_prio(p->prio)) {
  		p->sched_class = &rt_sched_class;
-@@ -5021,11 +5059,14 @@ int sched_fork(unsigned long clone_flags, struct task_struct *p)
+@@ -5021,11 +5068,15 @@ int sched_fork(unsigned long clone_flags, struct task_struct *p)
  #ifdef CONFIG_HMBIRD_SCHED
  out_cancel:
  	hmbird_cancel_fork(p);
 +#ifdef CONFIG_SCHED_CLASS_EXT
-+	scx_cancel_fork(p);
++	if (pre_forked)
++		scx_cancel_fork(p);
 +#endif
  	return ret;
  #endif
@@ -410,7 +437,7 @@ index d0a580c7..0224f2e0 100755
  {
  	unsigned long flags;
  
-@@ -5055,6 +5096,18 @@ void sched_cgroup_fork(struct task_struct *p, struct kernel_clone_args *kargs)
+@@ -5055,6 +5106,18 @@ void sched_cgroup_fork(struct task_struct *p, struct kernel_clone_args *kargs)
  #ifdef CONFIG_HMBIRD_SCHED
  	hmbird_fork(p);
  #endif
@@ -429,7 +456,7 @@ index d0a580c7..0224f2e0 100755
  }
  
  void sched_post_fork(struct task_struct *p)
-@@ -5063,7 +5116,45 @@ void sched_post_fork(struct task_struct *p)
+@@ -5063,7 +5126,45 @@ void sched_post_fork(struct task_struct *p)
  #ifdef CONFIG_HMBIRD_SCHED
  	hmbird_post_fork(p);
  #endif
@@ -475,7 +502,7 @@ index d0a580c7..0224f2e0 100755
  
  unsigned long to_ratio(u64 period, u64 runtime)
  {
-@@ -5921,6 +6012,9 @@ void scheduler_tick(void)
+@@ -5921,6 +6022,9 @@ void scheduler_tick(void)
  	calc_global_load_tick(rq);
  	sched_core_tick(rq);
  	task_tick_mm_cid(rq, curr);
@@ -485,7 +512,7 @@ index d0a580c7..0224f2e0 100755
  
  	rq_unlock(rq, &rf);
  
-@@ -5937,7 +6031,9 @@ void scheduler_tick(void)
+@@ -5937,7 +6041,9 @@ void scheduler_tick(void)
  
  #ifdef CONFIG_SMP
  #ifdef CONFIG_HMBIRD_SCHED
@@ -496,7 +523,7 @@ index d0a580c7..0224f2e0 100755
  #endif
  		rq->idle_balance = idle_cpu(cpu);
  		trigger_load_balance(rq);
-@@ -6275,6 +6371,10 @@ __pick_next_task(struct rq *rq, struct task_struct *prev, struct rq_flags *rf)
+@@ -6275,6 +6381,10 @@ __pick_next_task(struct rq *rq, struct task_struct *prev, struct rq_flags *rf)
  #ifdef CONFIG_HMBIRD_SCHED
  	if (hmbird_enabled())
  		goto restart;
@@ -507,17 +534,16 @@ index d0a580c7..0224f2e0 100755
  #endif
  	/*
  	 * Optimization: we know that if all tasks are in the fair class we can
-@@ -7332,6 +7432,24 @@ int default_wake_function(wait_queue_entry_t *curr, unsigned mode, int wake_flag
+@@ -7332,6 +7442,23 @@ int default_wake_function(wait_queue_entry_t *curr, unsigned mode, int wake_flag
  }
  EXPORT_SYMBOL(default_wake_function);
  
 +#ifdef CONFIG_SCHED_CLASS_EXT
 +/*
-+ * Decides whether @p should be put on the sched_ext class. Besides
-+ * %SCHED_EXT policy, vendor modules can force tasks onto SCX through the
-+ * android_vh_task_should_scx hook.
++ * Vendor modules can force tasks onto SCX through the
++ * android_vh_task_should_scx hook (hmbird_II uses this for prio > 10).
 + */
-+bool scx_should_pick_class(struct task_struct *p, int prio)
++bool scx_vendor_should_pick(struct task_struct *p, int prio)
 +{
 +	int should_scx = 0;
 +
@@ -525,25 +551,33 @@ index d0a580c7..0224f2e0 100755
 +		return false;
 +
 +	trace_android_vh_task_should_scx(&should_scx, p->policy, prio);
-+	return task_should_scx(p->policy) || should_scx;
++	return should_scx;
 +}
 +#endif
 +
  static void __setscheduler_prio(struct task_struct *p, int prio)
  {
  #ifdef CONFIG_HMBIRD_SCHED
-@@ -7339,6 +7457,10 @@ static void __setscheduler_prio(struct task_struct *p, int prio)
- 
- 	if (p->sched_class == &stop_sched_class)
+@@ -7341,10 +7468,18 @@ static void __setscheduler_prio(struct task_struct *p, int prio)
  		;
-+#ifdef CONFIG_SCHED_CLASS_EXT
-+	else if (scx_should_pick_class(p, prio))
-+		p->sched_class = &ext_sched_class;
-+#endif
  	else if (dl_prio(prio))
  		p->sched_class = &dl_sched_class;
++#ifdef CONFIG_SCHED_CLASS_EXT
++	else if (scx_vendor_should_pick(p, prio))
++		p->sched_class = &ext_sched_class;
++#endif
  	else if (rt_prio(prio) && on_hmbird)
-@@ -8077,6 +8199,11 @@ static int __sched_setscheduler(struct task_struct *p,
+ 		p->sched_class = &hmbird_sched_class;
+ 	else if (rt_prio(prio))
+ 		p->sched_class = &rt_sched_class;
++#ifdef CONFIG_SCHED_CLASS_EXT
++	else if (task_should_scx(p->policy))
++		p->sched_class = &ext_sched_class;
++#endif
+ 	else if (on_hmbird)
+ 		p->sched_class = &hmbird_sched_class;
+ 	else
+@@ -8077,6 +8212,11 @@ static int __sched_setscheduler(struct task_struct *p,
  	retval = hmbird_check_setscheduler(p, policy);
  	if (retval)
  		goto unlock;
@@ -555,7 +589,7 @@ index d0a580c7..0224f2e0 100755
  #endif
  	/*
  	 * If not changing anything there's no need to proceed further,
-@@ -8169,6 +8296,8 @@ static int __sched_setscheduler(struct task_struct *p,
+@@ -8169,6 +8309,8 @@ static int __sched_setscheduler(struct task_struct *p,
  			queue_flags &= ~DEQUEUE_MOVE;
  	}
  
@@ -564,7 +598,7 @@ index d0a580c7..0224f2e0 100755
  	queued = task_on_rq_queued(p);
  	running = task_current(rq, p);
  	if (queued)
-@@ -8176,11 +8305,11 @@ static int __sched_setscheduler(struct task_struct *p,
+@@ -8176,11 +8318,11 @@ static int __sched_setscheduler(struct task_struct *p,
  	if (running)
  		put_prev_task(rq, p);
  
@@ -578,7 +612,7 @@ index d0a580c7..0224f2e0 100755
  		trace_android_rvh_setscheduler(p);
  	}
  	__setscheduler_uclamp(p, attr);
-@@ -9581,6 +9710,9 @@ void sched_show_task(struct task_struct *p)
+@@ -9581,6 +9723,9 @@ void sched_show_task(struct task_struct *p)
  
  	print_worker_info(KERN_INFO, p);
  	print_stop_info(KERN_INFO, p);
@@ -588,7 +622,7 @@ index d0a580c7..0224f2e0 100755
  	trace_android_vh_sched_show_task(p);
  	show_stack(p, NULL, KERN_INFO);
  	put_task_stack(p);
-@@ -10124,6 +10256,10 @@ int sched_cpu_activate(unsigned int cpu)
+@@ -10124,6 +10269,10 @@ int sched_cpu_activate(unsigned int cpu)
  		cpuset_cpu_active();
  	}
  
@@ -599,7 +633,7 @@ index d0a580c7..0224f2e0 100755
  	/*
  	 * Put the rq online, if not already. This happens:
  	 *
-@@ -10173,6 +10309,10 @@ int sched_cpu_deactivate(unsigned int cpu)
+@@ -10173,6 +10322,10 @@ int sched_cpu_deactivate(unsigned int cpu)
  
  	sched_set_rq_offline(rq, cpu);
  
@@ -610,7 +644,7 @@ index d0a580c7..0224f2e0 100755
  	/*
  	 * When going down, decrement the number of cores with SMT present.
  	 */
-@@ -10370,7 +10510,12 @@ void __init sched_init(void)
+@@ -10370,7 +10523,12 @@ void __init sched_init(void)
  	WARN_ON_ONCE(!sched_class_above(&rt_sched_class, &fair_sched_class));
  	WARN_ON_ONCE(!sched_class_above(&fair_sched_class, &idle_sched_class));
  	WARN_ON_ONCE(!sched_class_above(&fair_sched_class, &hmbird_sched_class));
@@ -623,7 +657,7 @@ index d0a580c7..0224f2e0 100755
  #else
  	BUG_ON(&idle_sched_class != &fair_sched_class + 1 ||
  	       &fair_sched_class != &rt_sched_class + 1 ||
-@@ -10551,6 +10696,9 @@ void __init sched_init(void)
+@@ -10551,6 +10709,9 @@ void __init sched_init(void)
  	init_sched_fair_class();
  #ifdef CONFIG_HMBIRD_SCHED
  	init_sched_hmbird_class();
@@ -705,7 +739,7 @@ index d0d84dde..a35b335f 100755
  }
  
 diff --git a/kernel/sched/hmbird/hmbird.c b/kernel/sched/hmbird/hmbird.c
-index f47f7907..1a801b6d 100755
+index f47f7907..9dc00ca9 100755
 --- a/kernel/sched/hmbird/hmbird.c
 +++ b/kernel/sched/hmbird/hmbird.c
 @@ -42,18 +42,6 @@ static inline struct task_group *css_tg(struct cgroup_subsys_state *css)
@@ -727,19 +761,27 @@ index f47f7907..1a801b6d 100755
  
  /*
   * hmbird_entity->ops_state
-@@ -3463,6 +3451,10 @@ static void __setscheduler_prio(struct task_struct *p, int prio)
- 	if (p->sched_class == &stop_sched_class) {
- 		p->prio = prio;
+@@ -3465,10 +3453,18 @@ static void __setscheduler_prio(struct task_struct *p, int prio)
  		return;
-+#ifdef CONFIG_SCHED_CLASS_EXT
-+	} else if (scx_should_pick_class(p, prio)) {
-+		p->sched_class = &ext_sched_class;
-+#endif
  	} else if (dl_prio(prio))
  		p->sched_class = &dl_sched_class;
++#ifdef CONFIG_SCHED_CLASS_EXT
++	else if (scx_vendor_should_pick(p, prio))
++		p->sched_class = &ext_sched_class;
++#endif
  	else if (on_hmbird && rt_prio(prio))
+ 		p->sched_class = &hmbird_sched_class;
+ 	else if (rt_prio(prio))
+ 		p->sched_class = &rt_sched_class;
++#ifdef CONFIG_SCHED_CLASS_EXT
++	else if (task_should_scx(p->policy))
++		p->sched_class = &ext_sched_class;
++#endif
+ 	else if (on_hmbird)
+ 		p->sched_class = &hmbird_sched_class;
+ 	else
 diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
-index fa891df6..6c930b5a 100755
+index fa891df6..2c640dca 100755
 --- a/kernel/sched/sched.h
 +++ b/kernel/sched/sched.h
 @@ -46,6 +46,7 @@
@@ -841,7 +883,7 @@ index fa891df6..6c930b5a 100755
 +#ifdef CONFIG_SCHED_CLASS_EXT
 +extern const struct sched_class ext_sched_class;
 +
-+bool scx_should_pick_class(struct task_struct *p, int prio);
++bool scx_vendor_should_pick(struct task_struct *p, int prio);
 +
 +DECLARE_STATIC_KEY_FALSE(__scx_ops_enabled);	/* SCX BPF scheduler loaded */
 +DECLARE_STATIC_KEY_FALSE(__scx_switched_all);	/* all fair class tasks on SCX */
