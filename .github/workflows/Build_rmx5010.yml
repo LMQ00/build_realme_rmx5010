@@ -914,11 +914,23 @@ jobs:
           done
 
       - name: 🧪 ABI precheck (刷机前 ABI 预检)
+        if: ${{ env.ENABLE_HMBIRD_EXT != 'true' }}
         run: |
           set -euo pipefail
           cd kernel_workspace/common
           # 把本次构建导出的 CRC 与设备原厂 KO 记录的 CRC 逐条比对。
           # 不一致说明这份内核与设备 ABI 不等价，刷进去模块会被拒绝加载。
+          python3 "${GITHUB_WORKSPACE}/patch/lz4kds/abi/check_abi.py" \
+            --our-symvers out/vmlinux.symvers \
+            --reference   "${GITHUB_WORKSPACE}/patch/lz4kds/abi/device_crc_reference.tsv"
+
+      - name: ⚠️ ABI precheck (sched_ext 预期 ABI 中断，仅告警)
+        if: ${{ env.ENABLE_HMBIRD_EXT == 'true' }}
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          cd kernel_workspace/common
+          echo "::warning::sched_ext 回移改变 task_struct/rq 布局，导出符号 CRC 必然变化；原厂厂商 KO 会被 check_version() 拒绝，本路径仅供编译/实验验证"
           python3 "${GITHUB_WORKSPACE}/patch/lz4kds/abi/check_abi.py" \
             --our-symvers out/vmlinux.symvers \
             --reference   "${GITHUB_WORKSPACE}/patch/lz4kds/abi/device_crc_reference.tsv"

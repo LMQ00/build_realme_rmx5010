@@ -74,8 +74,11 @@ tools/dtbo/patch_hmbird_dtbo.py        # DTBO 注入工具（本地）
 
 `patch/sched_ext/apply_sched_ext.sh` 把 6.12 的 sched_ext 核心回移到
 6.6.118，并安装 `drivers/oplus/sched_ext`（编出 `oplus_bsp_sched_ext.ko`）。
-CI 里用 `enable_hmbird_ext=true` 走这条路径（同时跳过 Ace 6），细节、
-适配点和 KMI/ABI 风险见 `patch/sched_ext/README.md`。
+CI 里用 `enable_hmbird_ext=true` 走这条路径（同时跳过 Ace 6）。注意：回移
+改变 `task_struct`/`struct rq` 布局，`set_cpus_allowed_ptr`、`wake_up_process`
+等导出符号 CRC 会变，原厂厂商 KO 会被 `check_version()` 拒绝加载；该路径
+定位是编译/实验验证，真机需同步重编相关厂商 KO 或保留回退原厂内核的方案。
+细节、适配点和 KMI/ABI 风险见 `patch/sched_ext/README.md`。
 
 ## DTBO：HMBIRD_OGKI
 
@@ -88,16 +91,19 @@ python3 tools/dtbo/patch_hmbird_dtbo.py \
   --config-type HMBIRD_EXT
 ```
 
-- 只改 `oplus,project-id = 0x6018` 的 entry（本机为 entry 0 与 4）。
+- 只改 `oplus,project-id = 0x6018` 的 entry（本机为 entry 1 与 4）。
 - 每个目标 entry 追加 `fragment@154`：`target = <&soc>`，同时写入
   `oplus,hmbird/version_type/type = HMBIRD_OGKI` 与
   `oplus,hmbird/config_type/type = HMBIRD_EXT`；`--config-type ""` 可只写前者。
 - 其余 entry 逐字节不变；原 `dtbo.img` 不动；重复运行幂等。
-- 默认输出精确 `total_size` 镜像（7,349,316 字节）；需要整分区镜像时加 `--pad-to 25165824`。
+- 默认输出精确 `total_size` 镜像（dtc 1.7.2 下为 7,349,316 字节）；需要
+  整分区镜像时加 `--pad-to 25165824`。dtc 1.7.0（Ubuntu 24.04 默认）的
+  字符串转义 round-trip 有损，工具会拒绝运行，请用 dtc >= 1.7.1。
 
 ### 已验证
 
-- `dtc` 可解析；entry 0/4 各含 1 个 `HMBIRD_OGKI`；`__fixups__/soc` 含 `/fragment@154:target:0`。
+- `dtc` 可解析；entry 1/4 各含 1 个 `HMBIRD_OGKI` 与 1 个
+  `HMBIRD_EXT`；`__fixups__/soc` 含 `/fragment@154:target:0`。
 - 用 `vendor_boot.img` 里的 Sun 基 DTB + `fdtoverlay` 叠加单 fragment 后，`/soc/oplus,hmbird/version_type` 存在。
 - 当前产物：`/storage/emulated/0/Download/111/dtbo_hmbird.img`，sha256 `ac0f0ad2a8b9f3d7b38e2ef4a91a449e333932270a1d955d27e7ef87f74efa65`。
 

@@ -152,17 +152,28 @@ docker run --rm -v <tree>:/work -w /work rmx-kbuild:clang18 bash -lc '
 `.github/workflows/Build_rmx5010.yml` 新增输入 `enable_hmbird_ext`：
 
 - `true`：应用本目录、跳过 Ace 6，构建后检查 `ext_sched_class`/
-  `bpf_sched_ext_ops`/`scx_pre_fork`，编译并上传
-  `hmbird_II_module_<device>`（`oplus_bsp_sched_ext.ko`）；
+  `bpf_sched_ext_ops`/`scx_pre_fork`，ABI precheck 以告警（continue-on-error）
+  方式运行，然后编译并上传 `hmbird_II_module_<device>`
+  （`oplus_bsp_sched_ext.ko`）；
 - `false`：保持原来的 Ace 6 路径不变。
 
 ## 风险（必读）
 
-1. **KMI/ABI**：回移给 `task_struct`、`struct rq` 增加字段，并新增调度类。
-   原厂预编译的厂商 KO（`oplus_bsp_sched_assist.ko`、
-   `oplus_bsp_waker_identify.ko` 等）按 6.6 原布局编译，直接访问
-   `task_struct`/`rq`/`oplus_task_struct` 的模块可能与新内核不兼容；
-   本仓库的 CRC 预检只覆盖导出符号，不覆盖结构体偏移。
+1. **KMI/ABI：这是确定的 ABI 中断，不是“可能”**：genksyms 的符号 CRC
+   会递归包含结构体布局。回移给 `task_struct`（`scx`）和 `struct rq`
+   （`scx`）加字段后，`set_cpus_allowed_ptr`、`wake_up_process`、
+   `sched_show_task` 等导出符号的 CRC 都会变化（本仓库实测：
+   `0x1f57234f → 0xa06f4352`、`0xa9b03a93 → 0xee0013c4`、
+   `0x9d154c19 → 0x4bc4ed8e`）。设备上按原厂 6.6 头文件编译的厂商 KO
+   （`oplus_bsp_hybridswap_zram.ko`、`oplus_bsp_zsmalloc.ko`、
+   `oplus_bsp_sched_assist.ko`、`oplus_bsp_waker_identify.ko` 等）会在
+   `check_version()` 阶段被内核直接拒绝加载，vendor_dlkm 里的存储、显示、
+   调度辅助等模块可能出现缺功能甚至启动异常。**CI 的 ABI precheck 会捕获
+   这一变化**；`enable_hmbird_ext=true` 路径已把它改成
+   `continue-on-error` 告警，只为让模块编译能跑完，不代表 ABI 兼容。
+   该路径定位是编译验证/实验：真机使用要么同步重编所有依赖的厂商 KO，
+   要么明确接受这些 KO 失效，并保留 `boot`/`dtbo` 回退原厂内核的方案。
+   不要把 CRC 预检当作“结构体没变”的证据。
 2. **调度栈替换**：6.6 原厂 `oplus_bsp_sched_ext.ko` 是 in-tree hmbird 的
    控制模块，与本次编出的同名模块不是同一实现；同机只能保留一个，刷入/侧载
    时必须替换，不能共存。

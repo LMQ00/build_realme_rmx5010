@@ -65,6 +65,14 @@ def check_dtc(dtc):
     return r.stdout.strip()
 
 
+def parse_dtc_version(dtc):
+    out = check_dtc(dtc)
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", out)
+    if not m:
+        die("无法解析 dtc 版本: %s" % out)
+    return tuple(int(x) for x in m.groups())
+
+
 def run_dtc(dtc, args, data):
     r = subprocess.run([dtc, "-qq"] + args, input=data,
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -117,6 +125,53 @@ def fdt_root_props(blob):
 
 def fragment_set(dts):
     return set(int(x) for x in FRAG_RE.findall(dts))
+def fdt_tree(blob):
+    """Parse an FDT blob into {path: {prop: raw bytes}} for semantic compare."""
+    magic, total, off_struct, off_strings, off_rsv, ver, last, cpuid, size_str, size_struct = \
+        struct.unpack_from(">10I", blob, 0)
+    if magic != FDT_MAGIC:
+        die("FDT magic 错误: 0x%08x" % magic)
+    strings = blob[off_strings:off_strings + size_str]
+    pos = off_struct
+    tree = {}
+    path = ""
+    while True:
+        if pos + 4 > len(blob):
+            die("FDT struct 越界")
+        tok = struct.unpack_from(">I", blob, pos)[0]
+        pos += 4
+        if tok == 1:          # BEGIN_NODE
+            end = blob.find(b"\x00", pos)
+            if end < 0:
+                die("FDT node 名未终止")
+            name = blob[pos:end].decode("utf-8", "replace")
+            pos = align4(end + 1)
+            if not name:          # root node
+                path = ""
+            else:
+                path = path + "/" + name if path else "/" + name
+            tree.setdefault(path, {})
+        elif tok == 2:        # END_NODE
+            path = path.rsplit("/", 1)[0]
+        elif tok == 3:        # PROP
+            ln, nameoff = struct.unpack_from(">II", blob, pos)
+            pos += 8
+            tree[path][cstr(strings, nameoff)] = blob[pos:pos + ln]
+            pos = align4(pos + ln)
+        elif tok == 4:        # NOP
+            pass
+        elif tok == 9:        # END
+            break
+        else:
+            die("FDT token 0x%x 无法识别" % tok)
+    return tree
+
+
+def fragment_set_tree(tree):
+    return set(int(m.group(1)) for m in
+               (re.match(r"^/fragment@(\d+)$", k) for k in tree) if m)
+
+
 
 
 def add_soc_fixup(dts, frag_idx):
@@ -132,15 +187,18 @@ def add_soc_fixup(dts, frag_idx):
 
 
 def patch_entry(dtc, blob, nodes, idx):
+    orig_tree = fdt_tree(blob)
     dts = run_dtc(dtc, ["-I", "dtb", "-O", "dts", "-"], blob).decode("utf-8")
 
-    # Sanity: this dtc must round-trip the untouched entry without any change.
+    # Sanity: this dtc must round-trip the untouched entry without changing the
+    # FDT semantics.  Compare parsed trees, not DTS text, so harmless
+    # formatting differences between dtc versions don't matter.
     rt = run_dtc(dtc, ["-I", "dts", "-O", "dtb", "-@", "-o", "/dev/stdout", "-"], dts.encode())
-    back = run_dtc(dtc, ["-I", "dtb", "-O", "dts", "-"], rt).decode("utf-8")
-    if back != dts:
-        die("dtc round-trip 改变了 entry 语义，拒绝继续")
+    if fdt_tree(rt) != orig_tree:
+        die("dtc %s 的 DTS round-trip 改变了 entry 语义，拒绝继续"
+            % ".".join(str(x) for x in parse_dtc_version(dtc)))
 
-    old_frags = fragment_set(dts)
+    old_frags = fragment_set_tree(orig_tree)
     if idx in old_frags:
         die("fragment@%d 已存在" % idx)
     m = ROOT_CLOSE_RE.search(dts)
@@ -151,19 +209,23 @@ def patch_entry(dtc, blob, nodes, idx):
     new_dts, fixup_path = add_soc_fixup(dts[:m.start()] + frag + dts[m.start():], idx)
     new_blob = run_dtc(dtc, ["-I", "dts", "-O", "dtb", "-@", "-o", "/dev/stdout", "-"], new_dts.encode())
 
-    out = run_dtc(dtc, ["-I", "dtb", "-O", "dts", "-"], new_blob).decode("utf-8")
-    if "oplus,hmbird" not in out:
-        die("新 entry 缺少 oplus,hmbird")
+    tree = fdt_tree(new_blob)
+    frag_path = "/fragment@%d" % idx
+    if frag_path not in tree:
+        die("新 entry 缺少 %s" % frag_path)
+    if tree[frag_path].get("target") != b"\xff\xff\xff\xff":
+        die("新 entry 的 target 不是 <0xffffffff>")
     for node, typ in nodes:
-        if out.count(typ) != 1:
-            die("新 entry 里 %s 出现 %d 次（期望 1）" % (typ, out.count(typ)))
-        if node not in out:
-            die("新 entry 缺少 oplus,hmbird/%s" % node)
-    if "target = <0xffffffff>" not in out:
-        die("新 entry 缺少 target phandle")
-    if fragment_set(out) != old_frags | {idx}:
-        die("fragment 集合异常：期望 %s，实际 %s" % (sorted(old_frags | {idx}), sorted(fragment_set(out))))
-    if fixup_path not in out:
+        npath = frag_path + "/__overlay__/oplus,hmbird/" + node
+        if npath not in tree:
+            die("新 entry 缺少 %s" % npath)
+        if tree[npath].get("type") != typ.encode() + b"\x00":
+            die("新 entry 的 %s 值不是 %s" % (node, typ))
+    if fragment_set_tree(tree) != old_frags | {idx}:
+        die("fragment 集合异常：期望 %s，实际 %s"
+            % (sorted(old_frags | {idx}), sorted(fragment_set_tree(tree))))
+    fixup = tree.get("/__fixups__", {}).get("soc", b"")
+    if fixup_path.encode() not in fixup:
         die("__fixups__/soc 里没有 %s" % fixup_path)
     return new_blob
 
@@ -191,6 +253,12 @@ def main():
         die("--input 与 --output 不能是同一个文件")
 
     dtc_ver = check_dtc(args.dtc)
+    dtc_version = parse_dtc_version(args.dtc)
+    # dtc 1.7.0 (Ubuntu 24.04) mangles string escapes on DTS round-trip, which
+    # corrupts properties like oplus,panel-power-*-sequence. 1.7.1 fixed it.
+    if dtc_version < (1, 7, 1):
+        die("dtc %s 的字符串转义 round-trip 有损，请用 dtc >= 1.7.1（本工具用 1.7.2 验证）"
+            % dtc_ver)
     project_id = int(args.project_id, 0)
 
     data = inp.read_bytes()

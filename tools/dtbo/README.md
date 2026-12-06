@@ -51,12 +51,19 @@ python3 tools/dtbo/patch_hmbird_dtbo.py \
 - `--pad-to N`：补零到 N 字节，给要求整分区镜像的刷写工具；
 - `--dtc PATH`：指定 dtc。
 
+要求 **dtc >= 1.7.1**（本工具用 1.7.2 验证）。dtc 1.7.0（Ubuntu 24.04
+默认包）在 DTS round-trip 时会把 `\0` 开头的字符串转义解析错，导致
+`oplus,panel-power-*-sequence` 这类属性被改写；工具检测到 1.7.0 会直接
+报错退出，不会生成坏镜像。
+
 ## 算法
 
 1. 大端解析 DTBO header（magic/header_size/entry_size/entry_count/
    entries_offset）。
 2. 解析每个 entry 的 FDT root 属性，取 `oplus,project-id`。
-3. 目标 entry 用 `dtc` 反编译；先做一次未修改的 round-trip，要求 DTS 0 diff。
+3. 目标 entry 用 `dtc` 反编译；先做一次未修改的 round-trip，把原 FDT 和
+   重编译后的 FDT 都解析成 `{节点路径: {属性: 原始字节}}` 做语义比较（不比较
+   DTS 文本，避免不同 dtc 版本的格式差异）。
 4. 在根节点收尾前插入一个 fragment：
 
    ```dts
@@ -75,8 +82,9 @@ python3 tools/dtbo/patch_hmbird_dtbo.py \
    `0xffffffff` 占位、由 `__fixups__/soc` 指回 `&soc`。新 fragment 沿用同样
    写法：`target = <0xffffffff>`，并在 `__fixups__/soc` 里追加
    `"/fragment@N+1:target:0"`。
-5. `dtc -@` 重编译，再反编译断言：值各 1 处、节点存在、fragment 集合只多
-   一个新编号、`__fixups__/soc` 含新 fixup。
+5. `dtc -@` 重编译后解析 FDT 断言：新 fragment 的 `target` 为
+   `<0xffffffff>`、`oplus,hmbird/{version_type,config_type}` 的 `type` 值
+   正确、fragment 集合只多一个新编号、`__fixups__/soc` 含新 fixup。
 6. 重排 header + table + payload，更新 size/offset/total_size；原子写入输出。
 
 ## 幂等与安全
@@ -97,9 +105,10 @@ python3 tools/dtbo/patch_hmbird_dtbo.py --input dtbo_hmbird_ext.img \
   --output tmp/again.img                              # 幂等，输出可 cmp 相同
 ```
 
-本仓库本轮用 `tmp/gt7pro原镜像/dtbo.img` 实测：输出 7,349,316 字节，
-两个 0x6018 entry 各有 1 个 `HMBIRD_OGKI` 和 1 个 `HMBIRD_EXT`，重复运行
-`cmp` 相同。
+本仓库本轮用 `tmp/gt7pro原镜像/dtbo.img` + dtc 1.7.2 实测：输出
+7,349,316 字节，两个 0x6018 entry（entry 1/4）各有 1 个 `HMBIRD_OGKI`
+和 1 个 `HMBIRD_EXT`，重复运行 `cmp` 相同。dtc 1.7.0 会按上面的版本检查
+拒绝运行。
 
 ## AVB
 
