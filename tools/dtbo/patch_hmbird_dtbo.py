@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
-"""Inject /soc/oplus,hmbird/version_type { type = "HMBIRD_OGKI"; } into a DTBO.
+"""Inject OPLUS hmbird DT nodes into a DTBO.
 
+Two nodes are supported, each in its own fragment with target = <&soc>:
+
+  /soc/oplus,hmbird/version_type { type = "HMBIRD_OGKI"; }
+  /soc/oplus,hmbird/config_type  { type = "HMBIRD_EXT";  }
+
+version_type selects the in-tree (Ace 6 style) hmbird stack; config_type is
+what the 6.12 hmbird_II sched_ext module reads to decide whether to init.
 Only entries whose root oplus,project-id matches --project-id are touched
-(default 0x6018 = RMX5010).  Each target entry gets one new fragment with
-target = <&soc>; the fragment is appended after the highest existing
-fragment@N so no existing structure offset moves.  The original file is never
-modified: output is written atomically to --output.
+(default 0x6018 = RMX5010).  Each target entry gets the new fragments appended
+after the highest existing fragment@N so no existing structure offset moves.
+The original file is never modified: output is written atomically to
+--output.
 
 The FDT text is produced/compiled with dtc (stdin/stdout, no temp files).
 Before inserting anything we verify that a dtc round-trip of the untouched
@@ -27,7 +34,8 @@ FDT_MAGIC = 0xD00DFEED
 FRAG_RE = re.compile(r"\bfragment@(\d+)\s*\{")
 ROOT_CLOSE_RE = re.compile(r"\n\};\s*\Z")
 
-FRAGMENT = """\n\tfragment@{idx} {{\n\t\ttarget = <&soc>;\n\n\t\t__overlay__ {{\n\t\t\toplus,hmbird {{\n\t\t\t\tversion_type {{\n\t\t\t\t\ttype = "{typ}";\n\t\t\t\t}};\n\t\t\t}};\n\t\t}};\n\t}};\n"""
+FRAGMENT = """\n\tfragment@{idx} {{\n\t\ttarget = <0xffffffff>;\n\n\t\t__overlay__ {{\n\t\t\toplus,hmbird {{\n{nodes}\t\t}};\n\t}};\n}};\n"""
+NODE = """\t\t\t{node} {{\n\t\t\t\ttype = "{typ}";\n\t\t\t}};\n"""
 
 
 def die(msg, code=1):
@@ -111,7 +119,19 @@ def fragment_set(dts):
     return set(int(x) for x in FRAG_RE.findall(dts))
 
 
-def patch_entry(dtc, blob, typ, idx):
+def add_soc_fixup(dts, frag_idx):
+    """Append the new fragment to __fixups__/soc so the loader patches target."""
+    path = "/fragment@%d:target:0" % frag_idx
+    lines = dts.splitlines(keepends=True)
+    for i, line in enumerate(lines):
+        if re.match(r"\s*soc = \"", line) and line.rstrip().endswith(";"):
+            tail = line.rstrip()
+            lines[i] = tail[:-1] + ', "%s";\n' % path
+            return "".join(lines), path
+    die("找不到 __fixups__/soc 属性")
+
+
+def patch_entry(dtc, blob, nodes, idx):
     dts = run_dtc(dtc, ["-I", "dtb", "-O", "dts", "-"], blob).decode("utf-8")
 
     # Sanity: this dtc must round-trip the untouched entry without any change.
@@ -126,22 +146,25 @@ def patch_entry(dtc, blob, typ, idx):
     m = ROOT_CLOSE_RE.search(dts)
     if not m:
         die("找不到根节点收尾 };")
-    frag = FRAGMENT.format(idx=idx, typ=typ)
-    new_dts = dts[:m.start()] + frag + dts[m.start():]
+    body = "".join(NODE.format(node=node, typ=typ) for node, typ in nodes)
+    frag = FRAGMENT.format(idx=idx, nodes=body)
+    new_dts, fixup_path = add_soc_fixup(dts[:m.start()] + frag + dts[m.start():], idx)
     new_blob = run_dtc(dtc, ["-I", "dts", "-O", "dtb", "-@", "-o", "/dev/stdout", "-"], new_dts.encode())
 
     out = run_dtc(dtc, ["-I", "dtb", "-O", "dts", "-"], new_blob).decode("utf-8")
-    if out.count(typ) != 1:
-        die("新 entry 里 %s 出现 %d 次（期望 1）" % (typ, out.count(typ)))
-    if "oplus,hmbird" not in out or "version_type" not in out:
-        die("新 entry 缺少 oplus,hmbird/version_type")
-    if "target = <&soc>" not in out:
-        die("新 entry 缺少 target = <&soc>")
+    if "oplus,hmbird" not in out:
+        die("新 entry 缺少 oplus,hmbird")
+    for node, typ in nodes:
+        if out.count(typ) != 1:
+            die("新 entry 里 %s 出现 %d 次（期望 1）" % (typ, out.count(typ)))
+        if node not in out:
+            die("新 entry 缺少 oplus,hmbird/%s" % node)
+    if "target = <0xffffffff>" not in out:
+        die("新 entry 缺少 target phandle")
     if fragment_set(out) != old_frags | {idx}:
         die("fragment 集合异常：期望 %s，实际 %s" % (sorted(old_frags | {idx}), sorted(fragment_set(out))))
-    fixup = '"/fragment@%d:target:0"' % idx
-    if fixup not in out:
-        die("__fixups__/soc 里没有 %s" % fixup)
+    if fixup_path not in out:
+        die("__fixups__/soc 里没有 %s" % fixup_path)
     return new_blob
 
 
@@ -150,7 +173,10 @@ def main():
     ap.add_argument("--input", required=True)
     ap.add_argument("--output", required=True)
     ap.add_argument("--project-id", default="0x6018", help="oplus,project-id，默认 0x6018")
-    ap.add_argument("--type", default="HMBIRD_OGKI")
+    ap.add_argument("--type", default="HMBIRD_OGKI",
+                    help="version_type 的值，空字符串表示不注入")
+    ap.add_argument("--config-type", default="HMBIRD_EXT",
+                    help="config_type 的值，空字符串表示不注入")
     ap.add_argument("--fragment", type=int, default=0, help="强制 fragment 编号；默认最大+1")
     ap.add_argument("--dtc", default="dtc")
     ap.add_argument("--pad-to", type=lambda s: int(s, 0), default=0,
@@ -210,16 +236,23 @@ def main():
         die("没有任何 entry 的 oplus,project-id == 0x%x" % project_id, code=2)
 
     for e in targets:
-        if e["blob"].count(args.type.encode()) or b"oplus,hmbird" in e["blob"]:
-            print("  entry %d 已包含 %s，保持原样" % (e["i"], args.type))
+        wanted = []
+        if args.type and args.type.encode() not in e["blob"]:
+            wanted.append(("version_type", args.type))
+        if args.config_type and args.config_type.encode() not in e["blob"]:
+            wanted.append(("config_type", args.config_type))
+        if not wanted:
+            print("  entry %d 已包含所需节点，保持原样" % e["i"])
             continue
+
         if args.fragment:
             idx = args.fragment
         else:
             idx = max(fragment_set(run_dtc(args.dtc, ["-I", "dtb", "-O", "dts", "-"],
                                           e["blob"]).decode("utf-8")), default=0) + 1
-        print("  entry %d: 注入 fragment@%d (%s)" % (e["i"], idx, args.type))
-        e["new_blob"] = patch_entry(args.dtc, e["blob"], args.type, idx)
+        print("  entry %d: 注入 fragment@%d (%s)" % (
+            e["i"], idx, ", ".join("%s=%s" % (n, t) for n, t in wanted)))
+        e["new_blob"] = patch_entry(args.dtc, e["blob"], wanted, idx)
 
     # Rebuild the container: header + table + sequential payload.
     cur = entries_offset + entry_count * entry_size
@@ -250,12 +283,17 @@ def main():
         blob = image[off:off + sz]
         if struct.unpack_from(">I", blob, 0)[0] != FDT_MAGIC:
             die("entry %d 的 FDT magic 错误" % e["i"])
-        if e["pid"] == project_id and not e["blob"].count(args.type.encode()):
-            if blob.count(args.type.encode()) != 1:
-                die("entry %d 的 %s 数量不是 1" % (e["i"], args.type))
-        elif e["pid"] != project_id:
-            if blob != e["blob"]:
-                die("非目标 entry %d 被意外修改" % e["i"])
+        if e["pid"] == project_id:
+            for node, typ in (("version_type", args.type),
+                              ("config_type", args.config_type)):
+                if not typ:
+                    continue
+                if blob.count(typ.encode()) != 1:
+                    die("entry %d 的 %s=%s 数量不是 1" % (e["i"], node, typ))
+                if node.encode() not in blob:
+                    die("entry %d 缺少 %s" % (e["i"], node))
+        elif blob != e["blob"]:
+            die("非目标 entry %d 被意外修改" % e["i"])
 
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_name(out.name + ".tmp")

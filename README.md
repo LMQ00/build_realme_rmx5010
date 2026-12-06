@@ -14,7 +14,10 @@
 
 - LZ4K / LZ4KD in-tree 压缩 + HybridSwap zram 驱动 + KSU 侧载模块 + RMX5010 原厂 CRC 预检
 - Ace 6 完美风驰 SCX（Numbersf/SCHED_PATCH `fengchi_oneplus_ace_6.patch`）
-- DTBO 注入 `oplus,hmbird/version_type = HMBIRD_OGKI`（仅 0x6018 的两个 overlay）
+- 二代风驰内核侧：6.12 sched_ext 回移到 6.6.118 + `oplus_bsp_sched_ext.ko`
+  （hmbird_II kfunc/调速器/sysctl），见 `patch/sched_ext/`
+- DTBO 注入 `oplus,hmbird/version_type = HMBIRD_OGKI` 与
+  `oplus,hmbird/config_type = HMBIRD_EXT`（仅 0x6018 的两个 overlay）
 - 可选 BakaSU、SUSFS、BBG、ADIOS、Re-Kernel、Droidspaces；输出 AnyKernel3 与 LZ4KDS 模块
 - 源码固定到 `2a4726b11594dd57d0779d2685fad5c81e5ed553`，避免分支漂移破坏移植锚点
 
@@ -24,6 +27,7 @@
 .github/workflows/Build_rmx5010.yml   # 单机型构建工作流
 patch/lz4kds/                          # LZ4KDS 实现（intree/driver/module/abi/scripts）
 patch/fengchi/                         # Ace 6 风驰补丁、提取文件、apply 脚本
+patch/sched_ext/                       # 6.12 sched_ext 回移 + hmbird_II 模块
 patch/Fix_Screen_Flickering.patch      # 6.6.118 屏幕闪烁修复
 patch/adios_ioscheduler_6.6.patch      # 可选 ADIOS
 tools/dtbo/patch_hmbird_dtbo.py        # DTBO 注入工具（本地）
@@ -66,6 +70,13 @@ tools/dtbo/patch_hmbird_dtbo.py        # DTBO 注入工具（本地）
 - `hmbird.c` 给 `select_task_rq_hmbird()` 加 `LZ4KDS_HMBIRD_SELECT_GUARD`：结果不在 `task_cpu_possible_mask(p) ∩ cpu_active_mask` 时收敛。
 - 不自带 `FORCE_OGKI`，版本由 DTBO 提供。
 
+## 二代风驰（6.12 sched_ext）
+
+`patch/sched_ext/apply_sched_ext.sh` 把 6.12 的 sched_ext 核心回移到
+6.6.118，并安装 `drivers/oplus/sched_ext`（编出 `oplus_bsp_sched_ext.ko`）。
+CI 里用 `enable_hmbird_ext=true` 走这条路径（同时跳过 Ace 6），细节、
+适配点和 KMI/ABI 风险见 `patch/sched_ext/README.md`。
+
 ## DTBO：HMBIRD_OGKI
 
 ```bash
@@ -73,11 +84,14 @@ python3 tools/dtbo/patch_hmbird_dtbo.py \
   --input  /storage/emulated/0/Download/111/dtbo.img \
   --output /storage/emulated/0/Download/111/dtbo_hmbird.img \
   --project-id 0x6018 \
-  --type HMBIRD_OGKI
+  --type HMBIRD_OGKI \
+  --config-type HMBIRD_EXT
 ```
 
 - 只改 `oplus,project-id = 0x6018` 的 entry（本机为 entry 0 与 4）。
-- 每个目标 entry 追加 `fragment@154`：`target = <&soc>`，`oplus,hmbird/version_type/type = HMBIRD_OGKI`。
+- 每个目标 entry 追加 `fragment@154`：`target = <&soc>`，同时写入
+  `oplus,hmbird/version_type/type = HMBIRD_OGKI` 与
+  `oplus,hmbird/config_type/type = HMBIRD_EXT`；`--config-type ""` 可只写前者。
 - 其余 entry 逐字节不变；原 `dtbo.img` 不动；重复运行幂等。
 - 默认输出精确 `total_size` 镜像（7,348,484 字节）；需要整分区镜像时加 `--pad-to 25165824`。
 
