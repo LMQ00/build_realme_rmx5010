@@ -14,6 +14,7 @@ patch/sched_ext/
 │   ├── ext.c                       # 6.12 kernel/sched/ext.c
 │   ├── kernel_sched_ext.h          # 6.12 kernel/sched/ext.h
 │   ├── include_linux_sched_ext.h   # 6.12 include/linux/sched/ext.h
+│   ├── include_linux_sched_ext_ops.h  # sched_ext_ops（6.6 struct_ops 静态注册需要）
 │   └── include_trace_events_sched_ext.h
 ├── module/                         # hmbird_II 模块源码（drivers/oplus/sched_ext）
 └── SHA256SUMS

@@ -30,6 +30,8 @@ echo "==> 安装 6.12 sched_ext 核心文件"
 install -m 0644 "$HERE/core/ext.c" "$KDIR/kernel/sched/ext.c"
 install -m 0644 "$HERE/core/kernel_sched_ext.h" "$KDIR/kernel/sched/ext.h"
 install -m 0644 "$HERE/core/include_linux_sched_ext.h" "$KDIR/include/linux/sched/ext.h"
+install -m 0644 "$HERE/core/include_linux_sched_ext_ops.h" \
+	"$KDIR/include/linux/sched/ext_ops.h"
 install -m 0644 "$HERE/core/include_trace_events_sched_ext.h" \
 	"$KDIR/include/trace/events/sched_ext.h"
 

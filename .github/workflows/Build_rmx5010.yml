@@ -888,6 +888,7 @@ jobs:
       
 
       - name: 🧪 Check hmbird symbols (核对风驰符号)
+        if: ${{ env.ENABLE_SCX == 'true' && env.ENABLE_HMBIRD_EXT != 'true' }}
         run: |
           set -euo pipefail
           cd kernel_workspace/common

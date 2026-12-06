@@ -212,14 +212,15 @@ index b131d566..2d07dafd 100755
  	bool "hmbird Scheduling Class(base on ext scheduler)"
  	help
 diff --git a/kernel/bpf/bpf_struct_ops_types.h b/kernel/bpf/bpf_struct_ops_types.h
-index 5678a9dd..c9a61008 100644
+index 5678a9dd..11864b84 100644
 --- a/kernel/bpf/bpf_struct_ops_types.h
 +++ b/kernel/bpf/bpf_struct_ops_types.h
-@@ -5,6 +5,9 @@
+@@ -5,6 +5,10 @@
  #ifdef CONFIG_NET
  BPF_STRUCT_OPS_TYPE(bpf_dummy_ops)
  #endif
 +#ifdef CONFIG_SCHED_CLASS_EXT
++#include <linux/sched/ext_ops.h>
 +BPF_STRUCT_OPS_TYPE(sched_ext_ops)
 +#endif
  #ifdef CONFIG_INET
