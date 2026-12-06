@@ -14,6 +14,7 @@
 
 - LZ4K / LZ4KD in-tree 压缩 + HybridSwap zram 驱动 + KSU 侧载模块 + RMX5010 原厂 CRC 预检
 - Ace 6 完美风驰 SCX（Numbersf/SCHED_PATCH `fengchi_oneplus_ace_6.patch`）
+- 一加 15 hmbird_II 频率调速器回移（`hmbird` / `scx` governor，见 `patch/oneplus15/`）
 - DTBO 注入 `oplus,hmbird/version_type = HMBIRD_OGKI`（仅 0x6018 的两个 overlay）
 - 可选 BakaSU、SUSFS、BBG、ADIOS、Re-Kernel、Droidspaces；输出 AnyKernel3 与 LZ4KDS 模块
 - 源码固定到 `2a4726b11594dd57d0779d2685fad5c81e5ed553`，避免分支漂移破坏移植锚点
@@ -24,6 +25,7 @@
 .github/workflows/Build_rmx5010.yml   # 单机型构建工作流
 patch/lz4kds/                          # LZ4KDS 实现（intree/driver/module/abi/scripts）
 patch/fengchi/                         # Ace 6 风驰补丁、提取文件、apply 脚本
+patch/oneplus15/                       # 一加 15 hmbird_II 频率调速器（6.6.118 回移）
 patch/Fix_Screen_Flickering.patch      # 6.6.118 屏幕闪烁修复
 patch/adios_ioscheduler_6.6.patch      # 可选 ADIOS
 tools/dtbo/patch_hmbird_dtbo.py        # DTBO 注入工具（本地）
@@ -65,6 +67,26 @@ tools/dtbo/patch_hmbird_dtbo.py        # DTBO 注入工具（本地）
 - `tick-sched.c` 只在缺入口时补 shadow tick / nohz handler（本基线已有，则跳过）。
 - `hmbird.c` 给 `select_task_rq_hmbird()` 加 `LZ4KDS_HMBIRD_SELECT_GUARD`：结果不在 `task_cpu_possible_mask(p) ∩ cpu_active_mask` 时收敛。
 - 不自带 `FORCE_OGKI`，版本由 DTBO 提供。
+
+## 一加 15 hmbird_II 频率调速器
+
+一加 15 的 hmbird 是 6.12 的 out-of-tree 模块 + 用户态 BPF 调度器，策略在
+`libhmbirdm.so` 的 BPF 对象里，6.6.118 没有对应 ABI。本仓库先回移其中
+可由一加 15 内核源码确定、且与 6.6 in-tree hmbird 兼容的部分：频率调速器。
+
+`patch/oneplus15/apply_oneplus15_hmbird.sh` 在 Ace 6 之后执行：
+
+- 新增 `kernel/sched/hmbird/hmbird_freqgov.c`，把 OnePlus 15
+  `hmbird_II_freqgov.c` 的 `target_loads`/`mul_tl`/soft freq/fast switch
+  算法接到 6.6 hmbird 的 WALT `get_hmbird_cpu_util()`。
+- 注册 `hmbird` governor，并注册原厂用户态使用的 `scx` 兼容别名。
+- `scx_enable=1` 或 `scx_gov_ctrl=1` 时切到 `scx`，写 0 时恢复原 governor。
+- WALT 窗口翻转从“只对 CPU0 触发一次”改为逐 CPU 触发，各 cluster 用
+  自己的 util 更新频率。
+
+调度策略（BPF 的 `hmbird_II_ops`、CameraScene、critical task monitor、
+6.12 kfuncs）没有回移，仍是 Ace 6 的 in-tree C hmbird。详细边界和验证
+命令见 `patch/oneplus15/README.md`。
 
 ## DTBO：HMBIRD_OGKI
 
