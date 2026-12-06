@@ -91,6 +91,7 @@ jobs:
         run: |
           set -euo pipefail
           bash -n patch/fengchi/apply_ace6_hmbird.sh
+          bash -n patch/oneplus15/apply_oneplus15_hmbird.sh
           python3 -m py_compile tools/dtbo/patch_hmbird_dtbo.py
 
       - name: ⚙️ Set REPO_MANIFEST (设置对应机型配置文件)
@@ -425,6 +426,13 @@ jobs:
           set -euo pipefail
           cd kernel_workspace
           bash "$GITHUB_WORKSPACE/patch/fengchi/apply_ace6_hmbird.sh" "$(pwd)/common"
+
+      - name: 🔧 Apply OnePlus 15 hmbird governor (一加15 频率调速器)
+        if: ${{ env.ENABLE_SCX == 'true' }}
+        run: |
+          set -euo pipefail
+          cd kernel_workspace
+          bash "$GITHUB_WORKSPACE/patch/oneplus15/apply_oneplus15_hmbird.sh" "$(pwd)/common"
 
       - name: 🔧 Add Re-Kernel Support (添加 Re-Kernel 支持)
         if: ${{ env.ENABLE_REKERNEL == 'true' }}
@@ -876,7 +884,7 @@ jobs:
         run: |
           set -euo pipefail
           cd kernel_workspace/common
-          for s in hmbird_proc_init hmbird_shadow_tick_init scx_systemui_pid tick_hit_params boost_policy_params; do
+          for s in hmbird_proc_init hmbird_shadow_tick_init scx_systemui_pid tick_hit_params boost_policy_params cpufreq_hmbird_gov hmbird_freqgov_init; do
             if ! grep -q " $s$" out/System.map; then
               echo "::error::System.map 缺少 $s"
               exit 1
