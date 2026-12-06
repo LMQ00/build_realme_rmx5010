@@ -93,7 +93,7 @@ python3 tools/dtbo/patch_hmbird_dtbo.py \
   `oplus,hmbird/version_type/type = HMBIRD_OGKI` 与
   `oplus,hmbird/config_type/type = HMBIRD_EXT`；`--config-type ""` 可只写前者。
 - 其余 entry 逐字节不变；原 `dtbo.img` 不动；重复运行幂等。
-- 默认输出精确 `total_size` 镜像（7,348,484 字节）；需要整分区镜像时加 `--pad-to 25165824`。
+- 默认输出精确 `total_size` 镜像（7,349,316 字节）；需要整分区镜像时加 `--pad-to 25165824`。
 
 ### 已验证
 

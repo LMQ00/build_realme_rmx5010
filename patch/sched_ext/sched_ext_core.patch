@@ -1,3 +1,27 @@
+diff --git a/arch/arm64/Makefile b/arch/arm64/Makefile
+index 2614ea63..f33ede77 100644
+--- a/arch/arm64/Makefile
++++ b/arch/arm64/Makefile
+@@ -42,6 +42,7 @@ KBUILD_CFLAGS	+= $(call cc-disable-warning, psabi)
+ KBUILD_AFLAGS	+= $(compat_vdso)
+ 
+ KBUILD_CFLAGS	+= $(call cc-option,-mabi=lp64)
++KBUILD_CFLAGS	+= $(call cc-option,-mno-outline-atomics)
+ KBUILD_AFLAGS	+= $(call cc-option,-mabi=lp64)
+ 
+ # Avoid generating .eh_frame* sections.
+diff --git a/arch/arm64/kernel/cpufeature.c b/arch/arm64/kernel/cpufeature.c
+index 68807c60..bab94e8b 100644
+--- a/arch/arm64/kernel/cpufeature.c
++++ b/arch/arm64/kernel/cpufeature.c
+@@ -127,6 +127,7 @@ static bool __read_mostly allow_mismatched_32bit_el0;
+  * seen at least one CPU capable of 32-bit EL0.
+  */
+ DEFINE_STATIC_KEY_FALSE(arm64_mismatched_32bit_el0);
++EXPORT_SYMBOL_GPL(arm64_mismatched_32bit_el0);
+ 
+ /*
+  * Mask of CPUs supporting 32-bit EL0.
 diff --git a/drivers/Kconfig b/drivers/Kconfig
 index cbabf3a0..72701c1e 100644
 --- a/drivers/Kconfig

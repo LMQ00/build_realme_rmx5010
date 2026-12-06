@@ -100,29 +100,52 @@ Kbuild 编成 `oplus_bsp_sched_ext.ko`：
   `oplus_bsp_waker_identify.ko` 产生链接依赖；
 - proc handler 的 `const struct ctl_table *` 按 6.6 改为 `struct ctl_table *`。
 
-## 编译验证（本地，6.6.118 稀疏源码树）
+## 编译验证（Docker，完整 6.6.118 源码树）
+
+按项目要求不在宿主机裸编译，验证全部在 Docker 里跑。镜像定义见
+`docker/Dockerfile`（Ubuntu 24.04 + clang/lld 18 + pahole/dtc，与 CI 的
+clang 18 对齐）：
 
 ```bash
-# 1. 准备源码（cctv18 6.6.118，commit 2a4726b115）
-# 2. 应用
+docker build -t rmx-kbuild:clang18 patch/sched_ext/docker
+
+# 完整源码：cctv18 6.6.118，commit 2a4726b115（CI 用的同一归档）
 bash patch/sched_ext/apply_sched_ext.sh <tree>
-bash patch/sched_ext/apply_sched_ext.sh <tree>   # 第二次必须“已存在，跳过”
+bash patch/sched_ext/apply_sched_ext.sh <tree>   # 第二次输出“已存在，跳过”
 
-# 3. kernel/sched（带 CONFIG_SCHED_CLASS_EXT=y）
-make -j16 ARCH=arm64 LLVM=1 HOSTCC=gcc O=out kernel/sched/
-# → 退出码 0
-
-# 4. 模块
-make ARCH=arm64 LLVM=1 O=out modules_prepare
-make -j16 ARCH=arm64 LLVM=1 O=out KBUILD_MODPOST_WARN=1 \
-     M=drivers/oplus/sched_ext modules
-# → oplus_bsp_sched_ext.ko
+docker run --rm -v <tree>:/work -w /work rmx-kbuild:clang18 bash -lc '
+  export PATH=/usr/lib/llvm-18/bin:$PATH
+  make ARCH=arm64 LLVM=1 HOSTCC=gcc HOSTCXX=g++ O=out \
+       KCFLAGS+=-O2 KCFLAGS+=-Wno-error gki_defconfig
+  make -j8 ARCH=arm64 LLVM=1 HOSTCC=gcc HOSTCXX=g++ O=out \
+       KCFLAGS+=-O2 KCFLAGS+=-Wno-error Image
+  make ARCH=arm64 LLVM=1 HOSTCC=gcc HOSTCXX=g++ O=out modules_prepare
+  cp out/vmlinux.symvers out/Module.symvers
+  make -j8 ARCH=arm64 LLVM=1 HOSTCC=gcc HOSTCXX=g++ O=out \
+       KCFLAGS+=-O2 KCFLAGS+=-Wno-error M=drivers/oplus/sched_ext modules
+'
 ```
 
-本地稀疏树没有完整 vmlinux，因此 modpost 用 `KBUILD_MODPOST_WARN=1` 跳过
-未解析符号；CI 里先 `cp out/vmlinux.symvers out/Module.symvers` 再做真正的
-modpost。`llvm-nm` 可确认模块里含 `hb_bpf_*`、`hmbird_II_init`、
-`hmbird_freqgov_init` 等符号。
+结果（本仓库本轮实测）：
+
+- `gki_defconfig`、`Image` 退出码 0，`out/System.map` 含 `ext_sched_class`、
+  `bpf_sched_ext_ops`、`scx_pre_fork`；
+- `kernel/bpf/bpf_struct_ops.o` 单独重编通过（`sched_ext_ops` 的完整类型在
+  `include/linux/sched/ext_ops.h`，避免 6.6 静态注册看不到类型）；
+- `modules_prepare` + 真实 modpost（**不带** `KBUILD_MODPOST_WARN`）退出码 0，
+  产出 `out/drivers/oplus/sched_ext/oplus_bsp_sched_ext.ko`，并在 `vmlinux`
+  存在时完成模块 BTF 生成；
+- `llvm-nm` 可确认模块里含 `hb_bpf_*`、`hmbird_II_init`、
+  `hmbird_freqgov_init` 等符号。
+
+踩到并修掉的两个真实 modpost 缺口（都已进 `sched_ext_core.patch`）：
+
+1. 6.6.118 的 `arch/arm64/kernel/cpufeature.c` 没有导出
+   `arm64_mismatched_32bit_el0`，而模块里的 `task_cpu_possible_mask()` 内联会
+   引用它 → 补 `EXPORT_SYMBOL_GPL`（与 OnePlus 6.12 一致）；
+2. clang 默认生成 outline atomics，模块会引用 libgcc 的
+   `__aarch64_cas*`（内核没有这些符号）→ 在 `arch/arm64/Makefile` 加
+   `-mno-outline-atomics`（新内核的常规做法）。
 
 ## CI
 
@@ -143,9 +166,17 @@ modpost。`llvm-nm` 可确认模块里含 `hb_bpf_*`、`hmbird_II_init`、
 2. **调度栈替换**：6.6 原厂 `oplus_bsp_sched_ext.ko` 是 in-tree hmbird 的
    控制模块，与本次编出的同名模块不是同一实现；同机只能保留一个，刷入/侧载
    时必须替换，不能共存。
-3. **sched_assist 功能降级**：`hb_bpf_task_inlock`、`hb_bpf_is_ux`、
-   `hb_bpf_get_ux_state` 在没有 6.12 sched_assist/锁保护模块时返回 0，
-   BPF 调度器的 UX/lock 感知失效；`set_ttwu_callback` 不存在时 ttwu 统计关闭。
+3. **sched_assist 功能降级（行为差距）**：6.6 源码里没有 6.12 的
+   `oplus_task_struct`/sched_assist 实现，所以模块里三个 kfunc 固定返回
+   安全值：
+   - `hb_bpf_task_inlock()` → `false`：BPF 调度器无法识别锁保护中的任务，
+     “持锁任务优先/不迁移”一类策略不会生效；
+   - `hb_bpf_is_ux()` → `false`、`hb_bpf_get_ux_state()` → `0`：
+     UX/top-app 感知失效，依赖这些信号的提频/放置分支走默认路径；
+   - `hb_bpf_locking_state_systrace_c()` 为空实现，systrace 里没有 lock 事件。
+   `set_ttwu_callback` 由 `oplus_bsp_waker_identify.ko` 提供，找不到时
+   critical task monitor 的 waker/wakee 计数关闭。频率调速器、CameraScene、
+   `/proc/hmbird_II`、DSQ/kfunc 主体不受影响。
 4. **未验证运行期**：本仓库不刷机。调度切换、提频、sysctl、CameraScene
    等行为仍需真机验证；`/proc/hmbird_II` 出现且 `dmesg` 无
    `hmbird_prepare_and_check failed` 只能说明初始化路径走通。
