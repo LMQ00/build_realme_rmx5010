@@ -92,6 +92,7 @@ jobs:
           set -euo pipefail
           bash -n patch/fengchi/apply_ace6_hmbird.sh
           bash -n patch/oneplus15/apply_oneplus15_hmbird.sh
+          bash -n patch/oneplus15sched/apply_oneplus15_sched.sh
           python3 -m py_compile tools/dtbo/patch_hmbird_dtbo.py
 
       - name: ⚙️ Set REPO_MANIFEST (设置对应机型配置文件)
@@ -433,6 +434,13 @@ jobs:
           set -euo pipefail
           cd kernel_workspace
           bash "$GITHUB_WORKSPACE/patch/oneplus15/apply_oneplus15_hmbird.sh" "$(pwd)/common"
+
+      - name: 🔧 Apply OnePlus 15 scheduling side (一加15 调度侧：CameraScene / critical task / boost)
+        if: ${{ env.ENABLE_SCX == 'true' }}
+        run: |
+          set -euo pipefail
+          cd kernel_workspace
+          bash "$GITHUB_WORKSPACE/patch/oneplus15sched/apply_oneplus15_sched.sh" "$(pwd)/common"
 
       - name: 🔧 Add Re-Kernel Support (添加 Re-Kernel 支持)
         if: ${{ env.ENABLE_REKERNEL == 'true' }}
@@ -892,7 +900,8 @@ jobs:
             grep " $s$" out/System.map
           done
           if [ "${ENABLE_SCX}" = "true" ]; then
-            for s in cpufreq_hmbird_gov cpufreq_scx_gov hmbird_freqgov_init; do
+            for s in cpufreq_hmbird_gov cpufreq_scx_gov hmbird_freqgov_init \
+                     hmbird_camera_init hmbird_critmon_init hmbird_boost_apply; do
               if ! grep -q " $s$" out/System.map; then
                 echo "::error::System.map 缺少 $s"
                 exit 1
