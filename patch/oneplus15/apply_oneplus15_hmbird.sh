@@ -177,6 +177,23 @@ else:
     s = s.replace(old, new, 1)
     print("  + hmbird_rq 初始化 prev_runnable_sum_fixed / prev_window_size")
 
+old = """\tu32 prev_window_size = *(u32 *)(get_hmbird_rq(rq)->prev_window_size);
+
+\tdo_div(prev_runnable_sum_fixed, prev_window_size >> SCHED_CAPACITY_SHIFT);"""
+new = """\tu32 prev_window_size = *(u32 *)(get_hmbird_rq(rq)->prev_window_size);
+
+\tif (!prev_window_size)
+\t\treturn 0;
+
+\tdo_div(prev_runnable_sum_fixed, prev_window_size >> SCHED_CAPACITY_SHIFT);"""
+if "if (!prev_window_size)" in s:
+    print("  - get_hmbird_cpu_util 已有 0 窗口保护，跳过")
+elif old not in s:
+    sys.exit("hmbird.c 找不到 get_hmbird_cpu_util 的窗口计算片段")
+else:
+    s = s.replace(old, new, 1)
+    print("  + get_hmbird_cpu_util 增加 prev_window_size==0 保护")
+
 open(p, "w", encoding="utf-8").write(s)
 PY2
 
