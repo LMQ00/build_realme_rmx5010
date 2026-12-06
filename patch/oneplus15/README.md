@@ -43,7 +43,8 @@ RMX5010 的 6.6.118 源码使用另一套 in-tree C hmbird
 
 - governor 名：`hmbird`，并注册兼容别名 `scx`（原厂用户态写的是 `scx`）。
 - 选路：
-  - 写 `/proc/hmbird_sched/scx_enable 1` 后自动切到 `scx`；
+  - 写 `/proc/hmbird_sched/scx_enable 1` 后自动切到 `scx`，并自动打开
+    `slim_walt_ctrl`（调速器的负载输入依赖 WALT 窗口）；
   - 写 `/proc/hmbird_sched/slim_freq_gov/scx_gov_ctrl 1` 切换，写 `0` 恢复原 governor。
 - tunables：`/sys/devices/system/cpu/cpufreq/policyX/scx/`
   （若通过 `hmbird` 名挂载则为 `.../hmbird/`）：
@@ -65,7 +66,9 @@ bash patch/oneplus15/apply_oneplus15_hmbird.sh /path/to/common
 - `kernel/sched/hmbird/hmbird.c`、`build_policy.c` 必须存在；
 - `build_policy.c` 编入 `hmbird/hmbird_freqgov.c`；
 - `scx_enable` / `scx_gov_ctrl` 已接入调速器；
-- WALT 窗口翻转已改为逐 CPU 触发 `cpufreq_update_util()`。
+- WALT 窗口翻转已改为逐 CPU 触发 `cpufreq_update_util()`；
+- `hmbird_rq` 的 `prev_runnable_sum_fixed` / `prev_window_size` 已初始化；
+- 调速器启动时 `next_freq` 取 `policy->cur`，避免 `limits` 把 0 解析成最低频。
 
 ## 验证
 
@@ -83,8 +86,9 @@ make ARCH=arm64 LLVM=1 O=out kernel/sched/
 `llvm-nm` 可见 `cpufreq_hmbird_gov`、`cpufreq_scx_gov`、
 `hmbird_freqgov_init`。
 
-1. CI：`Build_rmx5010` 先应用 Ace 6，再应用本目录；构建后检查
-   `System.map` 含 `cpufreq_hmbird_gov` / `cpufreq_scx_gov`。
+1. CI：`Build_rmx5010` 先应用 Ace 6，再应用本目录；`ENABLE_SCX=true` 时
+   构建后额外检查 `System.map` 含 `cpufreq_hmbird_gov` / `cpufreq_scx_gov` /
+   `hmbird_freqgov_init`，关闭 SCX 时不检查这些符号。
 2. 开机：
    ```bash
    cat /proc/hmbird_sched/slim_freq_gov/scx_gov_ctrl
