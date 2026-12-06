@@ -23,6 +23,7 @@
  */
 
 #include <linux/arch_topology.h>
+#include <linux/cgroup.h>
 #include <linux/cpufreq.h>
 #include <linux/cpumask.h>
 #include <linux/ktime.h>
@@ -45,19 +46,33 @@
 extern struct heavy_boost_params heavy_boost_param;
 extern bool hmbird_gov_heavy_boost_flag[HMBIRD_GOV_MAX_CLUSTERS];
 
+/*
+ * The 6.12 BPF scheduler gets the top-app signal from its own
+ * hmbird_top_task_load() accounting.  6.6.118's in-tree hmbird already
+ * classifies the Android cgroup hierarchy by name (see cgrp_name_to_idx()
+ * and cgroup_ids_table in hmbird.c), so use the same top-app/ss-top
+ * cgroups as the C side top-app predicate.
+ */
+static bool hmbird_task_in_top_app(struct task_struct *p)
+{
+	struct task_group *tg = p->sched_task_group;
+	const char *name;
+
+	if (!tg || !tg->css.cgroup || !tg->css.cgroup->kn)
+		return false;
+
+	name = tg->css.cgroup->kn->name;
+	return !strcmp(name, "top-app") || !strcmp(name, "ss-top");
+}
+
 static bool hmbird_boost_has_top_task(struct cpufreq_policy *policy)
 {
 	unsigned int cpu;
 
 	for_each_cpu(cpu, policy->cpus) {
 		struct task_struct *p = READ_ONCE(cpu_rq(cpu)->curr);
-		struct hmbird_entity *entity;
 
-		if (!p || is_idle_task(p))
-			continue;
-
-		entity = get_hmbird_ts(p);
-		if (entity && (entity->top_task_prop & TOP_TASK_BITS_MASK))
+		if (p && !is_idle_task(p) && hmbird_task_in_top_app(p))
 			return true;
 	}
 	return false;

@@ -40,7 +40,7 @@ C 事件驱动：
 | 6.12（BPF） | 6.6 回移 |
 |---|---|
 | `hb_bpf_cpuperf_set(rq, perf, HEAVY_BOOST)`，由 BPF 在 critical task 入队时调用 | 集群内正在运行的 task 带 deadline `sched_prop`（critical task monitor 打的） |
-| `hb_bpf_cpuperf_set(rq, perf, TOP_TASK_BOOST)`，BPF 在 top task 负载超阈值时调用 | 集群内正在运行 top-app 任务（`task_is_top_task()`） |
+| `hb_bpf_cpuperf_set(rq, perf, TOP_TASK_BOOST)`，BPF 在 top task 负载超阈值时调用 | 集群内正在运行 top-app 任务（`sched_task_group` 的 cgroup 名为 `top-app`/`ss-top`，与 hmbird 的 `cgrp_name_to_idx()` 一致） |
 | `hb_bpf_cpuperf_set(rq, perf, CAMREA_BOOST)` + `hb_bpf_check_pipeline_delayed()` | `hmbird_camera_boost_wanted()`，即 CameraScene 的 pipeline 延迟状态 |
 
 三个条件都受 `heavy_boost_param.type` 位掩码控制，默认 0（关闭），

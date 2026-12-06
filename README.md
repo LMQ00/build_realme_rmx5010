@@ -96,7 +96,9 @@ tools/dtbo/patch_hmbird_dtbo.py        # DTBO 注入工具（本地）
   给最活跃候选打 hmbird deadline `sched_prop`，`/proc/sys/hmbird_II/critical_task`。
 - 频率调速器的 `HMBIRD_CPUFREQ_HEAVY/TOP_TASK/CAMREA_BOOST` 提升分支：
   6.12 由用户态 BPF 调 `hb_bpf_cpuperf_set()` 触发；6.6 改由窗口翻转时的
-  C 状态判定触发，`/proc/sys/hmbird_II/heavy_boost` 控制。默认 type=0（关闭）。
+  C 状态判定触发（critical task 的 deadline `sched_prop`、`top-app`/`ss-top`
+  cgroup 内正在运行的 top 任务、CameraScene 延迟状态），
+  `/proc/sys/hmbird_II/heavy_boost` 控制。默认 type=0（关闭）。
 
 未回移：6.12 sched_ext/BPF ABI 本身（`sched_ext_ops`、`rq->scx`、
 `scx_bpf_*` kfuncs、struct_ops link、`ext_sched_class`）、一加 15 用户态
