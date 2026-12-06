@@ -251,7 +251,7 @@ index 5678a9dd..11864b84 100644
  #include <net/tcp.h>
  BPF_STRUCT_OPS_TYPE(tcp_congestion_ops)
 diff --git a/kernel/fork.c b/kernel/fork.c
-index 6702b599..3f3e31ec 100755
+index 6702b599..e763a546 100755
 --- a/kernel/fork.c
 +++ b/kernel/fork.c
 @@ -1006,6 +1006,7 @@ void __put_task_struct(struct task_struct *tsk)
@@ -273,15 +273,7 @@ index 6702b599..3f3e31ec 100755
  
  	/*
  	 * From this point on we must avoid any synchronous user-space
-@@ -2803,6 +2806,7 @@ __latent_entropy struct task_struct *copy_process(
- 	return p;
- 
- bad_fork_cancel_cgroup:
-+	sched_cancel_fork(p);
- 	sched_core_free(p);
- 	spin_unlock(&current->sighand->siglock);
- 	write_unlock_irq(&tasklist_lock);
-@@ -2850,6 +2854,9 @@ __latent_entropy struct task_struct *copy_process(
+@@ -2850,6 +2853,9 @@ __latent_entropy struct task_struct *copy_process(
  bad_fork_hmbird_cancel_fork:
  	hmbird_cancel_fork(p);
  #endif
