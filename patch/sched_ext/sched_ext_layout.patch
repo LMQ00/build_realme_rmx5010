@@ -1,0 +1,54 @@
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -789,9 +789,6 @@
+ 	struct sched_entity		se;
+ 	struct sched_rt_entity		rt;
+ 	struct sched_dl_entity		dl;
+-#ifdef CONFIG_SCHED_CLASS_EXT
+-	struct sched_ext_entity		scx;
+-#endif
+ 	const struct sched_class	*sched_class;
+ 
+ #ifdef CONFIG_SCHED_CORE
+@@ -1555,6 +1552,14 @@
+ 	 */
+ 	randomized_struct_fields_end
+ 
++#ifdef CONFIG_SCHED_CLASS_EXT
++	/*
++	 * sched_ext 状态放在 task_struct 末尾：只增加大小，不移动任何既有字段，
++	 * 让 stock vendor_boot 里的 KO 到 task_struct 的偏移保持不变。
++	 */
++	struct sched_ext_entity		scx;
++#endif
++
+ 	/* CPU-specific state of this task: */
+ 	struct thread_struct		thread;
+ 
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -1079,9 +1079,6 @@
+ 	struct cfs_rq		cfs;
+ 	struct rt_rq		rt;
+ 	struct dl_rq		dl;
+-#ifdef CONFIG_SCHED_CLASS_EXT
+-	struct scx_rq		scx;
+-#endif
+ 
+ #ifdef CONFIG_FAIR_GROUP_SCHED
+ 	/* list of leaf cfs_rq on this CPU: */
+@@ -1262,6 +1259,14 @@
+ 	ANDROID_KABI_RESERVE(2);
+ 	ANDROID_KABI_RESERVE(3);
+ 	ANDROID_KABI_RESERVE(4);
++
++#ifdef CONFIG_SCHED_CLASS_EXT
++	/*
++	 * sched_ext 的 per-rq 状态放在 rq 末尾：既有字段偏移不变，
++	 * stock vendor KO 不会因为 rq 布局位移读错。
++	 */
++	struct scx_rq		scx;
++#endif
+ };
+ 
+ #ifdef CONFIG_FAIR_GROUP_SCHED

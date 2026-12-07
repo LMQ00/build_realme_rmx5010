@@ -1,0 +1,6 @@
+id=hmbird_ii
+name=二代风驰 hmbird_II（RMX5010 6.6.118）
+version=1.0-r0
+versionCode=1
+author=LMQ00
+description=early-init 加载 oplus_bsp_sched_ext.ko，提供 /proc/sys/hmbird_II 与 hmbird 调速器｜需先刷入 HMBIRD_EXT dtbo 与 sched_ext 内核
