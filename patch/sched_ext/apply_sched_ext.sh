@@ -36,13 +36,47 @@ install -m 0644 "$HERE/core/include_trace_events_sched_ext.h" \
 	"$KDIR/include/trace/events/sched_ext.h"
 
 echo "==> 应用 sched_ext 核心改动"
-if patch -d "$KDIR" -p1 --dry-run --forward -s < "$HERE/sched_ext_core.patch" 2>/dev/null; then
+# 不能只靠 patch --reverse 判断幂等：sched_ext_layout.patch 会移动 core patch
+# 加的 task_struct/rq 字段，导致第二次 reverse dry-run 失败。用 core patch
+# 独有的 sched_cancel_fork() 作为“已经应用”的标记。
+if grep -q 'sched_cancel_fork(struct task_struct' "$KDIR/kernel/sched/core.c"; then
+	echo "    core patch 已存在，跳过"
+elif patch -d "$KDIR" -p1 --dry-run --forward -s < "$HERE/sched_ext_core.patch" 2>/dev/null; then
 	patch -d "$KDIR" -p1 --forward -s < "$HERE/sched_ext_core.patch"
 	echo "    core patch 已应用"
-elif patch -d "$KDIR" -p1 --dry-run --reverse -s < "$HERE/sched_ext_core.patch" 2>/dev/null; then
-	echo "    core patch 已存在，跳过"
 else
 	die "core patch 无法应用（源码树不匹配或已被其他补丁改动）"
+fi
+
+echo "==> 适配 CONFIG_HMBIRD_SCHED=n（hmbird_II 取代 in-tree hmbird）"
+if grep -q 'pre_forked __maybe_unused' "$KDIR/kernel/sched/core.c"; then
+	echo "    sched_ext_hmbird_off.patch 已存在，跳过"
+elif patch -d "$KDIR" -p1 --dry-run --forward -s < "$HERE/sched_ext_hmbird_off.patch" 2>/dev/null; then
+	patch -d "$KDIR" -p1 --forward -s < "$HERE/sched_ext_hmbird_off.patch"
+	echo "    sched_ext_hmbird_off.patch 已应用"
+else
+	die "sched_ext_hmbird_off.patch 无法应用（core patch 未应用或源码树不匹配）"
+fi
+
+echo "==> 把 sched_ext 字段移到 task_struct/rq 末尾"
+if awk '/randomized_struct_fields_end/{seen=1} /struct sched_ext_entity/ && /scx;/{if (seen) ok=1} END{exit ok?0:1}' \
+	"$KDIR/include/linux/sched.h"; then
+	echo "    sched_ext_layout.patch 已存在，跳过"
+elif patch -d "$KDIR" -p1 --dry-run --forward -s < "$HERE/sched_ext_layout.patch" 2>/dev/null; then
+	patch -d "$KDIR" -p1 --forward -s < "$HERE/sched_ext_layout.patch"
+	echo "    sched_ext_layout.patch 已应用"
+else
+	die "sched_ext_layout.patch 无法应用（core patch 未应用或源码树不匹配）"
+fi
+
+echo "==> 应用 vendor KO 强制加载补丁"
+if grep -q 'RMX5010 sched_ext path' "$KDIR/kernel/module/version.c"; then
+	echo "    vendor_ko_force_load.patch 已存在，跳过"
+elif patch -d "$KDIR" -p1 --dry-run --forward -s < "$HERE/vendor_ko_force_load.patch" 2>/dev/null; then
+	patch -d "$KDIR" -p1 --forward -s < "$HERE/vendor_ko_force_load.patch"
+	echo "    vendor_ko_force_load.patch 已应用"
+else
+	die "vendor_ko_force_load.patch 无法应用（源码树不匹配）"
 fi
 
 echo "==> 安装 hmbird_II 模块源码"
@@ -58,6 +92,26 @@ if [ -f "$DEFCONFIG" ]; then
 			echo "    + $cfg"
 		fi
 	done
+
+	# 原厂 vendor_boot 的 KO 按 stock 树构建，__versions 与本文不一致；
+	# 打开 FORCE_LOAD 让 check_version() 的 mismatch 走 taint 而不是 -ENOEXEC。
+	if grep -qx '# CONFIG_MODULE_FORCE_LOAD is not set' "$DEFCONFIG"; then
+		sed -i 's/^# CONFIG_MODULE_FORCE_LOAD is not set$/CONFIG_MODULE_FORCE_LOAD=y/' "$DEFCONFIG"
+		echo "    + CONFIG_MODULE_FORCE_LOAD=y（替换原 not set）"
+	elif ! grep -qx 'CONFIG_MODULE_FORCE_LOAD=y' "$DEFCONFIG"; then
+		printf '%s\n' 'CONFIG_MODULE_FORCE_LOAD=y' >> "$DEFCONFIG"
+		echo "    + CONFIG_MODULE_FORCE_LOAD=y"
+	fi
+
+	# hmbird_II 模块自己注册 hmbird 调速器；in-tree hmbird 的 late_initcall
+	# 也会注册同名 governor，二者只能留一个，否则模块 init 拿到 -EEXIST。
+	if grep -qx 'CONFIG_HMBIRD_SCHED=y' "$DEFCONFIG"; then
+		sed -i 's/^CONFIG_HMBIRD_SCHED=y$/# CONFIG_HMBIRD_SCHED is not set/' "$DEFCONFIG"
+		echo "    - CONFIG_HMBIRD_SCHED（由 hmbird_II 取代）"
+	elif ! grep -qx '# CONFIG_HMBIRD_SCHED is not set' "$DEFCONFIG"; then
+		printf '%s\n' '# CONFIG_HMBIRD_SCHED is not set' >> "$DEFCONFIG"
+		echo "    + # CONFIG_HMBIRD_SCHED is not set"
+	fi
 else
 	echo "    警告: 缺少 $DEFCONFIG，跳过 defconfig（CI 全量源码树中会写入）"
 fi

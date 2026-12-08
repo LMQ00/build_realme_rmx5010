@@ -10,6 +10,11 @@ OnePlusOSS `vendor/oplus/kernel/cpu/sched_ext` 源码编译出
 patch/sched_ext/
 ├── apply_sched_ext.sh              # 安装到内核树（幂等）
 ├── sched_ext_core.patch            # 对 6.6.118 现有文件的改动
+├── sched_ext_hmbird_off.patch      # 让 sched_fork/scheduler_tick 在 CONFIG_HMBIRD_SCHED=n 下可用
+├── sched_ext_layout.patch          # 把 scx 字段挪到 task_struct/rq 末尾（保 vendor KO 偏移）
+├── vendor_ko_force_load.patch      # check_version() 的 CRC mismatch 改为强制加载（taint）
+├── module_ksu/                     # hmbird_II 的 KernelSU 模块模板（early-init 加载）
+├── package_ksu_module.sh           # 把 KO + 模板打成可刷入的 KernelSU 模块 zip
 ├── core/                           # 新增的 6.12 文件
 │   ├── ext.c                       # 6.12 kernel/sched/ext.c
 │   ├── kernel_sched_ext.h          # 6.12 kernel/sched/ext.h
@@ -20,14 +25,28 @@ patch/sched_ext/
 └── SHA256SUMS
 ```
 
-`apply_sched_ext.sh <内核树>` 做四件事：
+`apply_sched_ext.sh <内核树>` 做的事：
 
 1. 校验 `SHA256SUMS`；
 2. 把 `core/` 拷成 `kernel/sched/ext.c`、`kernel/sched/ext.h`、
    `include/linux/sched/ext.h`、`include/trace/events/sched_ext.h`；
 3. 用 `patch -p1` 应用 `sched_ext_core.patch`（已应用则跳过）；
-4. 把 `module/` 拷到 `drivers/oplus/sched_ext/`，并在 `gki_defconfig` 追加
-   `CONFIG_SCHED_CLASS_EXT=y`、`CONFIG_OPLUS_BSP_SCHED_EXT=m`。
+4. 用 `sched_ext_hmbird_off.patch` 把 `sched_fork` 的 ext 类选择和
+   `scheduler_tick` 的收尾括号从 `CONFIG_HMBIRD_SCHED` 里解耦，保证
+   HMBIRD 关闭时 ext 类仍会被选中、代码也能编译；
+5. 用 `sched_ext_layout.patch` 把 `task_struct.scx` 和 `struct rq.scx`
+   移到两个结构体的末尾：只增加大小，不移动既有字段，让 stock vendor_boot
+   里的 KO 读到的偏移不变；
+6. 用 `vendor_ko_force_load.patch` 把 `check_version()` 的 CRC mismatch 从
+   `-ENOEXEC` 改成 `try_to_force_load()`（taint，要求
+   `CONFIG_MODULE_FORCE_LOAD=y`）；
+7. 把 `module/` 拷到 `drivers/oplus/sched_ext/`，并在 `gki_defconfig` 打开
+   `CONFIG_SCHED_CLASS_EXT=y`、`CONFIG_OPLUS_BSP_SCHED_EXT=m`、
+   `CONFIG_MODULE_FORCE_LOAD=y`，关闭 `CONFIG_HMBIRD_SCHED`
+   （hmbird_II 自己注册 `hmbird` governor，in-tree 再注册会 `-EEXIST`）。
+
+第二次运行时靠 `sched_cancel_fork` / `pre_forked __maybe_unused` /
+结构体末尾位置 / `RMX5010 sched_ext path` 注释判断已应用，不会重复打补丁。
 
 ## 回移的 sched_ext 核心
 
@@ -166,32 +185,75 @@ docker run --rm -v <tree>:/work -w /work rmx-kbuild:clang18 bash -lc '
 
 - `true`：应用本目录、跳过 Ace 6，构建后检查 `ext_sched_class`/
   `bpf_sched_ext_ops`/`scx_pre_fork`，ABI precheck 以告警（continue-on-error）
-  方式运行，然后编译并上传 `hmbird_II_module_<device>`
-  （`oplus_bsp_sched_ext.ko`）；该路径不启用 in-tree hmbird，LZ4KDS
+  方式运行，并检查 `out/.config` 里 `CONFIG_MODULE_FORCE_LOAD=y`、
+  `# CONFIG_HMBIRD_SCHED is not set`，以及 `task_struct.scx` 在结构体末尾；
+  然后编译并上传 `hmbird_II_module_<device>`（`oplus_bsp_sched_ext.ko`）
+  与 `hmbird_II_ksu_<device>`（`package_ksu_module.sh` 打出的
+  `hmbird_II_ksu-6.6.118.zip`）。该路径不启用 in-tree hmbird，LZ4KDS
   步骤里的 `LZ4KDS_HMBIRD_SELECT_GUARD` 检查会跳过（guard 是 Ace 6
   hmbird 的选择保护，此路径不使用 in-tree hmbird）；
 - `false`：保持原来的 Ace 6 路径不变。
 
+## 可刷组合（vendor KO 强制加载 + hmbird_II 侧载）
+
+`tools/flash/build_flash_kit.py` 把下面三件产物组装成一个目录并生成
+`FLASH.md`：
+
+| 文件 | 生成方式 | 落点 |
+|---|---|---|
+| `dtbo_hmbird_ext.img` | `tools/dtbo/patch_hmbird_dtbo.py` 注入 `HMBIRD_OGKI` + `HMBIRD_EXT` | `fastboot flash dtbo` |
+| `AK3_...zip` | CI `enable_hmbird_ext=true` 产物 | AK3 刷 boot/init_boot |
+| `hmbird_II_ksu-6.6.118.zip` | `package_ksu_module.sh` | KernelSU 管理器，early-init `insmod`，不写分区 |
+
+`package_ksu_module.sh` 打出的模块用 `module_ksu/` 模板：`customize.sh`
+检查 dtbo 的 `config_type=HMBIRD_EXT` 和内核的 `ext_sched_class`，把 KO 与
+`early.sh` 复制到 `/metadata/<ksu>/hmbird_ii/`，并写 `initrc/early.rc` 让
+KernelSU 在 early-init 执行；`post-fs-data.sh` 只在 early-init 失败时兜底
+`insmod`。这样能赶在 vendor init 加载原厂同名 `oplus_bsp_sched_ext.ko`
+之前完成替换；原厂那份在 sched_ext 内核上会因缺 `hmbird_sched_class` 等符号
+加载失败，不会和本模块抢名字。
+
+### 基线证据（真机已开机）
+
+用户提供的 `AK3_35262_realme_GT7pro_BakaSU.zip` /
+`dtbo_hmbird_full_fit.img` / `LZ4KDS_module_realme_GT7pro.zip` 已在真机刷入
+开机，分析结果：
+
+- 内核版本串 `6.6.118-android15-8-g9bc34d5b0c79-abogki537459655-4k`，
+  构建时间 `Wed Jul 22 09:32:35 UTC 2026`；其自带 LZ4KDS KO 的
+  `__versions` 里 `module_layout=0x4e276f37`，`wake_up_process=0xa9b03a93`、
+  `set_cpus_allowed_ptr=0x1f57234f`、`sched_show_task=0x9d154c19`，与设备
+  原厂 KO 完全一致。**这是不开 sched_ext 的 Ace 6 内核**，不是本目录的 ABI。
+- dtbo 只在 0x6018 的两个 entry 注入 `version_type=HMBIRD_OGKI`（fragment@147），
+  没有 `config_type`；所以基线只验证了 Ace 6 in-tree 风驰。
+- LZ4KDS 是外层 artifact 里套 `lz4kds-ksu-6.6.118.zip` 的 KernelSU 模块，
+  early-init bind mount 接管 zram，不改分区。
+
+本目录的 sched_ext 内核实测 `module_layout=0xabd4257a`，与 stock 不同；因此
+`vendor_ko_force_load.patch` + `CONFIG_MODULE_FORCE_LOAD=y` 是开机必需项，
+且开机后 `/proc/sys/kernel/tainted` 非 0 是预期现象。
+
 ## 风险（必读）
 
-1. **KMI/ABI：这是确定的 ABI 中断，不是“可能”**：genksyms 的符号 CRC
-   会递归包含结构体布局。回移给 `task_struct`（`scx`）和 `struct rq`
-   （`scx`）加字段后，`set_cpus_allowed_ptr`、`wake_up_process`、
-   `sched_show_task` 等导出符号的 CRC 都会变化（本仓库实测：
-   `0x1f57234f → 0xa06f4352`、`0xa9b03a93 → 0xee0013c4`、
-   `0x9d154c19 → 0x4bc4ed8e`）。设备上按原厂 6.6 头文件编译的厂商 KO
-   （`oplus_bsp_hybridswap_zram.ko`、`oplus_bsp_zsmalloc.ko`、
-   `oplus_bsp_sched_assist.ko`、`oplus_bsp_waker_identify.ko` 等）会在
-   `check_version()` 阶段被内核直接拒绝加载，vendor_dlkm 里的存储、显示、
-   调度辅助等模块可能出现缺功能甚至启动异常。**CI 的 ABI precheck 会捕获
-   这一变化**；`enable_hmbird_ext=true` 路径已把它改成
-   `continue-on-error` 告警，只为让模块编译能跑完，不代表 ABI 兼容。
-   该路径定位是编译验证/实验：真机使用要么同步重编所有依赖的厂商 KO，
-   要么明确接受这些 KO 失效，并保留 `boot`/`dtbo` 回退原厂内核的方案。
-   不要把 CRC 预检当作“结构体没变”的证据。
-2. **调度栈替换**：6.6 原厂 `oplus_bsp_sched_ext.ko` 是 in-tree hmbird 的
-   控制模块，与本次编出的同名模块不是同一实现；同机只能保留一个，刷入/侧载
-   时必须替换，不能共存。
+1. **KMI/ABI：强制加载不是“ABI 没变”**：genksyms 的符号 CRC 会递归包含
+   结构体布局。回移给 `task_struct`（`scx`）和 `struct rq`（`scx`）加字段后，
+   `set_cpus_allowed_ptr`、`wake_up_process`、`sched_show_task` 等导出符号
+   的 CRC 都会变化（本仓库实测：`0x1f57234f → 0xa06f4352`、
+   `0xa9b03a93 → 0xee0013c4`、`0x9d154c19 → 0x4bc4ed8e`），
+   `module_layout` 也从 `0x4e276f37` 变成 `0xabd4257a`。
+   `CONFIG_MODULE_FORCE_LOAD` + `check_version()` 的 force-load 只让原厂 KO
+   越过版本比对；结构体字段偏移靠 `sched_ext_layout.patch` 保持，但类型
+   定义/配置差异仍可能让某个厂商 KO 行为异常。CI 的 ABI precheck 仍是
+   `continue-on-error` 告警，不代表兼容。真机使用要么接受 taint 和这个风险，
+   要么同步重编所有依赖的厂商 KO，并保留 `boot`/`dtbo` 回退原厂内核的方案。
+   不要把 CRC 预检或“能开机”当作结构体没变的证据。
+2. **调度栈替换**：vendor_boot ramdisk 里还有原厂同名
+   `oplus_bsp_sched_ext.ko`，与本次编出的模块不是同一实现，同机只能保留一个。
+   本目录的 KernelSU 模块在 early-init 先 `insmod` 并把自带 KO bind mount 到
+   `/lib/modules/oplus_bsp_sched_ext.ko` 和
+   `/vendor_dlkm/lib/modules/oplus_bsp_sched_ext.ko`，vendor modprobe 即使
+   抢先也只会加载这份；如果两个都加载，`/proc/sys/hmbird_II` 和 governor
+   会冲突。
 3. **sched_assist 功能降级（行为差距）**：6.6 源码里没有 6.12 的
    `oplus_task_struct`/sched_assist 实现，所以模块里三个 kfunc 固定返回
    安全值：

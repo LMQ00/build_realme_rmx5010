@@ -1,0 +1,71 @@
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -4969,7 +4969,7 @@
+ 	int ret;
+ #endif
+ #ifdef CONFIG_SCHED_CLASS_EXT
+-	bool pre_forked = false;
++	bool pre_forked __maybe_unused = false;
+ #endif
+ 
+ 	trace_android_rvh_sched_fork(p);
+@@ -5015,16 +5015,20 @@
+ 	ret = hmbird_pre_fork(p);
+ 	if (ret)
+ 		goto out_cancel;
++#endif
+ 
+ 	if (dl_prio(p->prio)) {
++#ifdef CONFIG_HMBIRD_SCHED
+ 		ret = -EAGAIN;
+ 		goto out_cancel;
++#else
++		return -EAGAIN;
++#endif
+ 	}
++
+ #ifdef CONFIG_SCHED_CLASS_EXT
+ 	scx_pre_fork(p);
+ 	pre_forked = true;
+-#endif
+-#ifdef CONFIG_SCHED_CLASS_EXT
+ 	if (rt_prio(p->prio) && !scx_vendor_should_pick(p, p->prio)) {
+ 		p->sched_class = &rt_sched_class;
+ 	} else if (task_should_scx(p->policy) ||
+@@ -5032,21 +5036,16 @@
+ 		p->sched_class = &ext_sched_class;
+ 	} else
+ #endif
++#ifdef CONFIG_HMBIRD_SCHED
+ 	if (task_on_hmbird(p)) {
+ 		p->sched_class = &hmbird_sched_class;
+-	} else if (rt_prio(p->prio)) {
++	} else
++#endif
++	if (rt_prio(p->prio)) {
+ 		p->sched_class = &rt_sched_class;
+ 	} else {
+ 		p->sched_class = &fair_sched_class;
+ 	}
+-#else
+-	if (dl_prio(p->prio))
+-		return -EAGAIN;
+-	else if (rt_prio(p->prio))
+-		p->sched_class = &rt_sched_class;
+-	else
+-		p->sched_class = &fair_sched_class;
+-#endif
+ 	init_entity_runnable_average(&p->se);
+ 	trace_android_rvh_finish_prio_fork(p);
+ 
+@@ -6047,10 +6046,8 @@
+ #endif
+ 		rq->idle_balance = idle_cpu(cpu);
+ 		trigger_load_balance(rq);
+-#ifdef CONFIG_HMBIRD_SCHED
+ 	}
+ #endif
+-#endif
+ 	trace_android_vh_scheduler_tick(rq);
+ #ifdef CONFIG_HMBIRD_SCHED
+ 	scheduler_tick_handler(NULL, NULL);

@@ -1,0 +1,19 @@
+--- a/kernel/module/version.c
++++ b/kernel/module/version.c
+@@ -53,7 +53,16 @@
+ bad_version:
+ 	pr_warn("%s: disagrees about version of symbol %s\n", info->name, symname);
+-	return 0;
++	/*
++	 * RMX5010 sched_ext path: the vendor_boot ramdisk ships KO files built
++	 * against the stock 17.0.1.200 tree. Their __versions CRCs (including
++	 * module_layout and the sched symbols touched by the sched_ext
++	 * backport) do not match this tree, so check_modstruct_version() would
++	 * reject ufs/iommu/clk/pinctrl in the first stage and the device would
++	 * not mount /data. CONFIG_MODULE_FORCE_LOAD=y turns this into a taint
++	 * instead of -ENOEXEC; symbol resolution and module code are unchanged.
++	 */
++	return try_to_force_load(mod, symname) == 0;
+ }
+ 
+ int check_modstruct_version(const struct load_info *info,

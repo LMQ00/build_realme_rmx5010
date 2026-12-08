@@ -31,6 +31,7 @@ patch/sched_ext/                       # 6.12 sched_ext 回移 + hmbird_II 模�
 patch/Fix_Screen_Flickering.patch      # 6.6.118 屏幕闪烁修复
 patch/adios_ioscheduler_6.6.patch      # 可选 ADIOS
 tools/dtbo/patch_hmbird_dtbo.py        # DTBO 注入工具（本地）
+tools/flash/build_flash_kit.py          # 组装 dtbo + AK3 + 模块，生成 FLASH.md
 ```
 
 ## 构建
@@ -74,11 +75,23 @@ tools/dtbo/patch_hmbird_dtbo.py        # DTBO 注入工具（本地）
 
 `patch/sched_ext/apply_sched_ext.sh` 把 6.12 的 sched_ext 核心回移到
 6.6.118，并安装 `drivers/oplus/sched_ext`（编出 `oplus_bsp_sched_ext.ko`）。
-CI 里用 `enable_hmbird_ext=true` 走这条路径（同时跳过 Ace 6）。注意：回移
-改变 `task_struct`/`struct rq` 布局，`set_cpus_allowed_ptr`、`wake_up_process`
-等导出符号 CRC 会变，原厂厂商 KO 会被 `check_version()` 拒绝加载；该路径
-定位是编译/实验验证，真机需同步重编相关厂商 KO 或保留回退原厂内核的方案。
-细节、适配点和 KMI/ABI 风险见 `patch/sched_ext/README.md`。
+CI 里用 `enable_hmbird_ext=true` 走这条路径（同时跳过 Ace 6）。
+
+为了让这条路径能开机，脚本额外做了三件事：
+
+- `sched_ext_layout.patch` 把 `task_struct.scx` / `struct rq.scx` 放到结构体
+  末尾，原厂 vendor KO 读到的既有字段偏移不变；
+- `vendor_ko_force_load.patch` + `CONFIG_MODULE_FORCE_LOAD=y` 让原厂
+  vendor_boot 里按 stock 树构建、`module_layout`/CRC 不一致的 KO
+  （ufs/iommu/clk/pinctrl 等首阶段模块）以 taint 方式继续加载，而不是
+  `-ENOEXEC` 直接拒绝；**这是有意的 ABI 取舍，不是“ABI 兼容”**；
+- 关闭 `CONFIG_HMBIRD_SCHED`，避免 in-tree hmbird 的 `hmbird`/`scx`
+  governor 和 `/proc/sys/hmbird_II` 与 hmbird_II 模块抢注册。
+
+`hmbird_II` 模块由 `patch/sched_ext/package_ksu_module.sh` 打成
+KernelSU 模块（`hmbird_II_ksu-6.6.118.zip`），early-init 时 `insmod`，
+不写 boot/vendor_boot/vendor_dlkm 分区。细节、基线对比和风险见
+`patch/sched_ext/README.md`。
 
 ## DTBO：HMBIRD_OGKI
 
@@ -108,12 +121,35 @@ python3 tools/dtbo/patch_hmbird_dtbo.py \
 - 用 `vendor_boot.img` 里的 Sun 基 DTB + `fdtoverlay` 叠加单 fragment 后，`/soc/oplus,hmbird/version_type` 存在。
 - 当前产物：`/storage/emulated/0/Download/111/dtbo_hmbird_ext.img`，sha256 `ca24cbf5294f549fdd4bb78970713f1710b08dbc2e6d388bd353ee43080aaaab`（dtc 1.7.2）。
 
-## 手动刷入（用户自行操作，本仓库不执行）
+## 可刷组合与手动刷入（用户自行操作，本仓库不执行）
 
-1. 备份当前 dtbo 与 boot/init_boot。
-2. 确认 bootloader 已解锁、AVB 验证已关闭。
-3. 刷入 `dtbo_hmbird.img`，再刷 AK3 内核包。
-4. 开机后 `cat /proc/device-tree/soc/oplus,hmbird/version_type/type` 应输出 `HMBIRD_OGKI`；`/proc/hmbird_sched` 应出现。
+用 `tools/flash/build_flash_kit.py` 把原厂 `dtbo.img`、sched_ext AK3 和
+hmbird_II KernelSU 模块组装成一个目录，并生成逐分区的 `FLASH.md`：
+
+```bash
+python3 tools/flash/build_flash_kit.py \
+  --stock-dtbo  /path/dtbo.img \
+  --ak3         /path/AK3_<ksuver>_realme_GT7pro_BakaSU.zip \
+  --hmbird-ksu  /path/hmbird_II_ksu-6.6.118.zip \
+  --lz4-ksu     /path/lz4kds-ksu-6.6.118.zip \
+  --out         ./out/flash-kit
+```
+
+顺序固定为：备份 → `fastboot flash dtbo` → BakaSU 管理器刷 AK3 →
+重启并确认内核 → 安装 LZ4KDS（可选）与 hmbird_II 模块 → 重启验证。
+开机后必须能看到：
+
+```bash
+cat /proc/device-tree/soc/oplus,hmbird/version_type/type   # HMBIRD_OGKI
+cat /proc/device-tree/soc/oplus,hmbird/config_type/type    # HMBIRD_EXT
+lsmod | grep oplus_bsp_sched_ext
+ls /proc/sys/hmbird_II
+cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor   # hmbird
+```
+
+完整命令、回滚与每条验证的期望输出见 [FLASH.md](FLASH.md)（生成版在
+`out/flash-kit/FLASH.md`，会带产物哈希）；工具本身的说明见
+`tools/flash/README.md`。
 
 ## 与参考仓库的差异
 

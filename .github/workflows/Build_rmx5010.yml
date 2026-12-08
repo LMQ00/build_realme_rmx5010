@@ -99,7 +99,11 @@ jobs:
           set -euo pipefail
           bash -n patch/fengchi/apply_ace6_hmbird.sh
           bash -n patch/sched_ext/apply_sched_ext.sh
+          bash -n patch/sched_ext/package_ksu_module.sh
+          for f in patch/sched_ext/module_ksu/*.sh; do bash -n "$f"; done
           python3 -m py_compile tools/dtbo/patch_hmbird_dtbo.py
+          python3 -m py_compile tools/flash/build_flash_kit.py
+          python3 -m unittest discover -s tools/flash -p 'test_*.py'
 
       - name: ⚙️ Set REPO_MANIFEST (设置对应机型配置文件)
         run: |
@@ -918,6 +922,26 @@ jobs:
             fi
             grep " $s$" out/System.map
           done
+          # 让 stock vendor_boot 的首阶段 KO 能过 check_version()；缺了这两项，
+          # ufs/iommu/clk/pinctrl 会被 module_layout 拒绝，/data 挂不上。
+          for cfg in "CONFIG_MODVERSIONS=y" "CONFIG_MODULE_FORCE_LOAD=y"; do
+            if ! grep -qx "$cfg" out/.config; then
+              echo "::error::out/.config 缺少 $cfg"
+              exit 1
+            fi
+            grep -x "$cfg" out/.config
+          done
+          if ! grep -qx "# CONFIG_HMBIRD_SCHED is not set" out/.config; then
+            echo "::error::in-tree hmbird 没关，会和 hmbird_II 抢 governor"
+            exit 1
+          fi
+          grep -x "# CONFIG_HMBIRD_SCHED is not set" out/.config
+          if ! grep -q "RMX5010 sched_ext path" kernel/module/version.c; then
+            echo "::error::vendor_ko_force_load.patch 没应用"
+            exit 1
+          fi
+          awk '/randomized_struct_fields_end/{seen=1} /struct sched_ext_entity/ && /scx;/{if (seen) ok=1} END{exit ok?0:1}' \
+            include/linux/sched.h || { echo "::error::task_struct.scx 不在结构体末尾"; exit 1; }
 
       - name: 🧪 ABI precheck (刷机前 ABI 预检)
         if: ${{ env.ENABLE_HMBIRD_EXT != 'true' }}
@@ -936,7 +960,7 @@ jobs:
         run: |
           set -euo pipefail
           cd kernel_workspace/common
-          echo "::warning::sched_ext 回移改变 task_struct/rq 布局，导出符号 CRC 必然变化；原厂厂商 KO 会被 check_version() 拒绝，本路径仅供编译/实验验证"
+          echo "::warning::sched_ext 回移改变 task_struct/rq 布局，导出符号 CRC 必然变化；原厂 KO 靠 FORCE_LOAD 以 taint 方式加载（非 ABI 兼容），请按 FLASH.md 保留回退方案"
           python3 "${GITHUB_WORKSPACE}/patch/lz4kds/abi/check_abi.py" \
             --our-symvers out/vmlinux.symvers \
             --reference   "${GITHUB_WORKSPACE}/patch/lz4kds/abi/device_crc_reference.tsv"
@@ -965,6 +989,21 @@ jobs:
         with:
           name: hmbird_II_module_${{ env.DEVICES_NAME }}
           path: ${{ github.workspace }}/sched_ext_module/*.ko
+          if-no-files-found: error
+
+      - name: 📦 Package hmbird_II KSU module (打包 hmbird_II 侧载模块)
+        if: ${{ env.ENABLE_HMBIRD_EXT == 'true' }}
+        run: |
+          set -euo pipefail
+          bash "${GITHUB_WORKSPACE}/patch/sched_ext/package_ksu_module.sh" \
+            "${GITHUB_WORKSPACE}/hmbird_ii_module" "${GITHUB_WORKSPACE}/sched_ext_module"
+
+      - name: 📤 Upload hmbird_II KSU module (上传 hmbird_II 侧载模块)
+        if: ${{ env.ENABLE_HMBIRD_EXT == 'true' }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: hmbird_II_ksu_${{ env.DEVICES_NAME }}
+          path: ${{ github.workspace }}/hmbird_ii_module/*.zip
           if-no-files-found: error
 
       - name: 🔧 Build LZ4KDS zram driver (编译 LZ4KDS 版 zram 驱动)
@@ -1210,6 +1249,18 @@ jobs:
             fi
           done
 
+          # hmbird_II 侧载模块：enable_hmbird_ext=true 时才会有。
+          for hb_dir in ./release_assets/hmbird_II_ksu_*/; do
+            if [ -d "$hb_dir" ]; then
+              for z in "$hb_dir"*.zip; do
+                [ -f "$z" ] || continue
+                name=$(basename "$z")
+                echo "收集 hmbird_II 模块: $name"
+                cp -f "$z" "./release_assets/${name}"
+              done
+            fi
+          done
+
           # 列出所有待上传的文件
           echo ""
           echo "=== 待上传到 Release 的文件 ==="
@@ -1239,7 +1290,9 @@ jobs:
           if [ "${{ github.event.inputs.enable_Adios }}" = "true" ]; then
             FEATURES="${FEATURES}- ✅ ADIOS IO调度器"$'\n'
           fi
-          if [ "${{ github.event.inputs.enable_scx }}" = "true" ] || [ "${{ github.event.inputs.enable_droidspaces }}" = "true" ]; then
+          if [ "${{ github.event.inputs.enable_hmbird_ext }}" = "true" ]; then
+            FEATURES="${FEATURES}- ✅ 二代风驰 (sched_ext + hmbird_II，需配合 HMBIRD_EXT dtbo)"$'\n'
+          elif [ "${{ github.event.inputs.enable_scx }}" = "true" ] || [ "${{ github.event.inputs.enable_droidspaces }}" = "true" ]; then
             FEATURES="${FEATURES}- ✅ 完美风驰 (SCX)"$'\n'
           fi
           if [ "${{ github.event.inputs.enable_bbg }}" = "true" ]; then
@@ -1290,6 +1343,7 @@ jobs:
           ### 📋 安装方法 | Installation Guide
 
           1. 若你已刷入 BakaSU 内核，且 BakaSU 管理器已更新至最新版本，可在管理器中直接刷入 AnyKernel 刷机包并重启；
+          > **二代风驰（enable_hmbird_ext=true）**：必须先刷 dtbo（注入 HMBIRD_OGKI + HMBIRD_EXT），再刷本 AK3，最后安装 hmbird_II_ksu-*.zip 模块并重启；详细顺序见工具生成的 FLASH.md；
           2. 由于 KernelSU 上游更新了元模块功能，最新版 KSU 管理器需要配合元模块 (metamodule) 才能正常挂载模块。目前的元模块包括 [meta overlayfs](https://github.com/KernelSU-Modules-Repo/meta-overlayfs), [mountify](https://github.com/backslashxx/mountify), [meta magicmount](https://github.com/7a72/meta-magic_mount/) 等。若你是第一次使用 KSU 或刚从旧版 KSU 管理器升级至新版，请先安装一个元模块；
           3. 若启用 Re-Kernel，需刷入配套Re-Kernel模块并配合 NoActive 软件使用，以提升后台冻结能力。
 
@@ -1309,7 +1363,7 @@ jobs:
           echo ""
 
           # 收集所有待上传的文件（仅 AK3 zip 和 Re-Kernel zip）
-          RELEASE_FILES=$(find ./release_assets -maxdepth 1 -type f \( -name 'AK3_*.zip' -o -name 'Re-Kernel-v*.zip' -o -name 'lz4kds-ksu-*.zip' \) 2>/dev/null || true)
+          RELEASE_FILES=$(find ./release_assets -maxdepth 1 -type f \( -name 'AK3_*.zip' -o -name 'Re-Kernel-v*.zip' -o -name 'lz4kds-ksu-*.zip' -o -name 'hmbird_II_ksu-*.zip' \) 2>/dev/null || true)
 
           if [ -z "$RELEASE_FILES" ]; then
             echo "::warning::没有找到待上传的发布文件"
