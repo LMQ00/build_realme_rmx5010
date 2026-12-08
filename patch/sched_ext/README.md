@@ -33,10 +33,15 @@ patch/sched_ext/
 3. 用 `patch -p1` 应用 `sched_ext_core.patch`（已应用则跳过）；
 4. 用 `sched_ext_hmbird_off.patch` 把 `sched_fork` 的 ext 类选择和
    `scheduler_tick` 的收尾括号从 `CONFIG_HMBIRD_SCHED` 里解耦，保证
-   HMBIRD 关闭时 ext 类仍会被选中、代码也能编译；
-5. 用 `sched_ext_layout.patch` 把 `task_struct.scx` 和 `struct rq.scx`
-   移到两个结构体的末尾：只增加大小，不移动既有字段，让 stock vendor_boot
-   里的 KO 读到的偏移不变；
+   HMBIRD 关闭时 ext 类仍会被选中、代码也能编译；同时给
+   `kernel/sched/sched.h` 的 `for_class_range()` 增加 ext-only 的
+   `next_active_class()`：没有 BPF 调度器时跳过 `ext_sched_class`，
+   避免 `sched_init()` 的类顺序 BUG 和 `balance_scx()` 解引用未初始化的
+   `global_dsqs`；
+5. 用 `sched_ext_layout.patch` 把 `task_struct.scx` 放到整个
+   `task_struct` 最后（`thread_struct` 之后），`struct rq.scx` 放到 `rq`
+   末尾：只增加大小，不移动既有字段（包括 `thread`），让 stock
+   vendor_boot 里的 KO 读到的偏移不变；
 6. 用 `vendor_ko_force_load.patch` 把 `check_version()` 的 CRC mismatch 从
    `-ENOEXEC` 改成 `try_to_force_load()`（taint，要求
    `CONFIG_MODULE_FORCE_LOAD=y`）；
@@ -178,6 +183,29 @@ docker run --rm -v <tree>:/work -w /work rmx-kbuild:clang18 bash -lc '
 2. clang 默认生成 outline atomics，模块会引用 libgcc 的
    `__aarch64_cas*`（内核没有这些符号）→ 在 `arch/arm64/Makefile` 加
    `-mno-outline-atomics`（新内核的常规做法）。
+
+## 启动期崩溃修复
+
+`enable_hmbird_ext=true` 的首版在真机刷入后卡 fastboot。用 QEMU 直接引导
+同一份 `Image` 复现到两个确定的内核 panic；两者都在 `init` 之前，所以
+AK3 刷入后根本走不到 userspace：
+
+1. `kernel/sched/core.c` 的 `sched_init()`：`CONFIG_SCHED_CLASS_EXT=y` 且
+   `CONFIG_HMBIRD_SCHED=n` 时走进旧的 `BUG_ON(&idle_sched_class !=
+   &fair_sched_class + 1 ...)`；ext 类插在 fair 和 idle 之间，类地址不再
+   连续，`kernel BUG at kernel/sched/core.c:10532`。
+2. 修掉第一处后，`put_prev_task_balance()` 用未改过的 `for_each_class()`
+   遍历到 `ext_sched_class`，调用 `balance_scx()`；此时还没有 BPF 调度器，
+   `scx_ops_enable()` 未分配 `global_dsqs`，`consume_global_dsq()` 解引用
+   NULL，`Unable to handle kernel read ... balance_scx`。
+
+修法是让 ext-only 路径复用 6.12 的 `next_active_class()` 语义：没有
+`scx_enabled()` 时不进入 ext 类；并在 `sched_init()` 里对 ext-only 的类顺序
+做 WARN 检查。修完后 QEMU 能一路走到 `Run /init`（只因没有 rootfs 而
+panic，属预期），再用带 `oplus,hmbird/config_type=HMBIRD_EXT` 的 DTB 和
+最小 initramfs 加载 `oplus_bsp_sched_ext.ko`，可看到
+`/proc/sys/hmbird_II` 建立、`hmbird_dfx` 初始化成功；QEMU 没有 cpufreq
+policy，`hmbird_freq_qos_request_init` 报 -ENODEV 属环境限制。
 
 ## CI
 

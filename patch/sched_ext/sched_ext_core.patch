@@ -636,7 +636,7 @@ index d0a580c7..9335619e 100755
  	/*
  	 * When going down, decrement the number of cores with SMT present.
  	 */
-@@ -10370,7 +10523,12 @@ void __init sched_init(void)
+@@ -10370,7 +10523,17 @@ void __init sched_init(void)
  	WARN_ON_ONCE(!sched_class_above(&rt_sched_class, &fair_sched_class));
  	WARN_ON_ONCE(!sched_class_above(&fair_sched_class, &idle_sched_class));
  	WARN_ON_ONCE(!sched_class_above(&fair_sched_class, &hmbird_sched_class));
@@ -646,7 +646,13 @@ index d0a580c7..9335619e 100755
 +#else
  	WARN_ON_ONCE(!sched_class_above(&hmbird_sched_class, &idle_sched_class));
 +#endif
- #else
+-#else
++#elif defined(CONFIG_SCHED_CLASS_EXT)
++	WARN_ON_ONCE(!sched_class_above(&dl_sched_class, &rt_sched_class));
++	WARN_ON_ONCE(!sched_class_above(&rt_sched_class, &fair_sched_class));
++	WARN_ON_ONCE(!sched_class_above(&fair_sched_class, &ext_sched_class));
++	WARN_ON_ONCE(!sched_class_above(&ext_sched_class, &idle_sched_class));
++#else
  	BUG_ON(&idle_sched_class != &fair_sched_class + 1 ||
  	       &fair_sched_class != &rt_sched_class + 1 ||
 @@ -10551,6 +10709,9 @@ void __init sched_init(void)

@@ -77,10 +77,14 @@ tools/flash/build_flash_kit.py          # 组装 dtbo + AK3 + 模块，生成 FL
 6.6.118，并安装 `drivers/oplus/sched_ext`（编出 `oplus_bsp_sched_ext.ko`）。
 CI 里用 `enable_hmbird_ext=true` 走这条路径（同时跳过 Ace 6）。
 
-为了让这条路径能开机，脚本额外做了三件事：
+为了让这条路径能开机，脚本额外做了以下几件事：
 
+- `sched_ext_hmbird_off.patch` 在 `CONFIG_HMBIRD_SCHED=n` 时让
+  `for_each_class()` 跳过未启用的 `ext_sched_class`，并在 `sched_init()`
+  里按 ext-only 的类顺序做检查；否则首版会在 `sched_init()` 触发
+  `BUG_ON`，或紧接着在 `balance_scx()` 解引用未初始化的 `global_dsqs`；
 - `sched_ext_layout.patch` 把 `task_struct.scx` / `struct rq.scx` 放到结构体
-  末尾，原厂 vendor KO 读到的既有字段偏移不变；
+  最后，原厂 vendor KO 读到的既有字段偏移不变；
 - `vendor_ko_force_load.patch` + `CONFIG_MODULE_FORCE_LOAD=y` 让原厂
   vendor_boot 里按 stock 树构建、`module_layout`/CRC 不一致的 KO
   （ufs/iommu/clk/pinctrl 等首阶段模块）以 taint 方式继续加载，而不是
