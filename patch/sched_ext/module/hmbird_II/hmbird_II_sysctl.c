@@ -16,6 +16,11 @@
 unsigned int hmbird_debug;
 extern struct heavy_boost_params heavy_boost_param;
 
+/* 16.0 v2 插件（libhmbird_v2.so）会写这几个入口，BPF 侧通过 kfunc 读。 */
+extern unsigned int hb_busy_pct;
+extern unsigned int hb_hmbird_feat;
+extern unsigned int hb_qos_min_boost_khz;
+
 static int cfg_debug(struct ctl_table *table,
 				int write, void *buffer, size_t *lenp,
 				loff_t *ppos)
@@ -710,6 +715,34 @@ struct ctl_table hmbird_table[] = {
 		.proc_handler	= cfg_debug,
 		.extra1		= SYSCTL_ZERO,
 		.extra2		= SYSCTL_INT_MAX,
+	},
+	{
+		.procname	= "busy_pct",
+		.data		= &hb_busy_pct,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec,
+	},
+	{
+		.procname	= "feature",
+		.data		= &hb_hmbird_feat,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec,
+	},
+	{
+		.procname	= "scx_enabled",
+		.data		= &hmbird_enable,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec,
+	},
+	{
+		.procname	= "qos_min_boost_khz",
+		.data		= &hb_qos_min_boost_khz,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec,
 	},
 	{
 		.procname	= "highres_tick_enable",

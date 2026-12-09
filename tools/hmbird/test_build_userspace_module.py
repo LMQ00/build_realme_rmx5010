@@ -41,7 +41,7 @@ class BuilderTests(unittest.TestCase):
         return mod.main(argv)
 
     def test_v1_module_layout(self):
-        self.run_builder()
+        self.run_builder("--version", "1")
         zpath = self.out / "hmbird_userspace_ksu-6.6.118.zip"
         self.assertTrue(zpath.is_file())
         with zipfile.ZipFile(zpath) as z:
@@ -65,13 +65,14 @@ class BuilderTests(unittest.TestCase):
             self.assertIn("bpf_iter_bits_new", custom)
 
     def test_v2_name(self):
-        self.run_builder("--version", "2")
+        self.run_builder()
         with zipfile.ZipFile(self.out / "hmbird_userspace_ksu-6.6.118.zip") as z:
             self.assertIn("lib/libhmbird_v2.so", z.namelist())
             self.assertNotIn("lib/libhmbird_v1.so", z.namelist())
             post = z.read("post-fs-data.sh").decode()
             self.assertIn("force_version true", post)
             self.assertIn("force_version_num 2", post)
+            self.assertIn("hb_bpf_task_prio_type", z.read("customize.sh").decode())
 
     def test_rejects_x86(self):
         self.lib.write_bytes(fake_elf(machine=62))

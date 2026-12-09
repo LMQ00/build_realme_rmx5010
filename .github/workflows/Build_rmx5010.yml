@@ -1001,6 +1001,16 @@ jobs:
           mkdir -p "${GITHUB_WORKSPACE}/sched_ext_module"
           cp out/drivers/oplus/sched_ext/oplus_bsp_sched_ext.ko \
             "${GITHUB_WORKSPACE}/sched_ext_module/"
+          # 16.0 v2 插件（libhmbird_v2.so）多调的 8 个 kfunc，缺一个 verifier 就拒绝加载。
+          for s in hb_bpf_boost_soft_min_freq hb_bpf_cfg_busy_pct_get \
+                   hb_bpf_cfg_hmbird_feat_get hb_bpf_get_topapp_boost_tbl \
+                   hb_bpf_kick_cpu_if_idle hb_bpf_lpm_disallow_touch \
+                   hb_bpf_sched_hook_excuting hb_bpf_task_prio_type; do
+            if ! llvm-nm out/drivers/oplus/sched_ext/oplus_bsp_sched_ext.ko | grep -qw "$s"; then
+              echo "::error::模块缺少 v2 kfunc $s"
+              exit 1
+            fi
+          done
 
       - name: 📤 Upload hmbird_II module (上传 oplus_bsp_sched_ext.ko)
         if: ${{ env.ENABLE_HMBIRD_EXT == 'true' }}

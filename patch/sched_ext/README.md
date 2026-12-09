@@ -252,9 +252,11 @@ KernelSU 在 early-init 执行；`post-fs-data.sh` 只在 early-init 失败时�
 调度器，但 v2 在这三个 object 里加了 per-CPU DSQ（`hmbird_create_pcp_dsq`、
 `pcp_dsqc_id_to_idx`）、超时扫描（`scan_timeout_dsqs`）、`cpu_cluster_id`、
 `btf_hb_sched_switch`，17 再往上有 camera subscene/uclamp/feature_params。
-所以 v1 落后的是调度器内部机制 + 调参，不只是“调参/新场景”，只能当打通整条链
-的基线。详细对比、为什么上一轮建议 16、以及 v2/17 各要补哪些 kfunc/sysctl，见
-[RUNTIME.md](RUNTIME.md#4-160-与-170-用户态对比16-是不是硬前提)。
+所以 v1 落后的是调度器内部机制 + 调参，不只是“调参/新场景”。本轮按“要 v2”
+的决定，在模块里补了 v2 多用的 8 个 `hb_bpf_*` 和
+`busy_pct`/`feature`/`scx_enabled`/`qos_min_boost_khz` 入口，用户态构建器
+默认打 `libhmbird_v2.so`；实现与降级项见
+[RUNTIME.md](RUNTIME.md#51-v2-kfunc-的实现与降级项)。
 
 ## 运行期：调频到底有没有在跑（2026-12-09 真机只读采集）
 

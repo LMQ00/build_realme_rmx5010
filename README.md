@@ -85,8 +85,9 @@ CI 里用 `enable_hmbird_ext=true` 走这条路径（同时跳过 Ace 6）。
   末尾，原厂 vendor KO 读到的既有字段偏移不变；
 - `bpf_core_kfuncs.patch` 给 6.6.118 补 `bpf_iter_bits_{new,next,destroy}` 和
   `bpf_cpumask_weight`；一加 15 的 `libhmbird_v1/v2.so` 与 `libhmbirdm.so`
-  内嵌的 BPF 调度器都要这四个 kfunc（16.0 v1 与本仓库模块的 `hb_bpf_*` 完全对齐，
-  16.0 v2 差 8 个、17.0 差 15 个，见 `patch/sched_ext/RUNTIME.md`）；
+  内嵌的 BPF 调度器都要这四个 kfunc。模块侧已补 16.0 v2 多用的 8 个
+  `hb_bpf_*`，用户态构建器默认打 `libhmbird_v2.so`（见
+  `patch/sched_ext/RUNTIME.md`）；
 - `vendor_ko_force_load.patch` + `CONFIG_MODULE_FORCE_LOAD=y` 让原厂
   vendor_boot 里按 stock 树构建、`module_layout`/CRC 不一致的 KO
   （ufs/iommu/clk/pinctrl 等首阶段模块）以 taint 方式继续加载，而不是

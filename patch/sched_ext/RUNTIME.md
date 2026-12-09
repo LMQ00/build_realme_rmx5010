@@ -162,20 +162,21 @@ manager_pid              0；ps 里没有 oplusHmbirdBpfManager
    就是 17.0（差 15 个 kfunc + 5 个 sysctl）。OnePlusOSS 公开的 sm8850 分支只有
    `sm8850_b_16.0.0_oneplus_15`，对应的正是 v1 这一代；16.0 v2 与 17 的模块源码
    都不公开，补 kfunc 只能从对应 stock KO（17 的是 6.12 二进制）反推语义。
-4. **推荐路线**：分两步。先用 16.0 v1 做“整链打通”的基线（它不需要补任何
-   `hb_bpf_*`，只差本轮已补的 4 个核心 kfunc），确认 manager→struct_ops→SCENE
-   →调频这条链在 6.6 上能走通；再把 16.0 v2 的 8 个 kfunc 和 busy_pct/feature
-   sysctl 补上，作为“不落后”的目标版本。直接上 17 的 15 个 kfunc 成本最高，
-   除非确定 v1/v2 的机制差距不可接受。
+4. **本轮选择：直接上 16.0 v2。** 已在本仓库模块里补上 v2 多用的 8 个
+   `hb_bpf_*`（原型按 v2 BPF 对象 BTF 对齐，语义参考 17.0 stock KO 反汇编），
+   并加了 `busy_pct`/`feature`/`scx_enabled`/`qos_min_boost_khz` 四个
+   `/proc/sys/hmbird_II` 入口；用户态构建器默认打 `libhmbird_v2.so`。这样跳过
+   v1 基线，直接对齐“带 per-CPU DSQ/超时扫描”的 v2。降级项见 5.1。
 
 ## 5. 继续移植的步骤（按依赖顺序）
 
-1. **核心 kfunc 回移（本轮已做）**：`patch/sched_ext/bpf_core_kfuncs.patch` 给
+1. **核心 kfunc 回移（已做）**：`patch/sched_ext/bpf_core_kfuncs.patch` 给
    6.6.118 补 `bpf_iter_bits_{new,next,destroy}`（`KF_ITER_NEW/NEXT/DESTROY`）
    和 `bpf_cpumask_weight`（`KF_RCU`），CI 在 `out/System.map` 里断言四个符号。
-   这是 16.0 v1、16.0 v2、17.0 三种用户态的共同前提。
-2. **用户态 16.0 v1**：从 16.0.10.502 的 `system_ext` 取
-   `bin/oplusHmbirdBpfManager` 与 `lib64/libhmbird_v1.so`，用 KernelSU 模块
+2. **v2 模块 kfunc（本轮已做）**：8 个 `hb_bpf_*` 已进
+   `patch/sched_ext/module/hmbird_kfunc.c`，CI 用 `llvm-nm` 断言模块导出。
+3. **用户态 16.0 v2**：从 16.0.10.502 的 `system_ext` 取
+   `bin/oplusHmbirdBpfManager` 与 `lib64/libhmbird_v2.so`，用 KernelSU 模块
    在开机后启动 manager。realme 侧有三个坑：
    - realme 的 `oplusHmbirdBpfManager.rc` 只在 `ro.kernel.version=6.12/6.18`
      启动，6.6 不会触发；需要模块自己的 initrc 在 `sys.boot_completed=1`
@@ -191,13 +192,29 @@ manager_pid              0；ps 里没有 oplusHmbirdBpfManager
    `system_ext` 取 manager + v1 插件打成 KernelSU 模块），但按本轮约束只做了
    静态检查，服务能否在 `u:r:ksu:s0` 下启动、libbpf 能否过策略，仍需真机刷入
    验证。
-3. **验收**：`/proc/sys/hmbird/common/hmbird_manager_register` 不再是 `none`
+4. **验收**：`/proc/sys/hmbird/common/hmbird_manager_register` 不再是 `none`
    （内核打印的是 `comm`，只有 15 字节，实际形如 `oplusHmbirdBpfM <pid>`，
    不要 grep 完整进程名）；`scaling_governor=hmbird`；
    `/proc/oplus_hmbird/manager_info` 有记录；进相机 4K60/连拍看
    `/proc/oplus_hmbird/scene_stat` 与 `policyN/hmbird/soft_freq_*`。
-4. **再升级**：16.0 v2（补 8 个 kfunc + busy_pct/feature sysctl）或 17.0
-   （15 个 kfunc + 5 个 sysctl + APEX 依赖）。
+5. **再升级**：17.0（15 个 kfunc + 5 个 sysctl + APEX 依赖），在 v2 真机跑通后再说。
+
+### 5.1 v2 kfunc 的实现与降级项
+
+| kfunc | 本轮实现 | 说明 |
+|---|---|---|
+| `hb_bpf_cfg_busy_pct_get` | 读全局 `hb_busy_pct`（默认 100） | 新 sysctl `/proc/sys/hmbird_II/busy_pct` |
+| `hb_bpf_cfg_hmbird_feat_get` | 读全局 `hb_hmbird_feat`（默认 0） | 新 sysctl `/proc/sys/hmbird_II/feature` |
+| `hb_bpf_task_prio_type` | 按 sched_class + `p->prio < MAX_RT_PRIO` + ux/vip 返回 0/1/2/3/4/7/8 | ux/vip 仍是 6.6 的安全桩，5/6/9/10 不会出现 |
+| `hb_bpf_get_topapp_boost_tbl` | 加锁拷贝 0..2 条表项，当前表未配置→返回 0 条 | top-app boost 表还没接 sysctl，功能默认关闭 |
+| `hb_bpf_kick_cpu_if_idle` | 目标 CPU 的 `curr == idle` 时 `smp_send_reschedule` | 与 17.0 的 per-CPU 唤醒位图实现不同，但语义一致 |
+| `hb_bpf_lpm_disallow_touch` | 置 `per_cpu(hb_lpm_disallow_jiffies, cpu)=jiffies` | 仅记录时间戳，6.6 没有对应的 LPM 消费方 |
+| `hb_bpf_sched_hook_excuting` | `preempt_disable_notrace()` + per-CPU 标记 + `preempt_enable_notrace()` | 与 17.0 反汇编一致 |
+| `hb_bpf_boost_soft_min_freq` | 空实现 | 相机软最低频 boost 未搬；相机提频仍走 `hb_bpf_cpuperf_set` |
+
+新增 sysctl `scx_enabled` 直接映射 `hmbird_enable`、`qos_min_boost_khz` 只存储，
+两者都是为了让 v2 插件的写入口不失败；`scx_enabled` 的写值语义以 BPF init
+自己置 `HMBIRD_II_SCENE` 为准。
 
 ## 6. 现有 FLASH.md 验证项的边界
 

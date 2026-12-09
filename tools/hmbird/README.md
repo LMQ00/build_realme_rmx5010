@@ -45,9 +45,9 @@ python3 tools/hmbird/build_userspace_module.py \
   --out     out/hmbird-userspace
 ```
 
-`--lib` 给 `libhmbird_v1.so` 时默认 `--version 1`（与本仓库 16.0 模块的
-`hb_bpf_*` 完全对齐）；`libhmbird_v2.so` 要加 `--version 2`，但 v2 还缺 8 个
-kfunc，装上也会在 verifier 阶段失败，除非先把模块补齐。
+默认打 `--version 2`（`libhmbird_v2.so`），因为本仓库模块已经补上 v2 多用的
+8 个 `hb_bpf_*`；`customize.sh` 会逐个检查它们是否在 `/proc/kallsyms` 里。
+要退回 v1 时显式加 `--version 1`（v1 只用模块原有的 kfunc）。
 
 模块做的事：
 
@@ -58,7 +58,8 @@ kfunc，装上也会在 verifier 阶段失败，除非先把模块补齐。
 - `run.sh` 用 `LD_LIBRARY_PATH` 指向模块 lib 目录后 exec manager；
 - `post-fs-data.sh` 钉 `persist.sys.oplus.hmbird.force_version(_num)`；
 - `customize.sh` 检查 dtbo `HMBIRD_EXT`、`ext_sched_class`、
-  `bpf_iter_bits_new`/`bpf_cpumask_weight`（缺了说明内核还没刷本轮补丁）。
+  `bpf_iter_bits_new`/`bpf_cpumask_weight`，以及 v2 的 8 个
+  `hb_bpf_*`（缺了说明内核模块还是旧版）。
 
 **未在真机验证**：服务能不能在 `u:r:ksu:s0` 下 exec `/data` 里的 manager、
 libbpf 加载 struct_ops 是否被策略拦截，都要刷入后看

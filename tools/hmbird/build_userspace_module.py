@@ -55,6 +55,14 @@ for s in bpf_iter_bits_new bpf_cpumask_weight; do
 		abort "内核缺少核心 kfunc $s，先刷带 bpf_core_kfuncs.patch 的 AK3"
 done
 
+
+# v2 插件比 v1 多调这 8 个 kfunc；模块没补的话 BPF 调度器会在 verifier 阶段失败。
+for s in hb_bpf_boost_soft_min_freq hb_bpf_cfg_busy_pct_get hb_bpf_cfg_hmbird_feat_get \
+	 hb_bpf_get_topapp_boost_tbl hb_bpf_kick_cpu_if_idle hb_bpf_lpm_disallow_touch \
+	 hb_bpf_sched_hook_excuting hb_bpf_task_prio_type; do
+	grep -qw "$s" /proc/kallsyms 2>/dev/null || \
+		abort "内核模块缺少 v2 kfunc $s，先刷新版 hmbird_II 模块"
+done
 [ -f "$MODPATH/bin/oplusHmbirdBpfManager" ] || abort "模块包缺少 manager"
 [ -f "$MODPATH/lib/__PLUGIN__" ] || abort "模块包缺少 __PLUGIN__"
 
@@ -197,8 +205,8 @@ def main(argv=None):
                     help="oplusHmbirdBpfManager（16.0 system_ext/bin）")
     ap.add_argument("--lib", required=True, type=pathlib.Path,
                     help="libhmbird_v1.so 或 libhmbird_v2.so")
-    ap.add_argument("--version", type=int, choices=(1, 2), default=1,
-                    help="插件版本；v1 与本仓库 16.0 模块的 kfunc 面完全对齐")
+    ap.add_argument("--version", type=int, choices=(1, 2), default=2,
+                    help="插件版本；v2 需要本仓库模块补的 8 个 hb_bpf_* kfunc")
     ap.add_argument("--out", type=pathlib.Path, default=REPO / "out" / "hmbird-userspace")
     args = ap.parse_args(argv)
 
