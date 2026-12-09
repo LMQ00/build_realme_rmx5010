@@ -1,8 +1,8 @@
-# 二代风驰：6.12 sched_ext 回移 + hmbird_II 模块
+# 二代风驰：6.12 sched_ext 回移 + 内置 hmbird_II
 
 把一加15（6.12）的 sched_ext 内核侧回移到 RMX5010 的 6.6.118 源码，并基于
-OnePlusOSS `vendor/oplus/kernel/cpu/sched_ext` 源码编译出
-`oplus_bsp_sched_ext.ko`。
+OnePlusOSS `vendor/oplus/kernel/cpu/sched_ext` 源码把 hmbird_II
+**编进 vmlinux**（`CONFIG_OPLUS_BSP_SCHED_EXT=y`），不再产出独立 KO。
 
 ## 内容
 
@@ -14,15 +14,13 @@ patch/sched_ext/
 ├── sched_ext_layout.patch          # 把 scx 字段挪到 task_struct/rq 末尾（保 vendor KO 偏移）
 ├── vendor_ko_force_load.patch      # check_version() 的 CRC mismatch 改为强制加载（taint）
 ├── bpf_core_kfuncs.patch           # 6.6 补 bpf_iter_bits*/bpf_cpumask_weight（hmbird BPF 调度器要用）
-├── module_ksu/                     # hmbird_II 的 KernelSU 模块模板（early-init 加载）
-├── package_ksu_module.sh           # 把 KO + 模板打成可刷入的 KernelSU 模块 zip
 ├── core/                           # 新增的 6.12 文件
 │   ├── ext.c                       # 6.12 kernel/sched/ext.c
 │   ├── kernel_sched_ext.h          # 6.12 kernel/sched/ext.h
 │   ├── include_linux_sched_ext.h   # 6.12 include/linux/sched/ext.h
 │   ├── include_linux_sched_ext_ops.h  # sched_ext_ops（6.6 struct_ops 静态注册需要）
 │   └── include_trace_events_sched_ext.h
-├── module/                         # hmbird_II 模块源码（drivers/oplus/sched_ext）
+├── module/                         # hmbird_II 源码（编进 drivers/oplus/sched_ext）
 ├── RUNTIME.md                      # 运行期调用链 / 场景 / 真机生效判定与差距
 └── SHA256SUMS
 ```
@@ -47,10 +45,11 @@ patch/sched_ext/
    `libhmbirdm.so` 内嵌的 BPF 调度器都会调用这四个 kfunc，6.6 原树只有
    `bpf_iter_num_*` 和其余 `bpf_cpumask_*`，缺了会在 verifier 阶段报
    unknown kfunc；
-7. 把 `module/` 拷到 `drivers/oplus/sched_ext/`，并在 `gki_defconfig` 打开
-   `CONFIG_SCHED_CLASS_EXT=y`、`CONFIG_OPLUS_BSP_SCHED_EXT=m`、
-   `CONFIG_MODULE_FORCE_LOAD=y`，关闭 `CONFIG_HMBIRD_SCHED`
-   （hmbird_II 自己注册 `hmbird` governor，in-tree 再注册会 `-EEXIST`）。
+8. 把 `module/` 拷到 `drivers/oplus/sched_ext/`，并在 `gki_defconfig` 打开
+   `CONFIG_SCHED_CLASS_EXT=y`、`CONFIG_OPLUS_BSP_SCHED_EXT=y`（编进
+   vmlinux，`late_initcall`）、`CONFIG_MODULE_FORCE_LOAD=y`，关闭
+   `CONFIG_HMBIRD_SCHED`（hmbird_II 自己注册 `hmbird` governor，in-tree
+   再注册会 `-EEXIST`）。
 
 第二次运行时靠 `sched_cancel_fork` / `pre_forked __maybe_unused` /
 结构体末尾位置 / `RMX5010 sched_ext path` 注释判断已应用，不会重复打补丁。
@@ -79,7 +78,7 @@ patch/sched_ext/
   - Android vendor hooks：补 `android_vh_task_should_scx`、
     `android_vh_scx_*`（enable/state/set_cpus_allowed/consider_migration/
     fix_prev_slice/task_switch_finish/restore_flags/switching_to_scx），
-    供 hmbird_II 模块注册；
+    供内置 hmbird_II 注册；
   - `update_curr_common()`、`update_other_load_avgs()`、`task_allowed_on_cpu()`
     等 6.12 辅助函数按 6.6 能力补齐；
   - verifier 补 `KF_RCU_PROTECTED`：`mark_stack_slots_iter()` 按是否在 RCU
@@ -99,13 +98,13 @@ patch/sched_ext/
 - 6.6 的 `check_class_changed()` 不是全局符号，本次提升为全局并在
   `switching_to` 回调里补 `scx_ops_enable_task()`。
 
-## hmbird_II 模块
+## 内置 hmbird_II
 
-模块源码来自 OnePlusOSS
+源码来自 OnePlusOSS
 `android_kernel_modules_and_devicetree_oneplus_sm8850`
 （`oneplus/sm8850_b_16.0.0_oneplus_15`）的
 `vendor/oplus/kernel/cpu/sched_ext`，落到 `drivers/oplus/sched_ext/`，
-Kbuild 编成 `oplus_bsp_sched_ext.ko`：
+Kbuild 以 `CONFIG_OPLUS_BSP_SCHED_EXT=y` 编进 vmlinux：
 
 - kfunc：全部 `hb_bpf_*`（`register_btf_kfunc_id_set(BPF_PROG_TYPE_STRUCT_OPS)`
   和 `BPF_PROG_TYPE_TRACING`）；
@@ -194,14 +193,14 @@ docker run --rm -v <tree>:/work -w /work rmx-kbuild:clang18 bash -lc '
   `bpf_sched_ext_ops`/`scx_pre_fork`，ABI precheck 以告警（continue-on-error）
   方式运行，并检查 `out/.config` 里 `CONFIG_MODULE_FORCE_LOAD=y`、
   `# CONFIG_HMBIRD_SCHED is not set`，以及 `task_struct.scx` 在结构体末尾；
-  然后编译并上传 `hmbird_II_module_<device>`（`oplus_bsp_sched_ext.ko`）
-  与 `hmbird_II_ksu_<device>`（`package_ksu_module.sh` 打出的
-  `hmbird_II_ksu-6.6.118.zip`）。该路径不启用 in-tree hmbird，LZ4KDS
+  并断言 `CONFIG_OPLUS_BSP_SCHED_EXT=y` 与 System.map 里的内置
+  `hb_bpf_*`/`hmbird_prepare_and_check` 符号；不再上传 hmbird_II 模块。
+  该路径不启用 in-tree hmbird，LZ4KDS
   步骤里的 `LZ4KDS_HMBIRD_SELECT_GUARD` 检查会跳过（guard 是 Ace 6
   hmbird 的选择保护，此路径不使用 in-tree hmbird）；
 - `false`：保持原来的 Ace 6 路径不变。
 
-## 可刷组合（vendor KO 强制加载 + hmbird_II 侧载）
+## 可刷组合（vendor KO 强制加载 + 内置 hmbird_II）
 
 `tools/flash/build_flash_kit.py` 把下面三件产物组装成一个目录并生成
 `FLASH.md`：
@@ -210,15 +209,11 @@ docker run --rm -v <tree>:/work -w /work rmx-kbuild:clang18 bash -lc '
 |---|---|---|
 | `dtbo_hmbird_ext.img` | `tools/dtbo/patch_hmbird_dtbo.py` 注入 `HMBIRD_OGKI` + `HMBIRD_EXT` | `fastboot flash dtbo` |
 | `AK3_...zip` | CI `enable_hmbird_ext=true` 产物 | AK3 刷 boot/init_boot |
-| `hmbird_II_ksu-6.6.118.zip` | `package_ksu_module.sh` | KernelSU 管理器，early-init `insmod`，不写分区 |
+| `hmbird_userspace_ksu-6.6.118.zip` | `tools/hmbird/build_userspace_module.py` | KernelSU 管理器，boot_completed 启动 manager；不写分区 |
 
-`package_ksu_module.sh` 打出的模块用 `module_ksu/` 模板：`customize.sh`
-检查 dtbo 的 `config_type=HMBIRD_EXT` 和内核的 `ext_sched_class`，把 KO 与
-`early.sh` 复制到 `/metadata/<ksu>/hmbird_ii/`，并写 `initrc/early.rc` 让
-KernelSU 在 early-init 执行；`post-fs-data.sh` 只在 early-init 失败时兜底
-`insmod`。这样能赶在 vendor init 加载原厂同名 `oplus_bsp_sched_ext.ko`
-之前完成替换；原厂那份在 sched_ext 内核上会因缺 `hmbird_sched_class` 等符号
-加载失败，不会和本模块抢名字。
+hmbird_II 已编进内核，不需要侧载 KO；原厂 vendor_boot 的同名
+`oplus_bsp_sched_ext.ko` 在 sched_ext 内核上会因缺 `hmbird_sched_class` 等
+符号加载失败，不会和内置实现抢名字。
 
 ### 基线证据（真机已开机）
 
@@ -281,7 +276,7 @@ CI 已加源码断言；QEMU 复现记录见
 ## 运行期：调频到底有没有在跑（2026-12-09 真机只读采集）
 
 `hmbird` governor 注册成功不等于在调频。真机（RMX5010，6.6.118，sched_ext 内核 +
-hmbird_II 模块 + HMBIRD_EXT dtbo）实测：
+内置 hmbird_II + HMBIRD_EXT dtbo）实测：
 
 - `/proc/sys/hmbird_II`、`/proc/sys/hmbird_Camera`、`ext_sched_class`、模块都在；
   `scaling_available_governors` 含 `hmbird`；
@@ -315,12 +310,9 @@ adb shell su -c 'sh -s' < tools/hmbird/verify_hmbird.sh
    要么同步重编所有依赖的厂商 KO，并保留 `boot`/`dtbo` 回退原厂内核的方案。
    不要把 CRC 预检或“能开机”当作结构体没变的证据。
 2. **调度栈替换**：vendor_boot ramdisk 里还有原厂同名
-   `oplus_bsp_sched_ext.ko`，与本次编出的模块不是同一实现，同机只能保留一个。
-   本目录的 KernelSU 模块在 early-init 先 `insmod` 并把自带 KO bind mount 到
-   `/lib/modules/oplus_bsp_sched_ext.ko` 和
-   `/vendor_dlkm/lib/modules/oplus_bsp_sched_ext.ko`，vendor modprobe 即使
-   抢先也只会加载这份；如果两个都加载，`/proc/sys/hmbird_II` 和 governor
-   会冲突。
+   `oplus_bsp_sched_ext.ko`，与内置实现不是同一份；原厂那份在 sched_ext
+   内核上会因缺符号加载失败，不会和内置实现抢名字。如果它意外加载成功，
+   `/proc/sys/hmbird_II` 和 governor 会冲突。
 3. **sched_assist 功能降级（行为差距）**：6.6 源码里没有 6.12 的
    `oplus_task_struct`/sched_assist 实现，所以模块里三个 kfunc 固定返回
    安全值：
@@ -332,11 +324,11 @@ adb shell su -c 'sh -s' < tools/hmbird/verify_hmbird.sh
    `set_ttwu_callback` 由 `oplus_bsp_waker_identify.ko` 提供，找不到时
    critical task monitor 的 waker/wakee 计数关闭。频率调速器、CameraScene、
    `/proc/hmbird_II`、DSQ/kfunc 主体不受影响。
-4. **运行期仍未生效**：真机只读检查确认控制面存在，但用户态 manager/BPF 调度器
-   没起来（见 [RUNTIME.md](RUNTIME.md)），所以调度切换、提频、CameraScene 目前都
-   不会发生；`/proc/sys/hmbird_II` 出现、`dmesg` 无
-   `hmbird_prepare_and_check failed` 只说明初始化路径走通。
+4. **运行期仍未验证**：2026-12 真机日志显示 manager 能启动，但 libbpf 因
+   vendor 模块 BTF 解析失败、看不到 hmbird_II 的 kfunc，三个 skeleton 都加载
+   失败（见 [RUNTIME.md](RUNTIME.md)）。本轮改为把 hmbird_II 编进 vmlinux
+   绕开模块 BTF，需重新刷入验证；在那之前不能宣称调度/调频已生效。
 5. **DTBO**：必须注入 `config_type=HMBIRD_EXT`（见
-   `tools/dtbo/README.md`），否则模块 `hmbird_common_init()` 直接返回
+   `tools/dtbo/README.md`），否则内置 `hmbird_common_init()` 直接返回
    `-1`，不会注册 kfunc。
 6. **用户态**：`libhmbirdm.so`/APEX 的管理器与云控不在本目录范围内。

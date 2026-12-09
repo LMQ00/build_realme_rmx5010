@@ -15,7 +15,7 @@ adb shell su -c 'sh -s' < tools/hmbird/verify_hmbird.sh
 也可以在手机上的 root shell 里执行（先 `adb push` 到 `/data/local/tmp` 再由
 用户自己决定，本工具不替用户推送）。
 
-输出按链路分组：内核 → DTBO → 模块 → 调速器 → 用户态调度器 → sched_ext/场景 →
+输出按链路分组：内核 → DTBO → 内置 hmbird_II → 调速器 → 用户态调度器 → sched_ext/场景 →
 结论。每项 `[PASS]/[FAIL]/[WARN]`，退出码 0 表示内核侧与用户态调度器都在位，
 1 表示至少一环缺失。
 
@@ -48,7 +48,7 @@ python3 tools/hmbird/build_userspace_module.py \
 
 manager 的 DT_NEEDED 同时要 `libhmbird_v1.so` 和 `libhmbird_v2.so`，所以两个
 库都必须传、都会打进模块；`--version`（默认 2）只决定 `force_version_num`
-选哪个插件。v2 需要本仓库模块补的 8 个 `hb_bpf_*`，`customize.sh` 会逐个检查
+选哪个插件。v2 需要内置 hmbird_II 的 8 个 `hb_bpf_*`，`customize.sh` 会逐个检查
 它们是否在 `/proc/kallsyms` 里。
 
 模块做的事：
@@ -62,7 +62,7 @@ manager 的 DT_NEEDED 同时要 `libhmbird_v1.so` 和 `libhmbird_v2.so`，所以
 - `post-fs-data.sh` 钉 `persist.sys.oplus.hmbird.force_version(_num)`；
 - `customize.sh` 检查 dtbo `HMBIRD_EXT`、`ext_sched_class`、
   `bpf_iter_bits_new`/`bpf_cpumask_weight`，以及 v2 的 8 个
-  `hb_bpf_*`（缺了说明内核模块还是旧版）。
+  `hb_bpf_*`（缺了说明内核还是旧版，hmbird_II 没编进来）。
 
 **未在真机验证**：服务能不能在 `u:r:ksu:s0` 下 exec `/data` 里的 manager、
 libbpf 加载 struct_ops 是否被策略拦截，都要刷入后看

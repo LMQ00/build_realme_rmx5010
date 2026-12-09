@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""组装 RMX5010 的可刷组合（内核 + DTBO + hmbird_II 模块）并生成刷写清单。
+"""组装 RMX5010 的可刷组合（内核 + DTBO + 用户态 manager）并生成刷写清单。
+
+hmbird_II 已编进 vmlinux，不再有独立 KO/模块。
 
 输入：
-  --stock-dtbo   设备当前/OTA 里的原厂 dtbo.img
-  --ak3          enable_hmbird_ext=true 构建出的 AK3 zip
-  --hmbird-ksu   package_ksu_module.sh 打出的 hmbird_II KernelSU 模块 zip
+  --stock-dtbo        设备当前/OTA 里的原厂 dtbo.img
+  --ak3               enable_hmbird_ext=true 构建出的 AK3 zip
+  --hmbird-userspace  hmbird 用户态 KernelSU 模块 zip（manager + libhmbird_v1/v2）
 
 输出目录里会有：
   dtbo_hmbird_ext.img     注入 HMBIRD_OGKI + HMBIRD_EXT 的 dtbo（默认补零到原镜像大小）
@@ -29,8 +31,6 @@ import zipfile
 HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 DTBO_TOOL = REPO / "tools" / "dtbo" / "patch_hmbird_dtbo.py"
-KSU_KO = "payload/oplus_bsp_sched_ext.ko"
-KSU_ID = "hmbird_ii"
 
 BASELINE_VERSION = "6.6.118-android15-8-g9bc34d5b0c79-abogki537459655-4k"
 BASELINE_AK3 = "AK3_35262_realme_GT7pro_BakaSU.zip"
@@ -67,35 +67,6 @@ def inspect_ak3(path):
     if "do.devicecheck=0" not in script:
         print("warning: AK3 没关 devicecheck，刷入时可能被机型校验拦住", file=sys.stderr)
     return {"path": str(path), "sha256": sha256(path), "bytes": path.stat().st_size}
-
-
-def inspect_hmbird_ksu(path):
-    try:
-        z = zipfile.ZipFile(path)
-    except zipfile.BadZipFile:
-        die("%s 不是 zip" % path)
-    names = set(z.namelist())
-    if "module.prop" not in names:
-        die("%s 里没有 module.prop，不是 KernelSU 模块" % path)
-    prop = z.read("module.prop").decode("utf-8", "replace")
-    m = re.search(r"^id=(.+)$", prop, re.M)
-    if not m or m.group(1).strip() != KSU_ID:
-        die("%s 的 module.prop id 不是 %s" % (path, KSU_ID))
-    if KSU_KO not in names:
-        die("%s 里没有 %s" % (path, KSU_KO))
-    ko = z.read(KSU_KO)
-    if ko[:4] != b"\x7fELF":
-        die("%s 里的 KO 不是 ELF" % path)
-    if struct.unpack_from("<H", ko, 0x12)[0] != 183:
-        die("%s 里的 KO 不是 AArch64（e_machine != 183）" % path)
-    if b"name=oplus_bsp_sched_ext" not in ko:
-        die("%s 里的 KO 不是 oplus_bsp_sched_ext" % path)
-    return {
-        "path": str(path),
-        "sha256": sha256(path),
-        "bytes": path.stat().st_size,
-        "ko_sha256": hashlib.sha256(ko).hexdigest(),
-    }
 
 
 def inspect_userspace_ksu(path):
@@ -258,13 +229,15 @@ def _fmt_size(n):
 
 def render_manifest(ctx):
     ak3_name = pathlib.Path(ctx["ak3"]["path"]).name
-    ksu_name = pathlib.Path(ctx["ksu"]["path"]).name
+    userspace_name = pathlib.Path(ctx["userspace"]["path"]).name if ctx.get("userspace") else ""
     if ctx.get("lz4"):
         lz4_name = pathlib.Path(ctx["lz4"]["path"]).name
-        lz4_line = "LZ4KDS %s  %s" % (ctx["lz4"]["sha256"], lz4_name)
+        lz4_line = "%s  %s" % (ctx["lz4"]["sha256"], lz4_name)
+        lz4_row = "| 内存压缩（可选） | `%s` | LZ4KDS KernelSU 模块，early-init 接管 zram；不写分区 |" % lz4_name
     else:
-        lz4_name = "LZ4KDS_module_realme_GT7pro.zip 里的 lz4kds-ksu-6.6.118.zip"
-        lz4_line = "LZ4KDS 未纳入本 kit；基线使用 %s" % lz4_name
+        lz4_name = "（未纳入）"
+        lz4_line = "LZ4KDS 未纳入本 kit"
+        lz4_row = "| 内存压缩（可选） | 未纳入 | 可单独安装 LZ4KDS 模块 |"
     node_lines = []
     for t in ctx["dtbo"]["targets"]:
         n = t["nodes"]
@@ -272,127 +245,100 @@ def render_manifest(ctx):
                           % (t["entry"], n.get("version_type", "缺失"),
                              n.get("config_type", "缺失")))
     nodes = "\n".join(node_lines)
+    userspace_row = ("| 风驰用户态 | `%s` | manager + `libhmbird_v1/v2.so`，"
+                     "boot_completed 起 manager；不写分区 |" % userspace_name) if userspace_name else ""
+    userspace_line = ("userspace %s  %s" % (ctx["userspace"]["sha256"], userspace_name)
+                      if userspace_name else "userspace 未纳入")
+    userspace_step = """### 第 3 步：风驰用户态（manager + libhmbird_v1/v2）
+
+```bash
+adb push %s /sdcard/
+```
+
+在 BakaSU/KernelSU 管理器里安装，重启。它把 `oplusHmbirdBpfManager` 与
+`libhmbird_v1.so`/`libhmbird_v2.so` 放到 `/data/adb/modules/hmbird_userspace/`，
+由模块自己的 initrc 在 `sys.boot_completed=1` 启动 manager。
+
+```bash
+adb shell 'su -c "cat /data/adb/modules/hmbird_userspace/run.log"'
+adb shell 'su -c "cat /proc/sys/hmbird/common/hmbird_manager_register"'
+# 期望不是 none，形如 oplusHmbirdBpfM <pid>（comm 只有 15 字节）
+adb shell 'su -c "cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor"'
+# 期望 hmbird
+```
+""" % userspace_name if userspace_name else "### 第 3 步：风驰用户态（未纳入本 kit）\n\n本 kit 没带 hmbird_userspace 模块，manager 不会启动。\n"
     return """# RMX5010（realme GT7 Pro）刷写清单
 
-本清单由 `tools/flash/build_flash_kit.py` 生成。所有文件只在电脑上组装，
-本文中的命令需要你自己在手机上执行；仓库本身不刷机。
+本清单由 `tools/flash/build_flash_kit.py` 生成。文件只在电脑上组装，命令由你
+在手机上执行；仓库不刷机。
 
 ## 0. 这套组合是什么
 
 | 组成 | 文件 | 作用 |
 |---|---|---|
-| DTBO | `dtbo_hmbird_ext.img` | 给 `/soc/oplus,hmbird` 注入 `version_type=HMBIRD_OGKI` 与 `config_type=HMBIRD_EXT` |
-| 内核 | `%s` | `enable_hmbird_ext=true` 构建的 sched_ext 内核（含 vendor KO 强制加载补丁） |
-| 内存压缩（基线同款，可选） | `%s` | LZ4KDS KernelSU 模块，early-init 替换 zram 驱动；不写分区 |
-| 二代风驰 | `%s` | hmbird_II KernelSU 模块，early-init 加载 `oplus_bsp_sched_ext.ko`；不写分区 |
+| DTBO | `dtbo_hmbird_ext.img` | 注入 `version_type=HMBIRD_OGKI` 与 `config_type=HMBIRD_EXT` |
+| 内核 | `%s` | sched_ext 内核；**hmbird_II（kfunc/调速器/sysctl）已编进 vmlinux**，不再有独立 KO |
+%s
+%s
 
 校验和：
 
 ```text
-dtbo   %s  %s
-AK3    %s  %s
+dtbo       %s  dtbo_hmbird_ext.img
+AK3        %s  %s
 %s
-hmbird %s  %s
+%s
 ```
 
-`dtbo_hmbird_ext.img` 的 DTBO total_size=%d，文件 %s；目标 entry：
+`dtbo_hmbird_ext.img` 的 DTBO total_size=%d，文件 %s（整分区）；
+`0x703000` 的 AVB0 尾部保留，AVBf.original_image_size 与 dtbo hash
+descriptor 的 image_size/摘要已更新（签名不重签，设备必须已关闭 AVB 验证）。
+目标 entry：
 
 %s
 
-## 1. 已验证基线（真机刷入并开机成功）
+## 1. 刷前准备
 
-用户提供的基线组合是 `%s` + `%s` + `%s`，用于校正本清单：
-
-- 内核版本串 `%s`，构建时间 `Wed Jul 22 09:32:35 UTC 2026`；
-  `module_layout=0x4e276f37`，与设备原厂 KO 一致，`wake_up_process` /
-  `set_cpus_allowed_ptr` / `sched_show_task` 也与原厂 CRC 一致。说明
-  **不开 sched_ext 的普通内核可以和原厂 vendor_boot KO 共存**。
-- 基线 dtbo 只在 0x6018 的两个 entry 注入 `version_type=HMBIRD_OGKI`，
-  没有 `config_type`；所以它只验证了 Ace 6 in-tree 风驰。**不要直接拿
-  `dtbo_hmbird_full_fit.img` 刷 hmbird_II 组合**，它缺少
-  `config_type=HMBIRD_EXT`，模块 init 会打印
-  `hmbird: sched_ext[init] no config dts.` 并返回 -1。
-- 基线 LZ4KDS 模块是 KernelSU 模块（内层 `lz4kds-ksu-6.6.118.zip`），
-  early-init 用 bind mount 接管 zram，不改 boot/vendor_dlkm 分区。
-
-本清单里的 sched_ext 内核会给 `task_struct`/`struct rq` 增加字段，并把
-`module_layout` 等 CRC 改掉（CI 实测 `0xabd4257a`）。因此内核必须带
-`vendor_ko_force_load.patch` + `CONFIG_MODULE_FORCE_LOAD=y`，让原厂
-ufs/iommu/clk/pinctrl 等首阶段 KO 以 taint 方式继续加载；同时
-`CONFIG_HMBIRD_SCHED` 已关闭，避免 in-tree hmbird 与 hmbird_II 抢
-`hmbird` governor。**没有这两项的内核不要刷**，会在挂载 /data 前失败。
-
-## 2. 刷前准备
-
-1. bootloader 已解锁，AVB 验证已关闭（刷 dtbo 会破坏原厂 AVB footer）。
-2. 备份当前 boot / init_boot / dtbo / vendor_boot / vendor_dlkm：
+1. bootloader 已解锁，AVB 验证已关闭（改 dtbo 会破坏原厂签名）。
+2. 备份 boot / init_boot / dtbo / vendor_boot / vendor_dlkm：
 
 ```bash
 adb shell 'su -c "mkdir -p /sdcard/rmx5010-backup"'
 for p in boot init_boot dtbo vendor_boot vendor_dlkm; do
-  adb shell "su -c \\\"dd if=/dev/block/by-name/${p}\\$(getprop ro.boot.slot_suffix) of=/sdcard/rmx5010-backup/${p}.img\\\""
+  adb shell "su -c \\"dd if=/dev/block/by-name/${p}\\$(getprop ro.boot.slot_suffix) of=/sdcard/rmx5010-backup/${p}.img\\""
   adb pull "/sdcard/rmx5010-backup/${p}.img" "./rmx5010-backup-${p}.img"
 done
 ```
 
-3. 确认 `adb` / `fastboot` 可用，且手机当前槽位：
+3. 先确认当前槽位：`fastboot getvar current-slot`。
 
-```bash
-fastboot getvar current-slot
-```
+## 2. 刷写顺序
 
-## 3. 刷写顺序（严格按这个顺序）
-
-| 顺序 | 刷什么 | 到哪个分区 | 怎么刷 | 刷完确认 |
-|---|---|---|---|---|
-| 1 | `dtbo_hmbird_ext.img` | `dtbo`（A/B：`dtbo_a`/`dtbo_b`） | `fastboot flash dtbo` | 第 5 节 1 条 |
-| 2 | `%s` | `boot` / `init_boot`（由 AK3 自己判断） | BakaSU/KernelSU 管理器刷入 AK3 zip | 第 5 节 2、3 条 |
-| 3 | `%s` | 不写分区（KernelSU 模块） | 管理器安装模块 | 第 5 节 7 条（可选） |
-| 4 | `%s` | 不写分区（KernelSU 模块） | 管理器安装模块 | 第 5 节 4、5、6 条 |
-
-### 第 1 步：dtbo
+| 顺序 | 刷什么 | 落点 | 方式 |
+|---|---|---|---|
+| 1 | `dtbo_hmbird_ext.img` | `dtbo`（A/B） | `fastboot flash dtbo dtbo_hmbird_ext.img` |
+| 2 | `%s` | `boot` / `init_boot` | BakaSU/KernelSU 管理器刷 AK3 zip |
+| 3 | `%s` | 不写分区 | 管理器安装用户态模块 |
+%s
+### 第 1 步：DTBO
 
 ```bash
 fastboot flash dtbo dtbo_hmbird_ext.img
 fastboot reboot bootloader
 ```
 
-`fastboot flash dtbo` 会写到当前槽；要显式指定就先用 `current-slot` 查出来，
-再用 `fastboot flash dtbo_a dtbo_hmbird_ext.img`（或 `dtbo_b`）。
+### 第 2 步：内核（含内置 hmbird_II）
 
-### 第 2 步：内核
+把 `%s` 推到手机，在 BakaSU/KernelSU 管理器里“安装 → 从本地安装”，重启。
+它只写 boot/init_boot；hmbird_II 已编进内核，**不需要再装 hmbird_II 模块**。
+内核没起来不要继续装用户态模块。
 
-把 `%s` 推到手机，然后在 BakaSU/KernelSU 管理器里选择“安装 → 从本地
-安装”，选这个 zip，装完重启；或者用支持 AnyKernel3 的 recovery 刷入。
-这个包只会写 boot/init_boot，不会碰 dtbo 和 vendor_dlkm。
+%s
 
-```bash
-adb push %s /sdcard/
-```
+## 3. 回滚
 
-重启后先按第 5 节 2、3 条确认内核；**内核没起来不要继续装模块**。
-
-### 第 3 步：LZ4KDS（基线同款，可选）
-
-从 `LZ4KDS_module_realme_GT7pro` artifact 里解出内层
-`lz4kds-ksu-6.6.118.zip`，推进手机，在管理器里安装，重启。它和 hmbird_II
-都用 early-init，但两者改的是不同子系统（zram vs sched_ext），互不依赖。
-
-### 第 4 步：hmbird_II
-
-```bash
-adb push %s /sdcard/
-```
-
-在 BakaSU/KernelSU 管理器里安装这个 zip，重启。安装脚本会检查：
-dtbo 的 `config_type` 必须是 `HMBIRD_EXT`，内核 `/proc/kallsyms` 里必须有
-`ext_sched_class`，否则直接 abort。模块把 KO 放到
-`/metadata/<ksu>/hmbird_ii/`，由 early-init 在 vendor init 之前加载。
-
-## 4. 回滚
-
-1. 管理器里卸载 `hmbird_ii`（和可选的 LZ4KDS）模块，重启。
-2. 用第 2 节备份的镜像回刷：
+1. 管理器卸载 `hmbird_userspace`（和可选的 LZ4KDS）模块，重启。
+2. 回刷备份：
 
 ```bash
 fastboot flash dtbo ./rmx5010-backup-dtbo.img
@@ -403,188 +349,62 @@ fastboot flash vendor_dlkm ./rmx5010-backup-vendor_dlkm.img
 fastboot reboot
 ```
 
-只回刷内核（不换 dtbo）时，Ace 6 内核仍能读到 `version_type`，hmbird_II
-不会加载（没有 `sched_ext` 符号），属于安全回退。
-
-## 5. 开机验证（逐条应通过）
-
-以下命令用 `adb shell` 执行；前 4 条在刷完内核第一次开机后就能查。
-
-1. DT 节点（dtbo 是否真的生效）：
+## 4. 开机验证
 
 ```bash
 adb shell cat /proc/device-tree/soc/oplus,hmbird/version_type/type   # HMBIRD_OGKI
 adb shell cat /proc/device-tree/soc/oplus,hmbird/config_type/type    # HMBIRD_EXT
-```
-
-2. 内核版本与强制加载：
-
-```bash
 adb shell uname -r
-# 默认应为 %s（自定义过 custom_kernel_suffix 则以构建产物为准）
-adb shell cat /proc/sys/kernel/tainted
-# 非 0 是预期的：原厂 KO 的 CRC 与 sched_ext 内核不一致，被强制加载打上 taint
-adb shell dmesg | grep -E "disagrees about version|kernel tainted" | tail
+adb shell su -c 'ls /proc/sys/hmbird_II; cat /proc/sys/hmbird_II/busy_pct; cat /proc/sys/hmbird_II/scx_enabled'
+adb shell su -c 'cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor'  # hmbird
+adb shell su -c 'cat /proc/sys/hmbird/common/hmbird_manager_register'           # 非 none
+adb shell su -c 'cat /data/adb/modules/hmbird_userspace/run.log'
+adb shell su -c 'dmesg | grep -Ei "hmbird|sched_ext|scx" | tail -50'
 ```
 
-3. 首阶段 KO 真的起来了（否则 /data 挂不上）：
+- `/proc/sys/hmbird_II` 与 `busy_pct` 存在 = 内置 hmbird_II 已初始化；
+- `scaling_governor=hmbird`、`manager_register` 非 none = manager 已注册并切了 governor；
+- run.log 出现 `not found in kernel or module BTFs` 说明 kfunc 又没暴露，先查
+  `CONFIG_OPLUS_BSP_SCHED_EXT=y` 与 `System.map`。
+- 相机场景：进相机 4K60/连拍，看 `/proc/oplus_hmbird/scene_stat` 与
+  `/sys/devices/system/cpu/cpufreq/policy*/hmbird/soft_freq_*`。
 
-```bash
-adb shell lsmod | grep -E "ufs|iommu|pinctrl|clk" | head
-adb shell dmesg | grep -i "disagrees about version" | tail
-# 允许出现 warning/taint；不能出现模块 load 失败导致的 -ENOEXEC 大量报错
-```
+## 5. 已知边界
 
-4. hmbird_II 模块是否加载：
-
-```bash
-adb shell lsmod | grep oplus_bsp_sched_ext
-adb shell ls /proc/sys/hmbird_II
-adb shell cat /data/adb/modules/hmbird_ii/early.log
-# 期望最后一行：ok: oplus_bsp_sched_ext loaded
-adb shell dmesg | grep -Ei "hmbird|sched_ext" | tail -50
-# 不能有：hmbird: sched_ext[init] no config dts.
-```
-
-5. 调速器是否被 hmbird_II 注册（注册 ≠ 在工作）：
-
-```bash
-adb shell cat /sys/devices/system/cpu/cpufreq/policy0/scaling_available_governors  # 含 hmbird
-adb shell cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor            # 由用户态 manager 切换
-adb shell cat /proc/sys/hmbird_II/hmbird_debug
-```
-
-> realme 原厂只有 manager 壳，缺 `libhmbirdm.so`/`vendor.oplus.hmbird.apex`，且
-> manager 的 rc 只在 `ro.kernel.version=6.12/6.18` 启动；在 6.6 上
-> `scaling_governor` 通常仍是 `walt`，hmbird 不会调频。原因、场景表和继续移植的
-> 顺序见 `patch/sched_ext/RUNTIME.md`；只读判定：
-> `adb shell su -c 'sh -s' < tools/hmbird/verify_hmbird.sh`。
-
-6. 风驰控制面与 BPF 调度器：
-
-```bash
-adb shell ls /proc/sys/hmbird_II
-adb shell cat /proc/sys/hmbird_II/frame_per_sec
-adb shell dmesg | grep -Ei "hmbird_II|scx" | tail -50
-```
-
-7. 可选：LZ4KDS 生效（如果刷了第 3 步）：
-
-```bash
-adb shell cat /sys/block/zram0/comp_algorithm
-adb shell cat /data/adb/modules/lz4kds/early.log
-```
-
-## 6. 已知边界
-
-- 本文的内核路径是 `enable_hmbird_ext=true`（sched_ext），和基线里不开
-  sched_ext 的内核不是同一份 ABI；原厂 vendor KO 是靠强制加载补丁继续工作的，
-  这是有意的取舍，不是“ABI 没变”。
-- 本组合不改 vendor_dlkm / vendor_boot 分区，所以原厂同名
-  `oplus_bsp_sched_ext.ko` 仍在 vendor_boot ramdisk 里；它在 sched_ext 内核上
-  会因缺 `hmbird_sched_class` 等符号加载失败，正好由 hmbird_II 模块取代。
-- 如果设备升级了 OTA，请用新 ROM 的 `dtbo.img` 重新跑一遍本工具；不要直接
-  复用旧 dtbo。
+- 内置 hmbird_II 用 late_initcall；如果开机早期 dmesg 出现
+  `hmbird: sched_ext[init] ... failed`，先查 dtbo `config_type` 与 sched_ext 符号。
+- `hb_bpf_boost_soft_min_freq`、`hb_bpf_kick_cpu_if_idle` 仍是安全空实现，
+  topapp boost 表恒空；v2 的相机软最低频/top-app boost/LPM/idle kick 不会生效。
+- 原厂 vendor_boot 的 KO 靠 `CONFIG_MODULE_FORCE_LOAD` 以 taint 方式加载，
+  不是 ABI 兼容；保留 boot/dtbo 回退方案。
 """ % (
         ak3_name,
-        lz4_name,
-        ksu_name,
-        ctx["dtbo"]["sha256"], "dtbo_hmbird_ext.img",
+        userspace_row,
+        lz4_row,
+        ctx["dtbo"]["sha256"],
         ctx["ak3"]["sha256"], ak3_name,
+        userspace_line,
         lz4_line,
-        ctx["ksu"]["sha256"], ksu_name,
         ctx["dtbo"]["total_size"], _fmt_size(ctx["dtbo"]["bytes"]),
         nodes,
-        BASELINE_AK3, BASELINE_DTBO, BASELINE_LZ4,
-        BASELINE_VERSION,
         ak3_name,
-        lz4_name,
-        ksu_name,
+        userspace_name,
+        "| 4 | `%s` | 不写分区 | 管理器安装（可选） |\n" % lz4_name if ctx.get("lz4") else "",
         ak3_name,
-        ak3_name,
-        ksu_name,
-        BASELINE_VERSION,
+        userspace_step,
     )
-
-
-def add_userspace_steps(manifest, ksu_name, userspace_name, userspace_sha, stock_size):
-    # 0 节目录表 + 3 节刷写表都补一行。
-    combo = ("| 二代风驰 | `%s` | hmbird_II KernelSU 模块，early-init 加载 "
-             "`oplus_bsp_sched_ext.ko`；不写分区 |\n" % ksu_name)
-    if combo in manifest:
-        manifest = manifest.replace(
-            combo,
-            combo + "| 风驰用户态 | `%s` | manager + `libhmbird_v1/v2.so`，"
-            "boot_completed 起 manager；不写分区 |\n" % userspace_name, 1)
-    line = [l for l in manifest.splitlines() if l.startswith("hmbird ") and ksu_name in l]
-    if line:
-        manifest = manifest.replace(
-            line[0] + "\n",
-            line[0] + "\nuserspace %s  %s\n" % (userspace_sha, userspace_name), 1)
-    manifest = manifest.replace(
-        "；目标 entry：",
-        "；整分区 %d 字节，`0x703000` 的 AVB0 尾部保留，"
-        "AVB 尺寸/摘要已更新（签名不重签）；目标 entry：" % stock_size, 1)
-    row = ("| 4 | `%s` | 不写分区（KernelSU 模块） | 管理器安装模块 | 第 5 节 4、5、6 条 |\n"
-           % ksu_name)
-    if row not in manifest:
-        die("FLASH.md 模板里找不到 hmbird_II 表格行，无法插入用户态模块")
-    manifest = manifest.replace(
-        row,
-        row + "| 5 | `%s` | 不写分区（KernelSU 模块） | 管理器安装模块 | 第 5 节 8 条 |\n"
-        % userspace_name, 1)
-    step = """### 第 5 步：hmbird 用户态（manager + libhmbird_v1/v2）
-
-```bash
-adb push %s /sdcard/
-```
-
-在 BakaSU/KernelSU 管理器里安装这个 zip，重启。它把
-`oplusHmbirdBpfManager` 与 `libhmbird_v1.so`/`libhmbird_v2.so` 放在
-`/data/adb/modules/hmbird_userspace/`，由模块自己的 initrc 在
-`sys.boot_completed=1` 启动 manager；不需要改 /system_ext。
-
-验证：
-
-```bash
-adb shell 'su -c "cat /proc/sys/hmbird/common/hmbird_manager_register"'
-# 期望不是 none，形如 oplusHmbirdBpfM <pid>（comm 只有 15 字节）
-adb shell 'su -c "ls /data/adb/modules/hmbird_userspace/lib"'
-adb shell 'su -c "cat /data/adb/modules/hmbird_userspace/run.log"'
-adb shell 'su -c "cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor"'
-```
-
-""" % userspace_name
-    marker = "## 4. 回滚"
-    if marker not in manifest:
-        die("FLASH.md 模板里找不到回滚章节，无法插入用户态步骤")
-    manifest = manifest.replace(marker, step + marker, 1)
-    vmark = "## 6. 已知边界"
-    if vmark not in manifest:
-        die("FLASH.md 模板里找不到已知边界章节，无法插入用户态验证项")
-    verify = """8. hmbird 用户态 manager 已注册（如果装了第 5 步）：
-
-```bash
-adb shell 'su -c "cat /proc/sys/hmbird/common/hmbird_manager_register"'
-# 期望不是 none，形如 oplusHmbirdBpfM <pid>
-adb shell 'su -c "cat /data/adb/modules/hmbird_userspace/run.log"'
-adb shell 'su -c "cat /proc/sys/hmbird_II/scx_enabled"'
-```
-
-"""
-    return manifest.replace(vmark, verify + vmark, 1)
 
 
 def build(args):
     stock = pathlib.Path(args.stock_dtbo)
     ak3 = pathlib.Path(args.ak3)
-    ksu = pathlib.Path(args.hmbird_ksu)
     userspace = pathlib.Path(args.hmbird_userspace) if getattr(args, "hmbird_userspace", "") else None
     lz4 = pathlib.Path(args.lz4_ksu) if getattr(args, "lz4_ksu", "") else None
-    for p in filter(None, (stock, ak3, ksu, userspace, lz4)):
+    for p in filter(None, (stock, ak3, userspace, lz4)):
         if not p.is_file():
             die("输入不存在: %s" % p)
-    if stock.resolve() in {ak3.resolve(), ksu.resolve(), lz4.resolve() if lz4 else None}:
+    if stock.resolve() in {ak3.resolve(), userspace.resolve() if userspace else None,
+                           lz4.resolve() if lz4 else None}:
         die("--stock-dtbo 不能和 AK3/模块是同一个文件")
 
     out = pathlib.Path(args.out)
@@ -593,7 +413,6 @@ def build(args):
     out.mkdir(parents=True, exist_ok=True)
 
     ak3_info = inspect_ak3(ak3)
-    ksu_info = inspect_hmbird_ksu(ksu)
     userspace_info = inspect_userspace_ksu(userspace) if userspace else None
     lz4_info = inspect_lz4_ksu(lz4) if lz4 else None
 
@@ -605,7 +424,6 @@ def build(args):
     dtbo_info = verify_dtbo(dtbo_out, args.project_id, args.type, args.config_type)
 
     shutil.copy2(ak3, out / ak3.name)
-    shutil.copy2(ksu, out / ksu.name)
     if userspace:
         shutil.copy2(userspace, out / userspace.name)
     if lz4:
@@ -613,17 +431,12 @@ def build(args):
 
     ctx = {
         "ak3": ak3_info,
-        "ksu": ksu_info,
         "userspace": userspace_info,
         "lz4": lz4_info,
         "dtbo": dtbo_info,
         "stock": {"path": str(stock), "sha256": sha256(stock)},
     }
     manifest = render_manifest(ctx)
-    if userspace_info:
-        manifest = add_userspace_steps(
-            manifest, ksu.name, userspace.name, userspace_info["sha256"],
-            len(stock.read_bytes()))
     (out / "FLASH.md").write_text(manifest, encoding="utf-8")
 
     lines = [
@@ -631,7 +444,6 @@ def build(args):
         "# stock dtbo  %s  %s" % (ctx["stock"]["sha256"], stock),
         "%s  dtbo_hmbird_ext.img" % dtbo_info["sha256"],
         "%s  %s" % (ak3_info["sha256"], ak3.name),
-        "%s  %s" % (ksu_info["sha256"], ksu.name),
     ]
     if userspace_info:
         lines.append("%s  %s" % (userspace_info["sha256"], userspace.name))
@@ -645,7 +457,6 @@ def build(args):
     print("ok: %s" % out)
     print("  dtbo_hmbird_ext.img  %s" % dtbo_info["sha256"])
     print("  %s  %s" % (ak3.name, ak3_info["sha256"]))
-    print("  %s  %s" % (ksu.name, ksu_info["sha256"]))
     if userspace_info:
         print("  %s  %s" % (userspace.name, userspace_info["sha256"]))
     print("  FLASH.md")
@@ -655,7 +466,6 @@ def main():
     ap = argparse.ArgumentParser(description="组装 RMX5010 可刷组合并生成刷写清单")
     ap.add_argument("--stock-dtbo", required=True, help="原厂 dtbo.img")
     ap.add_argument("--ak3", required=True, help="enable_hmbird_ext=true 的 AK3 zip")
-    ap.add_argument("--hmbird-ksu", required=True, help="hmbird_II KernelSU 模块 zip")
     ap.add_argument("--hmbird-userspace", default="",
                     help="hmbird 用户态 KernelSU 模块 zip（libhmbird_v1/v2 + manager）")
     ap.add_argument("--lz4-ksu", default="", help="可选：LZ4KDS KernelSU 模块 zip（内层）")

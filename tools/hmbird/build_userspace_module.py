@@ -36,7 +36,7 @@ name=风驰 hmbird 用户态（一加15 16.0 插件 / RMX5010 6.6）
 version=0.1-r0
 versionCode=1
 author=LMQ00
-description=一加15 16.0 的 oplusHmbirdBpfManager + libhmbird_v1/v2.so（强制 v__VERSION__）；开机后启动 manager，配合 hmbird_II 内核模块加载 BPF 调度器。需先刷 bpf_core_kfuncs 内核与 HMBIRD_EXT dtbo
+description=一加15 16.0 的 oplusHmbirdBpfManager + libhmbird_v1/v2.so（强制 v__VERSION__）；开机后启动 manager，配合内核内置 hmbird_II 加载 BPF 调度器。需先刷带内置 hmbird_II 的 AK3 与 HMBIRD_EXT dtbo
 """
 
 CUSTOMIZE = """#!/system/bin/sh
@@ -62,7 +62,7 @@ for s in hb_bpf_boost_soft_min_freq hb_bpf_cfg_busy_pct_get hb_bpf_cfg_hmbird_fe
 	 hb_bpf_get_topapp_boost_tbl hb_bpf_kick_cpu_if_idle hb_bpf_lpm_disallow_touch \
 	 hb_bpf_sched_hook_excuting hb_bpf_task_prio_type; do
 	grep -qw "$s" /proc/kallsyms 2>/dev/null || \
-		abort "内核模块缺少 v2 kfunc $s，先刷新版 hmbird_II 模块"
+		abort "内核缺少 v2 kfunc $s（内置 hmbird_II 没编进来），先刷新版 AK3"
 done
 [ -f "$MODPATH/bin/oplusHmbirdBpfManager" ] || abort "模块包缺少 manager"
 # manager 的 DT_NEEDED 同时有 v1/v2，两个库缺一个 exec 就会失败。
@@ -71,10 +71,10 @@ for l in libhmbird_v1.so libhmbird_v2.so; do
 done
 
 if [ -f /proc/sys/hmbird/common/hmbird_manager_register ]; then
-	ui_print "- hmbird_II 内核模块已加载"
+	ui_print "- 内核内置 hmbird_II 已初始化"
 else
-	ui_print "! 还没有 /proc/sys/hmbird/common/hmbird_manager_register"
-	ui_print "! 先装 hmbird_II KernelSU 模块并重启，否则 manager 注册会失败"
+	ui_print "! 没有 /proc/sys/hmbird/common/hmbird_manager_register"
+	ui_print "! 当前内核没编进 hmbird_II，先刷 enable_hmbird_ext=true 的新 AK3"
 fi
 
 set_perm_recursive "$MODPATH" 0 0 0755 0644

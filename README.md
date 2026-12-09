@@ -14,8 +14,8 @@
 
 - LZ4K / LZ4KD in-tree 压缩 + HybridSwap zram 驱动 + KSU 侧载模块 + RMX5010 原厂 CRC 预检
 - Ace 6 完美风驰 SCX（Numbersf/SCHED_PATCH `fengchi_oneplus_ace_6.patch`）
-- 二代风驰内核侧：6.12 sched_ext 回移到 6.6.118 + `oplus_bsp_sched_ext.ko`
-  （hmbird_II kfunc/调速器/sysctl），并补 `bpf_iter_bits*`/`bpf_cpumask_weight`
+- 二代风驰内核侧：6.12 sched_ext 回移到 6.6.118，hmbird_II
+  （kfunc/调速器/sysctl）**编进 vmlinux**，并补 `bpf_iter_bits*`/`bpf_cpumask_weight`
   供一加 15 的 BPF 调度器使用，见 `patch/sched_ext/`
 - DTBO 注入 `oplus,hmbird/version_type = HMBIRD_OGKI` 与
   `oplus,hmbird/config_type = HMBIRD_EXT`（仅 0x6018 的两个 overlay）
@@ -28,7 +28,7 @@
 .github/workflows/Build_rmx5010.yml   # 单机型构建工作流
 patch/lz4kds/                          # LZ4KDS 实现（intree/driver/module/abi/scripts）
 patch/fengchi/                         # Ace 6 风驰补丁、提取文件、apply 脚本
-patch/sched_ext/                       # 6.12 sched_ext 回移 + hmbird_II 模块
+patch/sched_ext/                       # 6.12 sched_ext 回移 + 内置 hmbird_II
 patch/Fix_Screen_Flickering.patch      # 6.6.118 屏幕闪烁修复
 patch/adios_ioscheduler_6.6.patch      # 可选 ADIOS
 tools/dtbo/patch_hmbird_dtbo.py        # DTBO 注入工具（本地）
@@ -93,12 +93,13 @@ CI 里用 `enable_hmbird_ext=true` 走这条路径（同时跳过 Ace 6）。
   （ufs/iommu/clk/pinctrl 等首阶段模块）以 taint 方式继续加载，而不是
   `-ENOEXEC` 直接拒绝；**这是有意的 ABI 取舍，不是“ABI 兼容”**；
 - 关闭 `CONFIG_HMBIRD_SCHED`，避免 in-tree hmbird 的 `hmbird`/`scx`
-  governor 和 `/proc/sys/hmbird_II` 与 hmbird_II 模块抢注册。
+  governor 和 `/proc/sys/hmbird_II` 与 hmbird_II 抢注册。
 
-`hmbird_II` 模块由 `patch/sched_ext/package_ksu_module.sh` 打成
-KernelSU 模块（`hmbird_II_ksu-6.6.118.zip`），early-init 时 `insmod`，
-不写 boot/vendor_boot/vendor_dlkm 分区。细节、基线对比和风险见
-`patch/sched_ext/README.md`。
+`hmbird_II` 现在用 `CONFIG_OPLUS_BSP_SCHED_EXT=y` **编进 vmlinux**
+（`late_initcall`），不再打独立 KO/KernelSU 模块。原因是 realme 的 vendor
+模块 BTF 与本内核 BTF 不匹配，libbpf 加载模块 BTF 时会中途失败，用户态
+manager 解析不到 `hb_bpf_*`；编进内核后 kfunc 直接在内核 BTF 里。细节、
+基线对比和风险见 `patch/sched_ext/README.md`。
 
 ## DTBO：HMBIRD_OGKI
 
@@ -151,7 +152,6 @@ hmbird_II 与 hmbird 用户态 KernelSU 模块组装成一个目录，并生成�
 python3 tools/flash/build_flash_kit.py \
   --stock-dtbo  /path/dtbo.img \
   --ak3         /path/AK3_<ksuver>_realme_GT7pro_BakaSU.zip \
-  --hmbird-ksu  /path/hmbird_II_ksu-6.6.118.zip \
   --hmbird-userspace /path/hmbird_userspace_ksu-6.6.118.zip \
   --lz4-ksu     /path/lz4kds-ksu-6.6.118.zip \
   --out         ./out/flash-kit
@@ -159,8 +159,8 @@ python3 tools/flash/build_flash_kit.py \
 
 顺序固定为：备份 → `fastboot flash dtbo`（整分区 25,165,824 字节，保留
 AVB0 尾部并更新 AVB 尺寸/摘要）→ BakaSU 管理器刷 AK3 → 重启并确认内核 →
-安装 LZ4KDS（可选）、hmbird_II 模块、hmbird 用户态模块（manager + v1/v2
-插件）→ 重启验证。`hmbird_userspace_ksu` 由
+安装 LZ4KDS（可选）与 hmbird 用户态模块（manager + v1/v2 插件）→ 重启验证。
+hmbird_II 已在内核里，不再单独装模块。`hmbird_userspace_ksu` 由
 `tools/hmbird/build_userspace_module.py` 从一加 15 16.0 的 manager 与
 `libhmbird_v1.so`/`libhmbird_v2.so` 打出。
 开机后必须能看到：
@@ -168,8 +168,8 @@ AVB0 尾部并更新 AVB 尺寸/摘要）→ BakaSU 管理器刷 AK3 → 重启�
 ```bash
 cat /proc/device-tree/soc/oplus,hmbird/version_type/type   # HMBIRD_OGKI
 cat /proc/device-tree/soc/oplus,hmbird/config_type/type    # HMBIRD_EXT
-lsmod | grep oplus_bsp_sched_ext
 ls /proc/sys/hmbird_II
+cat /proc/sys/hmbird_II/busy_pct
 cat /sys/devices/system/cpu/cpufreq/policy0/scaling_available_governors  # 含 hmbird
 ```
 

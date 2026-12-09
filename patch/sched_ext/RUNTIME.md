@@ -247,9 +247,32 @@ stock 一致），v2 插件用它判断调度器是否已启用；`qos_min_boost
 与 idle kick 仍未生效。验收只能写“v2 调度器已加载/SCENE 已进/调频链路通”，
 不能写“v2 已完整生效”。
 
+### 5.2 为什么 hmbird_II 改成编进 vmlinux
+
+2026-12-09 真机刷入独立 `oplus_bsp_sched_ext.ko` 后，manager 能启动，但
+`/data/adb/modules/hmbird_userspace/run.log` 里三个 skeleton 全部 -22：
+
+```text
+libbpf: btf: type [142790]: referenced type [141768] is not FUNC_PROTO
+libbpf: failed to load module [qti_thermal_vendor_hooks]'s BTF object #2: -22
+libbpf: extern (func ksym) 'hb_bpf_cfg_coefficient_get': not found in kernel or module BTFs
+libbpf: failed to load BPF skeleton 'hmbird_II': -22
+```
+
+连老 kfunc 都找不到，说明不是 v2 的 8 个新 kfunc 的问题，而是 libbpf 在加载
+vendor 模块 BTF 时被坏模块（qti_thermal_vendor_hooks）打断，hmbird_II 的
+模块 BTF 没被纳入解析。内核 BTF 被 sched_ext 回移改动后，stock vendor 模块
+的 split BTF 与本内核不再匹配，这个错误会一直存在。
+
+因此本目录改为 `CONFIG_OPLUS_BSP_SCHED_EXT=y`：hmbird_II 的 `hb_bpf_*`
+直接进 vmlinux BTF，libbpf 解析 extern 时不再依赖模块 BTF；`main.c` 用
+`late_initcall`，等 cpufreq/topology 就绪后再初始化。CI 用 System.map
+断言内置符号，刷机包不再有 hmbird_II 模块。
+
 ## 6. 现有 FLASH.md 验证项的边界
 
-`FLASH.md` 第 3 节的检查只能证明“模块加载 + 控制面出现 + governor 注册”，
+`FLASH.md` 第 3 节的检查只能证明“内置 hmbird_II 初始化 + 控制面出现 +
+governor 注册”，
 **不能证明调频/调度在跑**。本机实测就是这组检查全过、但 `scaling_governor` 仍是
 `walt`、manager 未注册。判定“是否生效”请用
 `tools/hmbird/verify_hmbird.sh`，它把上面每条链路分开报 PASS/FAIL。

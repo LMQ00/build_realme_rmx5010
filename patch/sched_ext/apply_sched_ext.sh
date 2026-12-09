@@ -94,14 +94,24 @@ else
 	die "bpf_core_kfuncs.patch 无法应用（源码树不匹配）"
 fi
 
-echo "==> 安装 hmbird_II 模块源码"
+echo "==> 安装 hmbird_II 源码（编进 vmlinux）"
 install -d "$KDIR/drivers/oplus/sched_ext"
 cp -a "$HERE/module/." "$KDIR/drivers/oplus/sched_ext/"
 
 echo "==> 打开内核配置"
 DEFCONFIG="$KDIR/arch/arm64/configs/gki_defconfig"
 if [ -f "$DEFCONFIG" ]; then
-	for cfg in CONFIG_SCHED_CLASS_EXT=y CONFIG_OPLUS_BSP_SCHED_EXT=m; do
+	# hmbird_II 编进 vmlinux，而不是 .ko：realme 的 vendor 模块 BTF 与本内核
+	# BTF 不匹配时，libbpf 加载模块 BTF 会中途失败，看不到模块里的 kfunc；
+	# 编进 vmlinux 后 hb_bpf_* 直接在内核 BTF 里，manager 才能解析 extern。
+	if grep -qx 'CONFIG_OPLUS_BSP_SCHED_EXT=m' "$DEFCONFIG"; then
+		sed -i 's/^CONFIG_OPLUS_BSP_SCHED_EXT=m$/CONFIG_OPLUS_BSP_SCHED_EXT=y/' "$DEFCONFIG"
+		echo "    CONFIG_OPLUS_BSP_SCHED_EXT=m -> y（编进 vmlinux）"
+	elif grep -qx '# CONFIG_OPLUS_BSP_SCHED_EXT is not set' "$DEFCONFIG"; then
+		sed -i 's/^# CONFIG_OPLUS_BSP_SCHED_EXT is not set$/CONFIG_OPLUS_BSP_SCHED_EXT=y/' "$DEFCONFIG"
+		echo "    CONFIG_OPLUS_BSP_SCHED_EXT=y（替换 not set）"
+	fi
+	for cfg in CONFIG_SCHED_CLASS_EXT=y CONFIG_OPLUS_BSP_SCHED_EXT=y; do
 		if ! grep -qx "$cfg" "$DEFCONFIG"; then
 			printf '%s\n' "$cfg" >> "$DEFCONFIG"
 			echo "    + $cfg"
@@ -118,7 +128,7 @@ if [ -f "$DEFCONFIG" ]; then
 		echo "    + CONFIG_MODULE_FORCE_LOAD=y"
 	fi
 
-	# hmbird_II 模块自己注册 hmbird 调速器；in-tree hmbird 的 late_initcall
+	# 内置 hmbird_II 自己注册 hmbird 调速器；in-tree hmbird 的 late_initcall
 	# 也会注册同名 governor，二者只能留一个，否则模块 init 拿到 -EEXIST。
 	if grep -qx 'CONFIG_HMBIRD_SCHED=y' "$DEFCONFIG"; then
 		sed -i 's/^CONFIG_HMBIRD_SCHED=y$/# CONFIG_HMBIRD_SCHED is not set/' "$DEFCONFIG"

@@ -7,13 +7,12 @@
 |---|---|---|
 | `--stock-dtbo` | 设备当前/OTA 的 `dtbo.img` | 用 `tools/dtbo/patch_hmbird_dtbo.py` 注入 `HMBIRD_OGKI` + `HMBIRD_EXT` |
 | `--ak3` | CI `AK3_<ksuver>_realme_GT7pro_BakaSU` artifact 里的 AK3 zip | `enable_hmbird_ext=true` 构建的内核 |
-| `--hmbird-ksu` | CI `hmbird_II_ksu_realme_GT7pro` artifact 里的 `hmbird_II_ksu-6.6.118.zip` | hmbird_II KernelSU 模块 |
 | `--hmbird-userspace` | `tools/hmbird/build_userspace_module.py` 打出的 `hmbird_userspace_ksu-6.6.118.zip` | manager + libhmbird_v1/v2，不装它 hmbird 不会真正生效 |
 | `--lz4-ksu`（可选） | `LZ4KDS_module_realme_GT7pro` artifact 里的 `lz4kds-ksu-6.6.118.zip` | 基线同款 LZ4KDS 模块 |
 
 注意 GitHub artifact 外面还有一层 zip：`LZ4KDS_module_realme_GT7pro.zip`
-里面才是 `lz4kds-ksu-6.6.118.zip`，`hmbird_II_ksu_realme_GT7pro.zip` 里面才是
-`hmbird_II_ksu-6.6.118.zip`；本工具要的是内层模块 zip。
+里面才是 `lz4kds-ksu-6.6.118.zip`；本工具要的是内层模块 zip。
+hmbird_II 已编进 vmlinux，不再有独立模块 zip。
 
 ## 用法
 
@@ -21,7 +20,6 @@
 python3 tools/flash/build_flash_kit.py \
   --stock-dtbo  /path/to/dtbo.img \
   --ak3         /path/to/AK3_<ksuver>_realme_GT7pro_BakaSU.zip \
-  --hmbird-ksu  /path/to/hmbird_II_ksu-6.6.118.zip \
   --hmbird-userspace /path/to/hmbird_userspace_ksu-6.6.118.zip \
   --lz4-ksu     /path/to/lz4kds-ksu-6.6.118.zip \
   --out         ./out/flash-kit
@@ -38,7 +36,6 @@ python3 tools/flash/build_flash_kit.py \
 out/flash-kit/
 ├── dtbo_hmbird_ext.img
 ├── AK3_<ksuver>_realme_GT7pro_BakaSU.zip
-├── hmbird_II_ksu-6.6.118.zip
 ├── hmbird_userspace_ksu-6.6.118.zip  # 传了 --hmbird-userspace 才有
 ├── lz4kds-ksu-6.6.118.zip          # 传了 --lz4-ksu 才有
 ├── FLASH.md                        # 逐分区、逐步骤的刷写清单与验证命令
@@ -52,9 +49,9 @@ out/flash-kit/
 1. 备份 boot / init_boot / dtbo / vendor_boot / vendor_dlkm。
 2. `fastboot flash dtbo dtbo_hmbird_ext.img`。
 3. 用 BakaSU/KernelSU 管理器刷 AK3 内核包，重启。
-4. 开机确认内核与 DT 节点，再安装 LZ4KDS（可选）和 hmbird_II 模块，重启。
+4. 开机确认内核与 DT 节点，再安装 LZ4KDS（可选）和 hmbird 用户态模块，重启。
 5. 用 `FLASH.md` 第 5 节的命令确认 `config_type=HMBIRD_EXT`、
-   `oplus_bsp_sched_ext` 已加载、`/proc/sys/hmbird_II` 存在、
+  `/proc/sys/hmbird_II` 存在（内置 hmbird_II）、
    `scaling_governor=hmbird`。
 
 ## 已验证基线

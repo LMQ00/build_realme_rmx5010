@@ -55,7 +55,7 @@ if [ -d "$DT" ]; then
 	VT=$(rd "$DT/version_type/type")
 	CT=$(rd "$DT/config_type/type")
 	info "version_type=${VT:-<空>} config_type=${CT:-<空>}"
-	[ "$CT" = "HMBIRD_EXT" ] && pass "config_type=HMBIRD_EXT（hmbird_II 模块的加载前提）" \
+	[ "$CT" = "HMBIRD_EXT" ] && pass "config_type=HMBIRD_EXT（内置 hmbird_II 的初始化前提）" \
 		|| fail "config_type 不是 HMBIRD_EXT：hmbird_common_init() 会直接返回 -1，kfunc 不注册"
 else
 	fail "没有 $DT：dtbo 没刷入 HMBIRD_OGKI/HMBIRD_EXT 注入版"

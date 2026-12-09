@@ -65,7 +65,7 @@ on:
         type: boolean
 
       enable_hmbird_ext:
-        description: "添加二代风驰（6.12 sched_ext + hmbird_II 模块，取代 Ace 6）"
+        description: "添加二代风驰（6.12 sched_ext + 内置 hmbird_II，取代 Ace 6）"
         required: true
         default: false
         type: boolean
@@ -106,7 +106,6 @@ jobs:
           set -euo pipefail
           bash -n patch/fengchi/apply_ace6_hmbird.sh
           bash -n patch/sched_ext/apply_sched_ext.sh
-          bash -n patch/sched_ext/package_ksu_module.sh
           for f in patch/sched_ext/module_ksu/*.sh; do bash -n "$f"; done
           python3 -m py_compile tools/dtbo/patch_hmbird_dtbo.py
           python3 -m py_compile tools/flash/build_flash_kit.py
@@ -942,6 +941,22 @@ jobs:
             fi
             grep " $s$" out/System.map
           done
+          # hmbird_II 编进 vmlinux：kfunc 必须出现在 System.map，否则用户态
+          # libbpf 解析 extern 时会报 not found in kernel or module BTFs。
+          for s in hmbird_prepare_and_check hb_bpf_cfg_coefficient_get \
+                   hb_bpf_task_prio_type hb_bpf_cfg_busy_pct_get \
+                   hb_bpf_boost_soft_min_freq; do
+            if ! grep -q " $s$" out/System.map; then
+              echo "::error::System.map 缺少内置 hmbird_II 符号 $s（CONFIG_OPLUS_BSP_SCHED_EXT 不是 y？）"
+              exit 1
+            fi
+            grep " $s$" out/System.map
+          done
+          if ! grep -qx "CONFIG_OPLUS_BSP_SCHED_EXT=y" out/.config; then
+            echo "::error::CONFIG_OPLUS_BSP_SCHED_EXT 不是 y，hmbird_II 没编进 vmlinux"
+            exit 1
+          fi
+          grep -x "CONFIG_OPLUS_BSP_SCHED_EXT=y" out/.config
           # 让 stock vendor_boot 的首阶段 KO 能过 check_version()；缺了这两项，
           # ufs/iommu/clk/pinctrl 会被 module_layout 拒绝，/data 挂不上。
           for cfg in "CONFIG_MODVERSIONS=y" "CONFIG_MODULE_FORCE_LOAD=y"; do
@@ -994,57 +1009,6 @@ jobs:
           python3 "${GITHUB_WORKSPACE}/patch/lz4kds/abi/check_abi.py" \
             --our-symvers out/vmlinux.symvers \
             --reference   "${GITHUB_WORKSPACE}/patch/lz4kds/abi/device_crc_reference.tsv"
-
-      - name: 🔧 Build hmbird_II module (编译 oplus_bsp_sched_ext.ko)
-        if: ${{ env.ENABLE_HMBIRD_EXT == 'true' }}
-        run: |
-          set -euo pipefail
-          export PATH="${GITHUB_WORKSPACE}/kernel_workspace/clang18/bin:${GITHUB_WORKSPACE}/kernel_workspace/build-tools/bin:$PATH"
-          cd kernel_workspace/common
-          # Makefile.modfinal needs scripts/module.lds from modules_prepare.
-          make LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
-            CC="$(pwd)/cc-wrapper" LD="$(pwd)/ld-wrapper" HOSTLD=ld.lld O=out \
-            modules_prepare
-          cp -f out/vmlinux.symvers out/Module.symvers
-          make -j$(nproc --all) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
-            CC="$(pwd)/cc-wrapper" LD="$(pwd)/ld-wrapper" HOSTLD=ld.lld O=out \
-            M=drivers/oplus/sched_ext modules
-          mkdir -p "${GITHUB_WORKSPACE}/sched_ext_module"
-          cp out/drivers/oplus/sched_ext/oplus_bsp_sched_ext.ko \
-            "${GITHUB_WORKSPACE}/sched_ext_module/"
-          # 16.0 v2 插件（libhmbird_v2.so）多调的 8 个 kfunc，缺一个 verifier 就拒绝加载。
-          for s in hb_bpf_boost_soft_min_freq hb_bpf_cfg_busy_pct_get \
-                   hb_bpf_cfg_hmbird_feat_get hb_bpf_get_topapp_boost_tbl \
-                   hb_bpf_kick_cpu_if_idle hb_bpf_lpm_disallow_touch \
-                   hb_bpf_sched_hook_excuting hb_bpf_task_prio_type; do
-            if ! llvm-nm out/drivers/oplus/sched_ext/oplus_bsp_sched_ext.ko | grep -qw "$s"; then
-              echo "::error::模块缺少 v2 kfunc $s"
-              exit 1
-            fi
-          done
-
-      - name: 📤 Upload hmbird_II module (上传 oplus_bsp_sched_ext.ko)
-        if: ${{ env.ENABLE_HMBIRD_EXT == 'true' }}
-        uses: actions/upload-artifact@v6
-        with:
-          name: hmbird_II_module_${{ env.DEVICES_NAME }}
-          path: ${{ github.workspace }}/sched_ext_module/*.ko
-          if-no-files-found: error
-
-      - name: 📦 Package hmbird_II KSU module (打包 hmbird_II 侧载模块)
-        if: ${{ env.ENABLE_HMBIRD_EXT == 'true' }}
-        run: |
-          set -euo pipefail
-          bash "${GITHUB_WORKSPACE}/patch/sched_ext/package_ksu_module.sh" \
-            "${GITHUB_WORKSPACE}/hmbird_ii_module" "${GITHUB_WORKSPACE}/sched_ext_module"
-
-      - name: 📤 Upload hmbird_II KSU module (上传 hmbird_II 侧载模块)
-        if: ${{ env.ENABLE_HMBIRD_EXT == 'true' }}
-        uses: actions/upload-artifact@v6
-        with:
-          name: hmbird_II_ksu_${{ env.DEVICES_NAME }}
-          path: ${{ github.workspace }}/hmbird_ii_module/*.zip
-          if-no-files-found: error
 
       - name: 🔧 Build LZ4KDS zram driver (编译 LZ4KDS 版 zram 驱动)
         run: |
@@ -1289,18 +1253,6 @@ jobs:
             fi
           done
 
-          # hmbird_II 侧载模块：enable_hmbird_ext=true 时才会有。
-          for hb_dir in ./release_assets/hmbird_II_ksu_*/; do
-            if [ -d "$hb_dir" ]; then
-              for z in "$hb_dir"*.zip; do
-                [ -f "$z" ] || continue
-                name=$(basename "$z")
-                echo "收集 hmbird_II 模块: $name"
-                cp -f "$z" "./release_assets/${name}"
-              done
-            fi
-          done
-
           # 列出所有待上传的文件
           echo ""
           echo "=== 待上传到 Release 的文件 ==="
@@ -1331,7 +1283,7 @@ jobs:
             FEATURES="${FEATURES}- ✅ ADIOS IO调度器"$'\n'
           fi
           if [ "${{ github.event.inputs.enable_hmbird_ext }}" = "true" ]; then
-            FEATURES="${FEATURES}- ✅ 二代风驰 (sched_ext + hmbird_II，需配合 HMBIRD_EXT dtbo)"$'\n'
+            FEATURES="${FEATURES}- ✅ 二代风驰 (sched_ext + 内置 hmbird_II，需配合 HMBIRD_EXT dtbo 与用户态模块)"$'\n'
           elif [ "${{ github.event.inputs.enable_scx }}" = "true" ] || [ "${{ github.event.inputs.enable_droidspaces }}" = "true" ]; then
             FEATURES="${FEATURES}- ✅ 完美风驰 (SCX)"$'\n'
           fi
@@ -1383,7 +1335,7 @@ jobs:
           ### 📋 安装方法 | Installation Guide
 
           1. 若你已刷入 BakaSU 内核，且 BakaSU 管理器已更新至最新版本，可在管理器中直接刷入 AnyKernel 刷机包并重启；
-          > **二代风驰（enable_hmbird_ext=true）**：必须先刷 dtbo（注入 HMBIRD_OGKI + HMBIRD_EXT），再刷本 AK3，最后安装 hmbird_II_ksu-*.zip 模块并重启；详细顺序见工具生成的 FLASH.md；
+          > **二代风驰（enable_hmbird_ext=true）**：hmbird_II 已编进内核；必须先刷 dtbo（注入 HMBIRD_OGKI + HMBIRD_EXT），再刷本 AK3，最后安装 hmbird_userspace_ksu-*.zip（manager + v1/v2 插件）并重启；详细顺序见工具生成的 FLASH.md；
           2. 由于 KernelSU 上游更新了元模块功能，最新版 KSU 管理器需要配合元模块 (metamodule) 才能正常挂载模块。目前的元模块包括 [meta overlayfs](https://github.com/KernelSU-Modules-Repo/meta-overlayfs), [mountify](https://github.com/backslashxx/mountify), [meta magicmount](https://github.com/7a72/meta-magic_mount/) 等。若你是第一次使用 KSU 或刚从旧版 KSU 管理器升级至新版，请先安装一个元模块；
           3. 若启用 Re-Kernel，需刷入配套Re-Kernel模块并配合 NoActive 软件使用，以提升后台冻结能力。
 
@@ -1403,7 +1355,7 @@ jobs:
           echo ""
 
           # 收集所有待上传的文件（仅 AK3 zip 和 Re-Kernel zip）
-          RELEASE_FILES=$(find ./release_assets -maxdepth 1 -type f \( -name 'AK3_*.zip' -o -name 'Re-Kernel-v*.zip' -o -name 'lz4kds-ksu-*.zip' -o -name 'hmbird_II_ksu-*.zip' \) 2>/dev/null || true)
+          RELEASE_FILES=$(find ./release_assets -maxdepth 1 -type f \( -name 'AK3_*.zip' -o -name 'Re-Kernel-v*.zip' -o -name 'lz4kds-ksu-*.zip' \) 2>/dev/null || true)
 
           if [ -z "$RELEASE_FILES" ]; then
             echo "::warning::没有找到待上传的发布文件"
