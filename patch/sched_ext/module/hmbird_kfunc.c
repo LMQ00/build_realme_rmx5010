@@ -415,15 +415,14 @@ __bpf_kfunc int hb_bpf_task_prio_type(struct task_struct *p)
 	return 0;
 }
 
-extern void wake_up_if_idle(int cpu);
-
 __bpf_kfunc void hb_bpf_kick_cpu_if_idle(int cpu)
 {
-	if (!ops_cpu_valid(cpu) || !cpu_online(cpu))
-		return;
-
-	/* 6.6 没有导出 smp_send_reschedule；wake_up_if_idle 是导出的等价入口。 */
-	wake_up_if_idle(cpu);
+	/*
+	 * 降级项：6.6 没有导出 smp_send_reschedule；wake_up_if_idle 会取目标
+	 * rq->lock，而 v2 在 enqueue_task（已持本地 rq->lock）里调用它，会形成
+	 * 跨 rq 锁的 ABBA 风险。这里不做 IPI，只保留 kfunc 以满足 verifier；
+	 * 17.0 的 per-CPU 唤醒位图实现没有搬到 6.6。
+	 */
 }
 
 __bpf_kfunc void hb_bpf_lpm_disallow_touch(int cpu)

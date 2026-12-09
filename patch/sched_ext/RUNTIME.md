@@ -216,7 +216,7 @@ manager_pid              0；ps 里没有 oplusHmbirdBpfManager
 | `hb_bpf_cfg_hmbird_feat_get` | 读全局 `hb_hmbird_feat`（默认 0） | 新 sysctl `/proc/sys/hmbird_II/feature` |
 | `hb_bpf_task_prio_type` | 按 sched_class + `p->prio < MAX_RT_PRIO` + ux/vip 返回 0/1/2/3/4/7/8 | ux/vip 仍是 6.6 的安全桩，5/6/9/10 不会出现 |
 | `hb_bpf_get_topapp_boost_tbl` | 加锁拷贝 0..2 条表项，当前表未配置→返回 0 条 | top-app boost 表还没接 sysctl，功能默认关闭 |
-| `hb_bpf_kick_cpu_if_idle` | 目标 CPU 的 `curr == idle` 时 `smp_send_reschedule` | 与 17.0 的 per-CPU 唤醒位图实现不同，但语义一致 |
+| `hb_bpf_kick_cpu_if_idle` | **空实现**（不取 rq 锁、不发 IPI） | 6.6 没有导出 `smp_send_reschedule`；`wake_up_if_idle` 会在 enqueue 持锁路径里嵌套取目标 rq 锁，ABBA 风险，故降级 |
 | `hb_bpf_lpm_disallow_touch` | 置 `per_cpu(hb_lpm_disallow_jiffies, cpu)=jiffies` | 仅记录时间戳，6.6 没有对应的 LPM 消费方 |
 | `hb_bpf_sched_hook_excuting` | `preempt_disable_notrace()` + per-CPU 标记 + `preempt_enable_notrace()` | 与 17.0 反汇编一致 |
 | `hb_bpf_boost_soft_min_freq` | 空实现 | 相机软最低频 boost 未搬；相机提频仍走 `hb_bpf_cpuperf_set` |
@@ -225,8 +225,10 @@ manager_pid              0；ps 里没有 oplusHmbirdBpfManager
 stock 一致），v2 插件用它判断调度器是否已启用；`qos_min_boost_khz` 只存储，
 避免插件写入口失败。
 
-**注意**：`boost_soft_min_freq` 空实现、topapp 表恒空，意味着 v2 的相机软最低频
-与 top-app boost 仍未生效。验收只能写“v2 调度器已加载/SCENE 已进/调频链路通”，
+**注意**：`boost_soft_min_freq` 空实现、`kick_cpu_if_idle` 空实现、topapp 表
+恒空、`lpm_disallow_touch`/`qos_min_boost_khz` 只存不用、`sched_hook_excuting`
+的 per-CPU 标志模块内无读者，意味着 v2 的相机软最低频、top-app boost、LPM
+与 idle kick 仍未生效。验收只能写“v2 调度器已加载/SCENE 已进/调频链路通”，
 不能写“v2 已完整生效”。
 
 ## 6. 现有 FLASH.md 验证项的边界
