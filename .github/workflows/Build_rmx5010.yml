@@ -1101,6 +1101,16 @@ jobs:
           ./main.bin "make_anykernel3"
           rm -rf ./main.bin
           
+      - name: 🏷️ Mark AK3 as built-in hmbird_II (标记 AK3)
+        if: ${{ env.ENABLE_HMBIRD_EXT == 'true' }}
+        run: |
+          set -euo pipefail
+          AK3=$(ls AnyKernel3/*.zip | head -1)
+          printf 'hmbird_builtin=CONFIG_OPLUS_BSP_SCHED_EXT=y\n' > hmbird_builtin.txt
+          zip -q "$AK3" hmbird_builtin.txt
+          rm -f hmbird_builtin.txt
+          unzip -p "$AK3" hmbird_builtin.txt
+
       - name: 📤 Upload AnyKernel3 (上传 Anykernel3)
         uses: actions/upload-artifact@v6
         with:

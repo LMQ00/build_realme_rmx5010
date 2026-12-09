@@ -28,6 +28,7 @@ def make_ak3(path):
         z.writestr("anykernel.sh", "properties() { '\ndo.devicecheck=0\n'; }\n")
         z.writestr("tools/ak3-core.sh", "# fake\n")
         z.writestr("payload.7z", b"\x37\x7a\xbc\xaf\x27\x1c")
+        z.writestr("hmbird_builtin.txt", "hmbird_builtin=CONFIG_OPLUS_BSP_SCHED_EXT=y\n")
     return path
 
 
@@ -68,6 +69,15 @@ class FlashKitTests(unittest.TestCase):
             project_id=0x6018, type="HMBIRD_OGKI", config_type="HMBIRD_EXT",
             dtc="dtc", pad_to="auto",
         )
+
+    def test_inspect_rejects_unmarked_ak3(self):
+        bad = self.root / "old.zip"
+        with zipfile.ZipFile(bad, "w") as z:
+            z.writestr("anykernel.sh", "properties() { '\ndo.devicecheck=0\n'; }\n")
+            z.writestr("tools/ak3-core.sh", "# fake\n")
+            z.writestr("payload.7z", b"\x37\x7a\xbc\xaf\x27\x1c")
+        with self.assertRaises(SystemExit):
+            kit.inspect_ak3(bad)
 
     def test_inspect_inputs(self):
         self.assertEqual(kit.inspect_ak3(self.ak3)["bytes"], self.ak3.stat().st_size)

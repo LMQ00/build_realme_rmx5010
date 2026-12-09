@@ -62,6 +62,13 @@ def inspect_ak3(path):
     script = z.read("anykernel.sh").decode("utf-8", "replace")
     if not any(n.endswith(".7z") for n in names):
         die("%s 里没有 7z 内核负载" % path)
+    # CI 在 enable_hmbird_ext=true 的 AK3 里写这个标记；旧的 =m 构建没有，
+    # 会生成“内置 hmbird_II”的错误清单，直接拒绝。
+    if "hmbird_builtin.txt" not in names:
+        die("%s 不是内置 hmbird_II 的 AK3（缺 hmbird_builtin.txt 标记）" % path)
+    marker = z.read("hmbird_builtin.txt").decode("utf-8", "replace")
+    if "CONFIG_OPLUS_BSP_SCHED_EXT=y" not in marker:
+        die("%s 的 hmbird_builtin 标记不是 =y" % path)
     if "tools/ak3-core.sh" not in names and "tools/ak3-loader" not in names:
         die("%s 里没有 AK3 后端（tools/ak3-core.sh 或 tools/ak3-loader）" % path)
     if "do.devicecheck=0" not in script:
