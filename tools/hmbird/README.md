@@ -20,3 +20,54 @@ adb shell su -c 'sh -s' < tools/hmbird/verify_hmbird.sh
 1 表示至少一环缺失。
 
 判定依据和真机实测记录见 `patch/sched_ext/RUNTIME.md`。
+
+## build_userspace_module.py
+
+把一加 15 **16.0** 固件里的 hmbird 用户态插件打成 KernelSU 模块，用来补上
+realme 原厂缺失的 `libhmbirdm.so`/插件。16.0 没有 APEX，插件在
+`system_ext/lib64/libhmbird_v1.so`（以及 `libhmbird_v2.so`）；17.0 才改成
+`vendor.oplus.hmbird.apex` 里的 `libhmbirdm.so`。
+
+取文件（需要 payload 解包工具 + erofs-utils）：
+
+```bash
+unzip -p /path/PLK110_16.0.10.502.zip payload.bin > payload.bin
+payload-dumper-go -p system_ext -o ota payload.bin       # 或任意 payload dumper
+fsck.erofs --extract=ota/se ota/system_ext.img
+```
+
+打包：
+
+```bash
+python3 tools/hmbird/build_userspace_module.py \
+  --manager ota/se/bin/oplusHmbirdBpfManager \
+  --lib     ota/se/lib64/libhmbird_v1.so \
+  --out     out/hmbird-userspace
+```
+
+`--lib` 给 `libhmbird_v1.so` 时默认 `--version 1`（与本仓库 16.0 模块的
+`hb_bpf_*` 完全对齐）；`libhmbird_v2.so` 要加 `--version 2`，但 v2 还缺 8 个
+kfunc，装上也会在 verifier 阶段失败，除非先把模块补齐。
+
+模块做的事：
+
+- `bin/oplusHmbirdBpfManager` + `lib/libhmbird_v1.so` 放模块目录，不写分区；
+- `initrc/hmbird_userspace.rc` 在 `sys.boot_completed=1` 起一个
+  `seclabel u:r:ksu:s0` 的服务（realme 策略没有 `oplusHmbirdBpfManager` 域，
+  不能直接 start 原厂服务），并声明原厂同款 `HmbirdBpfManager` socket；
+- `run.sh` 用 `LD_LIBRARY_PATH` 指向模块 lib 目录后 exec manager；
+- `post-fs-data.sh` 钉 `persist.sys.oplus.hmbird.force_version(_num)`；
+- `customize.sh` 检查 dtbo `HMBIRD_EXT`、`ext_sched_class`、
+  `bpf_iter_bits_new`/`bpf_cpumask_weight`（缺了说明内核还没刷本轮补丁）。
+
+**未在真机验证**：服务能不能在 `u:r:ksu:s0` 下 exec `/data` 里的 manager、
+libbpf 加载 struct_ops 是否被策略拦截，都要刷入后看
+`/data/adb/modules/hmbird_userspace/run.log` 与 `dmesg`。失败时先删模块重启，
+不要把它当“已验证可用”。
+
+## 测试
+
+```bash
+python3 -m unittest discover -s tools/hmbird -p 'test_*.py'
+sh -n tools/hmbird/verify_hmbird.sh
+```

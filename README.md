@@ -15,7 +15,8 @@
 - LZ4K / LZ4KD in-tree 压缩 + HybridSwap zram 驱动 + KSU 侧载模块 + RMX5010 原厂 CRC 预检
 - Ace 6 完美风驰 SCX（Numbersf/SCHED_PATCH `fengchi_oneplus_ace_6.patch`）
 - 二代风驰内核侧：6.12 sched_ext 回移到 6.6.118 + `oplus_bsp_sched_ext.ko`
-  （hmbird_II kfunc/调速器/sysctl），见 `patch/sched_ext/`
+  （hmbird_II kfunc/调速器/sysctl），并补 `bpf_iter_bits*`/`bpf_cpumask_weight`
+  供一加 15 的 BPF 调度器使用，见 `patch/sched_ext/`
 - DTBO 注入 `oplus,hmbird/version_type = HMBIRD_OGKI` 与
   `oplus,hmbird/config_type = HMBIRD_EXT`（仅 0x6018 的两个 overlay）
 - 可选 BakaSU、SUSFS、BBG、ADIOS、Re-Kernel、Droidspaces；输出 AnyKernel3 与 LZ4KDS 模块
@@ -78,10 +79,14 @@ tools/hmbird/verify_hmbird.sh          # 真机只读体检：hmbird 到底有�
 6.6.118，并安装 `drivers/oplus/sched_ext`（编出 `oplus_bsp_sched_ext.ko`）。
 CI 里用 `enable_hmbird_ext=true` 走这条路径（同时跳过 Ace 6）。
 
-为了让这条路径能开机，脚本额外做了三件事：
+为了让这条路径能开机、并能加载一加 15 的 BPF 调度器，脚本额外做了这些事：
 
 - `sched_ext_layout.patch` 把 `task_struct.scx` / `struct rq.scx` 放到结构体
   末尾，原厂 vendor KO 读到的既有字段偏移不变；
+- `bpf_core_kfuncs.patch` 给 6.6.118 补 `bpf_iter_bits_{new,next,destroy}` 和
+  `bpf_cpumask_weight`；一加 15 的 `libhmbird_v1/v2.so` 与 `libhmbirdm.so`
+  内嵌的 BPF 调度器都要这四个 kfunc（16.0 v1 与本仓库模块的 `hb_bpf_*` 完全对齐，
+  16.0 v2 差 8 个、17.0 差 15 个，见 `patch/sched_ext/RUNTIME.md`）；
 - `vendor_ko_force_load.patch` + `CONFIG_MODULE_FORCE_LOAD=y` 让原厂
   vendor_boot 里按 stock 树构建、`module_layout`/CRC 不一致的 KO
   （ufs/iommu/clk/pinctrl 等首阶段模块）以 taint 方式继续加载，而不是

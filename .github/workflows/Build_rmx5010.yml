@@ -111,6 +111,8 @@ jobs:
           python3 -m py_compile tools/dtbo/patch_hmbird_dtbo.py
           python3 -m py_compile tools/flash/build_flash_kit.py
           python3 -m unittest discover -s tools/flash -p 'test_*.py'
+          python3 -m py_compile tools/hmbird/build_userspace_module.py
+          python3 -m unittest discover -s tools/hmbird -p 'test_*.py'
           sh -n tools/hmbird/verify_hmbird.sh
 
       - name: ⚙️ Set REPO_MANIFEST (设置对应机型配置文件)
@@ -926,6 +928,15 @@ jobs:
           for s in ext_sched_class bpf_sched_ext_ops scx_pre_fork; do
             if ! grep -q " $s$" out/System.map; then
               echo "::error::System.map 缺少 $s"
+              exit 1
+            fi
+            grep " $s$" out/System.map
+          done
+          # 一加 15 的 hmbird BPF 调度器（libhmbird_v1/v2、libhmbirdm）用到这两个
+          # 6.6 没有的核心 kfunc；缺了 struct_ops 会在 verifier 阶段加载失败。
+          for s in bpf_iter_bits_new bpf_iter_bits_next bpf_iter_bits_destroy bpf_cpumask_weight; do
+            if ! grep -q " $s$" out/System.map; then
+              echo "::error::System.map 缺少核心 kfunc $s（bpf_core_kfuncs.patch 没应用？）"
               exit 1
             fi
             grep " $s$" out/System.map

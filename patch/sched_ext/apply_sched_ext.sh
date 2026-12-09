@@ -79,6 +79,21 @@ else
 	die "vendor_ko_force_load.patch 无法应用（源码树不匹配）"
 fi
 
+echo "==> 回移 hmbird 调度器需要的核心 BPF kfunc"
+# 一加 15 的 libhmbird_v1/v2 与 libhmbirdm 的 BPF 调度器都调用
+# bpf_iter_bits_{new,next,destroy} 和 bpf_cpumask_weight；6.6.118 只回移了
+# 其它 bpf_cpumask_* / bpf_iter_num_*，这两个要自己补，否则 verifier 在
+# 加载 struct_ops 时就报 unknown kfunc。
+if grep -q 'bpf_iter_bits_new' "$KDIR/kernel/bpf/helpers.c" && \
+   grep -q 'bpf_cpumask_weight' "$KDIR/kernel/bpf/cpumask.c"; then
+	echo "    bpf_core_kfuncs.patch 已存在，跳过"
+elif patch -d "$KDIR" -p1 --dry-run --forward -s < "$HERE/bpf_core_kfuncs.patch" 2>/dev/null; then
+	patch -d "$KDIR" -p1 --forward -s < "$HERE/bpf_core_kfuncs.patch"
+	echo "    bpf_core_kfuncs.patch 已应用"
+else
+	die "bpf_core_kfuncs.patch 无法应用（源码树不匹配）"
+fi
+
 echo "==> 安装 hmbird_II 模块源码"
 install -d "$KDIR/drivers/oplus/sched_ext"
 cp -a "$HERE/module/." "$KDIR/drivers/oplus/sched_ext/"

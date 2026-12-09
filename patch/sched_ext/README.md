@@ -13,6 +13,7 @@ patch/sched_ext/
 ├── sched_ext_hmbird_off.patch      # 让 sched_fork/scheduler_tick 在 CONFIG_HMBIRD_SCHED=n 下可用
 ├── sched_ext_layout.patch          # 把 scx 字段挪到 task_struct/rq 末尾（保 vendor KO 偏移）
 ├── vendor_ko_force_load.patch      # check_version() 的 CRC mismatch 改为强制加载（taint）
+├── bpf_core_kfuncs.patch           # 6.6 补 bpf_iter_bits*/bpf_cpumask_weight（hmbird BPF 调度器要用）
 ├── module_ksu/                     # hmbird_II 的 KernelSU 模块模板（early-init 加载）
 ├── package_ksu_module.sh           # 把 KO + 模板打成可刷入的 KernelSU 模块 zip
 ├── core/                           # 新增的 6.12 文件
@@ -41,6 +42,11 @@ patch/sched_ext/
 6. 用 `vendor_ko_force_load.patch` 把 `check_version()` 的 CRC mismatch 从
    `-ENOEXEC` 改成 `try_to_force_load()`（taint，要求
    `CONFIG_MODULE_FORCE_LOAD=y`）；
+7. 用 `bpf_core_kfuncs.patch` 给 6.6.118 补 `bpf_iter_bits_{new,next,destroy}`
+   和 `bpf_cpumask_weight`：一加 15 的 `libhmbird_v1/v2.so` 与
+   `libhmbirdm.so` 内嵌的 BPF 调度器都会调用这四个 kfunc，6.6 原树只有
+   `bpf_iter_num_*` 和其余 `bpf_cpumask_*`，缺了会在 verifier 阶段报
+   unknown kfunc；
 7. 把 `module/` 拷到 `drivers/oplus/sched_ext/`，并在 `gki_defconfig` 打开
    `CONFIG_SCHED_CLASS_EXT=y`、`CONFIG_OPLUS_BSP_SCHED_EXT=m`、
    `CONFIG_MODULE_FORCE_LOAD=y`，关闭 `CONFIG_HMBIRD_SCHED`
@@ -233,6 +239,19 @@ KernelSU 在 early-init 执行；`post-fs-data.sh` 只在 early-init 失败时�
 本目录的 sched_ext 内核实测 `module_layout=0xabd4257a`，与 stock 不同；因此
 `vendor_ko_force_load.patch` + `CONFIG_MODULE_FORCE_LOAD=y` 是开机必需项，
 且开机后 `/proc/sys/kernel/tainted` 非 0 是预期现象。
+
+## 16.0 与 17.0 用户态：先用哪个
+
+两版一加 15 固件解出的插件不是同一套：16.0.10.502 用
+`system_ext/lib64/libhmbird_v1.so`/`libhmbird_v2.so`，17.0.1.201 用
+`vendor.oplus.hmbird.apex` 里的 `libhmbirdm.so`。本仓库 16.0 模块的
+`hb_bpf_*` 与 16.0 v1 **完全对齐（差集为空）**，16.0 v2 差 8 个，17.0 差 15 个；
+三者的共同前提是本轮补的 `bpf_iter_bits*` + `bpf_cpumask_weight`。
+
+16.0 v1 同样带 `hmbird_II_ops`/`multimedia_ops`/`CameraScene_ops` 三套 BPF
+调度器，落后的是 v2/17 新增的调参/新场景程序，不是主调度器。详细对比、为什么
+上一轮建议 16、以及 17 需要补哪些 kfunc/sysctl，见
+[RUNTIME.md](RUNTIME.md#4-160-与-170-用户态对比16-是不是硬前提)。
 
 ## 运行期：调频到底有没有在跑（2026-12-09 真机只读采集）
 

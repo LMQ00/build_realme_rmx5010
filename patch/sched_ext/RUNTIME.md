@@ -17,9 +17,9 @@
   1. realme 原厂只有 manager 壳 `/system_ext/bin/oplusHmbirdBpfManager` 和它的 rc，
      **没有 `libhmbirdm.so`、没有 `vendor.oplus.hmbird.apex`**；
   2. realme 的 rc 只在 `ro.kernel.version=6.12` / `6.18` 时启动 manager，本机是 `6.6`；
-  3. 一加 15（17.0.1.201）的 `libhmbirdm.so` 里的 BPF 调度器依赖 `bpf_iter_bits`
-     （6.6.118 没有）和 15 个本仓库 16.0 源码里不存在的 `hb_bpf_*` kfunc。
-
+  3. 一加 15 的 BPF 调度器（16.0 的 `libhmbird_v1/v2.so`、17.0 的 `libhmbirdm.so`）
+     都依赖 `bpf_iter_bits_{new,next,destroy}` 和 `bpf_cpumask_weight`，6.6.118 两样都没有；
+     17.0 还额外要 15 个本仓库 16.0 源码里没有的 `hb_bpf_*` kfunc（16.0 v1 一个都不缺）。
 > 只读验证命令：`adb shell su -c 'sh -s' < tools/hmbird/verify_hmbird.sh`
 > （脚本只读，不写 sysctl、不加载模块、不启动服务）。
 
@@ -123,53 +123,69 @@ manager_pid              0；ps 里没有 oplusHmbirdBpfManager
 `tools/hmbird/verify_hmbird.sh` 的判定输出：`PASS=10 FAIL=6 WARN=5`，
 退出码 1，结论“hmbird 未生效”。
 
-## 4. 与一加 15（17.0.1.201）的差距
+## 4. 16.0 与 17.0 用户态对比：16 是不是硬前提
 
-从 `vendor.oplus.hmbird.apex`（OP15 包）里解出的 `libhmbirdm.so` 内嵌 3 个 BPF ELF，
-用 `bpftool btf dump` 取外部符号，与本仓库 `patch/sched_ext/module` 的 kfunc 对比：
+手上现在有两份一加 15 固件，解出来的用户态组件完全不同：
 
-- 内核核心 kfunc：`bpf_cpumask_*`、`bpf_iter_num_*` 在 6.6.118 的 BTF 里有；
-  **`bpf_iter_bits_{new,next,destroy}` 没有**，而 3 个 BPF 对象都用了
-  `bpf_for_each(bits, ...)`。
-- 模块 kfunc：缺 15 个（`BTF_ID_FLAGS` 口径）：
+| | 16.0.10.502（PLK110 / ColorOS 16） | 17.0.1.201（PLK110 / ColorOS 17） |
+|---|---|---|
+| 插件载体 | `system_ext/lib64/libhmbird_v1.so`、`libhmbird_v2.so` | `vendor.oplus.hmbird.apex` 里的 `libhmbirdm.so` |
+| manager | 18.7 KB，自带 v1/v2 双版本选择 | 只认 APEX/`libhmbirdm.so` 路径 |
+| 版本选择 | `ro.sys.oplus.hmbird_bpf.version` / `persist.sys.oplus.hmbird.force_version`，检测失败默认 V1 | APEX namespace，回退 `/system_ext/lib64/libhmbirdm.so` |
+| BPF 调度器 | `hmbird_II_ops`、`multimedia_ops`、`CameraScene_ops` | 同样三套，外加更多 tracing/调参程序 |
+| 对仓库 16.0 模块的 `hb_bpf_*` 缺口 | **v1：0 个**；v2：8 个 | 15 个 |
+| 对 6.6.118 的核心 kfunc 缺口 | `bpf_iter_bits_{new,next,destroy}` + `bpf_cpumask_weight` | 同左 |
+| 新特性 | v2 多 feature / busy_pct 调参 | 再多 camera subscene、uclamp_ctrl、feature_params、dispatch_enqueue_locked、task_can_run_on_rq 等 |
+| 依赖库 | libbpf_full、libostatslog、libbase/cutils/c++ 等，realme 上都有 | 还要 `libqti-perfd-client_system.so`，realme 上没有 |
 
-  ```text
-  hb_bpf_boost_soft_min_freq        hb_bpf_cfg_busy_pct_get
-  hb_bpf_cfg_camera_sub_scene       hb_bpf_cfg_hmbird_feat_get
-  hb_bpf_cfg_uclamp_ctrl_get        hb_bpf_consume_wake_boost
-  hb_bpf_disallow_run_rq            hb_bpf_get_allow_mask
-  hb_bpf_get_hmbird_feature_param   hb_bpf_get_topapp_boost_tbl
-  hb_bpf_kick_cpu_if_idle           hb_bpf_lpm_disallow_touch
-  hb_bpf_sched_hook_excuting        hb_bpf_sched_prop_update_masked
-  hb_bpf_task_prio_type
-  ```
+判断依据：
 
-- 模块 sysctl：17.0 的 lib 还会写 `/proc/sys/hmbird_II/scx_enabled`、`busy_pct`、
-  `feature`、`uclamp_ctrl`、`qos_min_boost_khz`；本仓库 16.0 源码没有这些文件。
-- OnePlusOSS 公开的 sm8850 分支只有 `sm8850_b_16.0.0_oneplus_15`（本仓库使用的
-  就是它），**没有 17.x 源码**。也就是说 17.0 的用户态无法用公开内核源码对齐。
-
-结论：直接拿 17.0.1.201 的 `libhmbirdm.so` 塞进 6.6 内核，BPF 加载会在 verifier
-阶段因为缺 kfunc 失败；要推进只能“补内核/模块”或“换匹配的 16.x 用户态”。
+1. **16 不是内核硬要求，硬要求是 kfunc ABI 对齐。** 16.0 v1 用到的 34 个
+   `hb_bpf_*` 与本仓库 16.0 模块的 `BTF_ID_FLAGS` 集合完全一致（差集为空），
+   13 个 `scx_bpf_*` 也都在回移的 `ext.c` 里；所以 16.0 v1 是“不用改模块就能对齐”
+   的版本，这才是上一轮建议 16 的真正原因，不是内核只支持 16。
+2. **16.0 v1 不是“阉割调度器”。** 它内嵌的 3 个 ELF 分别就是
+   `hmbird_II_ops`、`multimedia_ops`、`CameraScene_ops` 三套 struct_ops，与 v2/17
+   同源；16.0 v2 只多出 `hmbird_feature_update` / `hmbird_busy_pct_update` 两个
+   tracing 程序，17 再多 camera subscene / uclamp_ctrl / feature_params 等。
+3. **会不会落后**：用 16.0 v1，落后的是 v2/17 新增的“调参/新场景”能力，不是主调度器
+   本身；用 16.0 v2 只差 8 个 kfunc，用 17 差 15 个。OnePlusOSS 公开的 sm8850
+   分支只有 `sm8850_b_16.0.0_oneplus_15`，16.0 公开源码对应的正是 v1 这一代；
+   16.0 v2 与 17 的模块源码都不公开，要补只能从对应 stock KO（17 的是 6.12
+   二进制）反推语义。
+4. **推荐路线**：先按 16.0 v1 把“能加载、能进 SCENE、能调频”跑通（16.0 的三套
+   BPF 调度器 + 本仓库模块已对齐），把 17 的 15 个 kfunc 作为下一阶段。这样
+   “先有作用”与“不落后”分开推进，不用为了追新把整条链卡在反推 17 模块上。
 
 ## 5. 继续移植的步骤（按依赖顺序）
 
-1. **补 `bpf_iter_bits`**：把 6.12 的 `bpf_iter_bits_{new,next,destroy}` 回移到
-   6.6.118 的 `kernel/bpf/helpers.c`（`KF_ITER_NEW/NEXT/DESTROY` 6.6 已支持），
-   并在 CI 里用 `bpftool btf dump file out/vmlinux` 断言三个 kfunc 存在。
-2. **补模块 kfunc 或换 16.x 用户态**：
-   - 优先找一加 15 **16.x** 固件：它的 `libhmbirdm.so` 与公开的 16.0 模块源码同代，
-     缺的 kfunc 面会小很多；或
-   - 按 17.0 用户态补上面 15 个 kfunc + 5 个 sysctl（没有公开 17.x 源码，需要从
-     模块 BTF/字符串反推，成本高）。
-3. **把用户态缺件补上**：`libhmbirdm.so` 不在 realme 分区里，需要从一加固件解出后
-   用 KernelSU 模块 bind mount 到 `/system_ext/lib64/libhmbirdm.so`（manager 自带
-   这个回退路径，见其字符串），并在 6.6 上补一条 init rc 启动
-   `oplusHmbirdBpfManager`（原 rc 的 6.12/6.18 条件在 6.6 永远不会触发）。
-4. **按场景验收**：开机看 `hmbird_manager_register` 变成 `oplusHmbirdBpfManager <pid>`，
-   `scaling_governor` 被切到 hmbird，`/proc/sys/hmbird_II/scx_enabled` 为 1；
-   再进相机 4K60 / 连拍，观察 `/proc/oplus_hmbird/scene_stat` 与
-   `/sys/.../policyN/hmbird/soft_freq_*` 是否变化。
+1. **核心 kfunc 回移（本轮已做）**：`patch/sched_ext/bpf_core_kfuncs.patch` 给
+   6.6.118 补 `bpf_iter_bits_{new,next,destroy}`（`KF_ITER_NEW/NEXT/DESTROY`）
+   和 `bpf_cpumask_weight`（`KF_RCU`），CI 在 `out/System.map` 里断言四个符号。
+   这是 16.0 v1、16.0 v2、17.0 三种用户态的共同前提。
+2. **用户态 16.0 v1**：从 16.0.10.502 的 `system_ext` 取
+   `bin/oplusHmbirdBpfManager` 与 `lib64/libhmbird_v1.so`，用 KernelSU 模块
+   在开机后启动 manager。realme 侧有三个坑：
+   - realme 的 `oplusHmbirdBpfManager.rc` 只在 `ro.kernel.version=6.12/6.18`
+     启动，6.6 不会触发；需要模块自己的 initrc 在 `sys.boot_completed=1`
+     起一个服务。
+   - realme 的 SELinux 策略里有 `opluscvt_socket`，但**没有
+     `oplusHmbirdBpfManager` 域**（`grep` plat/system_ext/vendor sepolicy 都是 0）
+     所以不能直接 `start oplusHmbirdBpfManager`；要用 `seclabel u:r:ksu:s0`
+     的自定义服务，或补策略。
+   - `libhmbird_v1.so` 不在 realme 分区里；用 wrapper 服务设
+     `LD_LIBRARY_PATH=<模块目录>/lib`，manager 从模块目录执行，避免给只读
+     `/system_ext` 加文件的 bind mount 问题。
+   这一层已经落成 `tools/hmbird/build_userspace_module.py`（从 16.0 的
+   `system_ext` 取 manager + v1 插件打成 KernelSU 模块），但按本轮约束只做了
+   静态检查，服务能否在 `u:r:ksu:s0` 下启动、libbpf 能否过策略，仍需真机刷入
+   验证。
+3. **验收**：`/proc/sys/hmbird/common/hmbird_manager_register` 出现
+   `oplusHmbirdBpfManager <pid>`；`scaling_governor=hmbird`；
+   `/proc/oplus_hmbird/manager_info` 有记录；进相机 4K60/连拍看
+   `/proc/oplus_hmbird/scene_stat` 与 `policyN/hmbird/soft_freq_*`。
+4. **再升级**：16.0 v2（补 8 个 kfunc + busy_pct/feature sysctl）或 17.0
+   （15 个 kfunc + 5 个 sysctl + APEX 依赖）。
 
 ## 6. 现有 FLASH.md 验证项的边界
 
