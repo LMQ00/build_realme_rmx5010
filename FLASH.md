@@ -19,7 +19,7 @@ python3 tools/flash/build_flash_kit.py \
 
 | 顺序 | 文件 | 写到哪个分区 | 关键要求 |
 |---|---|---|---|
-| 1 | `dtbo_hmbird_ext.img` | `dtbo`（A/B：`dtbo_a` / `dtbo_b`） | 必须注入 `version_type=HMBIRD_OGKI` + `config_type=HMBIRD_EXT` |
+| 1 | `dtbo_hmbird_ext.img` | `dtbo`（A/B：`dtbo_a` / `dtbo_b`） | 必须注入 `version_type=HMBIRD_OGKI` + `config_type=HMBIRD_EXT`；整分区 25,165,824 字节、保留 `0x703000` AVB0 并更新 AVB 尺寸/摘要 |
 | 2 | `AK3_<ksuver>_realme_GT7pro_BakaSU.zip` | `boot` / `init_boot`（AK3 自己判断） | 必须含 `ext_sched_class`、`CONFIG_MODULE_FORCE_LOAD=y`、关闭 `CONFIG_HMBIRD_SCHED` |
 | 3 | `lz4kds-ksu-6.6.118.zip` | 不写分区（KernelSU 模块，early-init） | 可选；基线同款 zram 接管 |
 | 4 | `hmbird_II_ksu-6.6.118.zip` | 不写分区（KernelSU 模块，early-init） | 必须在内核启动后安装；模块会检查 dtbo 的 `config_type` |

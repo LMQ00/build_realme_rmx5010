@@ -507,7 +507,24 @@ adb shell cat /data/adb/modules/lz4kds/early.log
     )
 
 
-def add_userspace_steps(manifest, ksu_name, userspace_name):
+def add_userspace_steps(manifest, ksu_name, userspace_name, userspace_sha, stock_size):
+    # 0 节目录表 + 3 节刷写表都补一行。
+    combo = ("| 二代风驰 | `%s` | hmbird_II KernelSU 模块，early-init 加载 "
+             "`oplus_bsp_sched_ext.ko`；不写分区 |\n" % ksu_name)
+    if combo in manifest:
+        manifest = manifest.replace(
+            combo,
+            combo + "| 风驰用户态 | `%s` | manager + `libhmbird_v1/v2.so`，"
+            "boot_completed 起 manager；不写分区 |\n" % userspace_name, 1)
+    line = [l for l in manifest.splitlines() if l.startswith("hmbird ") and ksu_name in l]
+    if line:
+        manifest = manifest.replace(
+            line[0] + "\n",
+            line[0] + "\nuserspace %s  %s\n" % (userspace_sha, userspace_name), 1)
+    manifest = manifest.replace(
+        "；目标 entry：",
+        "；整分区 %d 字节，`0x703000` 的 AVB0 尾部保留，"
+        "AVB 尺寸/摘要已更新（签名不重签）；目标 entry：" % stock_size, 1)
     row = ("| 4 | `%s` | 不写分区（KernelSU 模块） | 管理器安装模块 | 第 5 节 4、5、6 条 |\n"
            % ksu_name)
     if row not in manifest:
@@ -604,7 +621,9 @@ def build(args):
     }
     manifest = render_manifest(ctx)
     if userspace_info:
-        manifest = add_userspace_steps(manifest, ksu.name, userspace.name)
+        manifest = add_userspace_steps(
+            manifest, ksu.name, userspace.name, userspace_info["sha256"],
+            len(stock.read_bytes()))
     (out / "FLASH.md").write_text(manifest, encoding="utf-8")
 
     lines = [
