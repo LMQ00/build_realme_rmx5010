@@ -41,7 +41,7 @@ bootloop，必须用补丁后的新构建重刷**。
 
 ## 1. 内核侧调用链
 
-模块 init（`patch/sched_ext/module/main.c:33`）依次做：
+内置 hmbird_II init（`patch/sched_ext/module/main.c:33`，late_initcall）依次做：
 
 ```text
 hmbird_prepare_and_check()      kallsyms 解析 stop/dl/rt/fair/ext_sched_class，缺一个就 -1
@@ -189,8 +189,9 @@ manager_pid              0；ps 里没有 oplusHmbirdBpfManager
 1. **核心 kfunc 回移（已做）**：`patch/sched_ext/bpf_core_kfuncs.patch` 给
    6.6.118 补 `bpf_iter_bits_{new,next,destroy}`（`KF_ITER_NEW/NEXT/DESTROY`）
    和 `bpf_cpumask_weight`（`KF_RCU`），CI 在 `out/System.map` 里断言四个符号。
-2. **v2 模块 kfunc（本轮已做）**：8 个 `hb_bpf_*` 已进
-   `patch/sched_ext/module/hmbird_kfunc.c`，CI 用 `llvm-nm` 断言模块导出。
+2. **v2 内置 kfunc（本轮已做）**：8 个 `hb_bpf_*` 已进
+   `patch/sched_ext/module/hmbird_kfunc.c`，随 `CONFIG_OPLUS_BSP_SCHED_EXT=y`
+   编进 vmlinux；CI 用 `System.map` 断言符号。
 3. **整分区 dtbo**：给真机的 dtbo 必须是 25,165,824 字节，保留 `0x703000`
    的 AVB0 尾部，并把 AVBf.original_image_size 与 dtbo hash descriptor 的
    image_size/摘要更新到新 total_size（`--pad-to auto` 已处理）；只用

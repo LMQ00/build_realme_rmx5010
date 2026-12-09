@@ -61,16 +61,18 @@ else
 	fail "没有 $DT：dtbo 没刷入 HMBIRD_OGKI/HMBIRD_EXT 注入版"
 fi
 
-section "内核模块"
-if [ -d /sys/module/oplus_bsp_sched_ext ]; then
-	pass "oplus_bsp_sched_ext 已加载"
-	info "srcversion=$(rd /sys/module/oplus_bsp_sched_ext/srcversion) scmversion=$(rd /sys/module/oplus_bsp_sched_ext/scmversion)"
+section "内置 hmbird_II"
+if grep -qw hmbird_prepare_and_check /proc/kallsyms 2>/dev/null; then
+	pass "内核含内置 hmbird_II（hmbird_prepare_and_check 在 kallsyms）"
 else
-	fail "oplus_bsp_sched_ext 未加载"
+	fail "内核没有内置 hmbird_II：CONFIG_OPLUS_BSP_SCHED_EXT 不是 y？"
+fi
+if [ -d /sys/module/oplus_bsp_sched_ext ]; then
+	info "另有同名模块已加载（内置方案下不应出现；检查是否残留侧载 KO）"
 fi
 
 if [ -d /proc/sys/hmbird_II ]; then
-	pass "/proc/sys/hmbird_II 已建立（hmbird_II_init 走到 sysctl 注册）"
+	pass "/proc/sys/hmbird_II 已建立（内置 hmbird_II 初始化成功）"
 else
 	fail "/proc/sys/hmbird_II 不存在"
 fi

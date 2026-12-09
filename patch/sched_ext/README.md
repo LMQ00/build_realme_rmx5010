@@ -154,10 +154,6 @@ docker run --rm -v <tree>:/work -w /work rmx-kbuild:clang18 bash -lc '
        KCFLAGS+=-O2 KCFLAGS+=-Wno-error gki_defconfig
   make -j8 ARCH=arm64 LLVM=1 HOSTCC=gcc HOSTCXX=g++ O=out \
        KCFLAGS+=-O2 KCFLAGS+=-Wno-error Image
-  make ARCH=arm64 LLVM=1 HOSTCC=gcc HOSTCXX=g++ O=out modules_prepare
-  cp out/vmlinux.symvers out/Module.symvers
-  make -j8 ARCH=arm64 LLVM=1 HOSTCC=gcc HOSTCXX=g++ O=out \
-       KCFLAGS+=-O2 KCFLAGS+=-Wno-error M=drivers/oplus/sched_ext modules
 '
 ```
 
@@ -167,13 +163,10 @@ docker run --rm -v <tree>:/work -w /work rmx-kbuild:clang18 bash -lc '
   `bpf_sched_ext_ops`、`scx_pre_fork`；
 - `kernel/bpf/bpf_struct_ops.o` 单独重编通过（`sched_ext_ops` 的完整类型在
   `include/linux/sched/ext_ops.h`，避免 6.6 静态注册看不到类型）；
-- `modules_prepare` + 真实 modpost（**不带** `KBUILD_MODPOST_WARN`）退出码 0，
-  产出 `out/drivers/oplus/sched_ext/oplus_bsp_sched_ext.ko`，并在 `vmlinux`
-  存在时完成模块 BTF 生成；
-- `llvm-nm` 可确认模块里含 `hb_bpf_*`、`hmbird_II_init`、
-  `hmbird_freqgov_init` 等符号；模块未定义符号里有
-  `__tracepoint_android_vh_scx_restore_flags`，说明
-  `CONFIG_OPLUS_SYSTEM_KERNEL_QCOM` 分支（RT↔ext 切换）确实编进来了；
+- 因为 hmbird_II 现在 `CONFIG_OPLUS_BSP_SCHED_EXT=y` 编进 vmlinux，不再有
+  `oplus_bsp_sched_ext.ko`；构建只跑 `Image`；
+- `out/System.map` 可确认 `hb_bpf_cfg_coefficient_get`、`hb_bpf_task_prio_type`、
+  `hmbird_prepare_and_check` 等内置符号；CI 对这些符号做断言；
 - `kernel/bpf/verifier.o` 在补 `KF_RCU_PROTECTED` 后单独重编通过。
 
 踩到并修掉的两个真实 modpost 缺口（都已进 `sched_ext_core.patch`）：

@@ -129,7 +129,7 @@ if [ -f "$DEFCONFIG" ]; then
 	fi
 
 	# 内置 hmbird_II 自己注册 hmbird 调速器；in-tree hmbird 的 late_initcall
-	# 也会注册同名 governor，二者只能留一个，否则模块 init 拿到 -EEXIST。
+	# 也会注册同名 governor，二者只能留一个，否则内置 init 拿到 -EEXIST。
 	if grep -qx 'CONFIG_HMBIRD_SCHED=y' "$DEFCONFIG"; then
 		sed -i 's/^CONFIG_HMBIRD_SCHED=y$/# CONFIG_HMBIRD_SCHED is not set/' "$DEFCONFIG"
 		echo "    - CONFIG_HMBIRD_SCHED（由 hmbird_II 取代）"
@@ -142,5 +142,5 @@ else
 fi
 
 echo "==> 完成"
-echo "    构建: make ARCH=arm64 LLVM=1 O=out gki_defconfig && make ... kernel/sched/ Image"
-echo "    模块: make ARCH=arm64 LLVM=1 O=out M=drivers/oplus/sched_ext modules"
+echo "    构建: make ARCH=arm64 LLVM=1 O=out gki_defconfig && make ... Image"
+echo "    验证: out/System.map 应含 hmbird_prepare_and_check / hb_bpf_cfg_coefficient_get"

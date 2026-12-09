@@ -106,7 +106,6 @@ jobs:
           set -euo pipefail
           bash -n patch/fengchi/apply_ace6_hmbird.sh
           bash -n patch/sched_ext/apply_sched_ext.sh
-          for f in patch/sched_ext/module_ksu/*.sh; do bash -n "$f"; done
           python3 -m py_compile tools/dtbo/patch_hmbird_dtbo.py
           python3 -m py_compile tools/flash/build_flash_kit.py
           python3 -m unittest discover -s tools/dtbo -p 'test_*.py' 
