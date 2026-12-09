@@ -76,7 +76,8 @@ tools/hmbird/verify_hmbird.sh          # 真机只读体检：hmbird 到底有�
 ## 二代风驰（6.12 sched_ext）
 
 `patch/sched_ext/apply_sched_ext.sh` 把 6.12 的 sched_ext 核心回移到
-6.6.118，并安装 `drivers/oplus/sched_ext`（编出 `oplus_bsp_sched_ext.ko`）。
+6.6.118，并把 `drivers/oplus/sched_ext`（hmbird_II）编进 vmlinux
+（`CONFIG_OPLUS_BSP_SCHED_EXT=y`，不再产出独立 KO）。
 CI 里用 `enable_hmbird_ext=true` 走这条路径（同时跳过 Ace 6）。
 
 为了让这条路径能开机、并能加载一加 15 的 BPF 调度器，脚本额外做了这些事：
