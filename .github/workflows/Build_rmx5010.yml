@@ -3,6 +3,11 @@ permissions:
   contents: read
   actions: write
 on:
+  # 推任务分支即触发一次 enable_hmbird_ext=true、enable_bbg=false 的构建。
+  # 只匹配移植分支，避免普通分支/文档提交也消耗 Actions。
+  push:
+    branches:
+      - 'sl-port-hmbird-sched-**'
   workflow_dispatch:
     inputs:
       enable_release:
@@ -74,20 +79,22 @@ on:
 
 jobs:
   build:
-    name: Build_${{ github.event.inputs.device_name }}
+    name: Build_${{ github.event_name == 'push' && 'realme_GT7pro' || github.event.inputs.device_name }}
     runs-on: ubuntu-latest
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-      DEVICES_NAME:           ${{ github.event.inputs.device_name }}
+      # push 触发时没有 workflow_dispatch 输入，这里给移植分支一组固定参数：
+      # realme_GT7pro + 二代风驰 + 关 BBG；其余保持默认。
+      DEVICES_NAME:           ${{ github.event_name == 'push' && 'realme_GT7pro' || github.event.inputs.device_name }}
       CUSTOM_KERNEL_SUFFIX:   ${{ github.event.inputs.custom_kernel_suffix }}
       CUSTOM_KERNEL_TIME:     ${{ github.event.inputs.custom_kernel_time }}
-      ENABLE_SUSFS:           ${{ github.event.inputs.enable_susfs }}
-      ENABLE_DROIDSPACES:     ${{ github.event.inputs.enable_droidspaces }}
-      ENABLE_REKERNEL:        ${{ github.event.inputs.enable_ReKernel }}
-      ENABLE_ADIOS:           ${{ github.event.inputs.enable_Adios }}
-      ENABLE_SCX:             ${{ github.event.inputs.enable_scx }}
-      ENABLE_HMBIRD_EXT:      ${{ github.event.inputs.enable_hmbird_ext }}
-      ENABLE_BBG:             ${{ github.event.inputs.enable_bbg }}
+      ENABLE_SUSFS:           ${{ github.event_name == 'push' && 'true' || github.event.inputs.enable_susfs }}
+      ENABLE_DROIDSPACES:     ${{ github.event_name == 'push' && 'false' || github.event.inputs.enable_droidspaces }}
+      ENABLE_REKERNEL:        ${{ github.event_name == 'push' && 'false' || github.event.inputs.enable_ReKernel }}
+      ENABLE_ADIOS:           ${{ github.event_name == 'push' && 'true' || github.event.inputs.enable_Adios }}
+      ENABLE_SCX:             ${{ github.event_name == 'push' && 'false' || github.event.inputs.enable_scx }}
+      ENABLE_HMBIRD_EXT:      ${{ github.event_name == 'push' && 'true' || github.event.inputs.enable_hmbird_ext }}
+      ENABLE_BBG:             ${{ github.event_name == 'push' && 'false' || github.event.inputs.enable_bbg }}
     outputs:
       ksuver: ${{ steps.ksu_step.outputs.ksuver }}
     steps:
@@ -104,6 +111,7 @@ jobs:
           python3 -m py_compile tools/dtbo/patch_hmbird_dtbo.py
           python3 -m py_compile tools/flash/build_flash_kit.py
           python3 -m unittest discover -s tools/flash -p 'test_*.py'
+          sh -n tools/hmbird/verify_hmbird.sh
 
       - name: ⚙️ Set REPO_MANIFEST (设置对应机型配置文件)
         run: |

@@ -1,0 +1,197 @@
+#!/system/bin/sh
+# hmbird / 风驰 运行期只读体检。
+#
+# 只执行读取：getprop、cat、ls、grep、dmesg、ps。不写 sysctl、不加载模块、
+# 不启动/停止服务、不重启。设计成以 root 通过 stdin 执行，不需要先 push 到
+# 手机上：
+#
+#   adb shell su -c 'sh -s' < tools/hmbird/verify_hmbird.sh
+#
+# 退出码：0 = 内核侧和用户态调度器都在位；1 = 至少一环缺失（输出会逐项说明）。
+
+PATH=/system/bin:/system/xbin:/vendor/bin:$PATH
+
+PASS_N=0
+FAIL_N=0
+WARN_N=0
+
+pass() { PASS_N=$((PASS_N + 1)); echo "  [PASS] $*"; }
+fail() { FAIL_N=$((FAIL_N + 1)); echo "  [FAIL] $*"; }
+warn() { WARN_N=$((WARN_N + 1)); echo "  [WARN] $*"; }
+info() { echo "         $*"; }
+
+rd() { cat "$1" 2>/dev/null | tr -d '\000'; }
+
+section() { echo; echo "== $* =="; }
+
+section "内核"
+KREL=$(uname -r)
+KPROP=$(getprop ro.kernel.version)
+info "uname -r: $KREL"
+info "ro.kernel.version: ${KPROP:-<未设置>}"
+case "$KREL" in
+6.6.*) pass "内核是 6.6.x（本移植的基线）" ;;
+*) warn "内核不是 6.6.x：本移植的 ABI/DTBO 前提可能不成立" ;;
+esac
+
+if grep -qw ext_sched_class /proc/kallsyms; then
+	pass "内核导出 ext_sched_class（sched_ext 已编入）"
+else
+	fail "内核没有 ext_sched_class：当前不是 enable_hmbird_ext=true 的构建"
+fi
+
+TAINT=$(rd /proc/sys/kernel/tainted)
+if [ -n "$TAINT" ] && [ "$TAINT" != "0" ]; then
+	warn "tainted=$TAINT（sched_ext 路径下非 0 是预期的，原厂 KO 被强制加载）"
+elif [ -n "$TAINT" ]; then
+	pass "tainted=0"
+else
+	warn "读不到 /proc/sys/kernel/tainted（需要 root）"
+fi
+
+section "DTBO 版本声明"
+DT=/proc/device-tree/soc/oplus,hmbird
+if [ -d "$DT" ]; then
+	VT=$(rd "$DT/version_type/type")
+	CT=$(rd "$DT/config_type/type")
+	info "version_type=${VT:-<空>} config_type=${CT:-<空>}"
+	[ "$CT" = "HMBIRD_EXT" ] && pass "config_type=HMBIRD_EXT（hmbird_II 模块的加载前提）" \
+		|| fail "config_type 不是 HMBIRD_EXT：hmbird_common_init() 会直接返回 -1，kfunc 不注册"
+else
+	fail "没有 $DT：dtbo 没刷入 HMBIRD_OGKI/HMBIRD_EXT 注入版"
+fi
+
+section "内核模块"
+if [ -d /sys/module/oplus_bsp_sched_ext ]; then
+	pass "oplus_bsp_sched_ext 已加载"
+	info "srcversion=$(rd /sys/module/oplus_bsp_sched_ext/srcversion) scmversion=$(rd /sys/module/oplus_bsp_sched_ext/scmversion)"
+else
+	fail "oplus_bsp_sched_ext 未加载"
+fi
+
+if [ -d /proc/sys/hmbird_II ]; then
+	pass "/proc/sys/hmbird_II 已建立（hmbird_II_init 走到 sysctl 注册）"
+else
+	fail "/proc/sys/hmbird_II 不存在"
+fi
+if [ -d /proc/sys/hmbird_Camera ]; then
+	pass "/proc/sys/hmbird_Camera 已建立（CameraScene 控制面）"
+else
+	warn "没有 /proc/sys/hmbird_Camera：CameraScene 控制面缺失"
+fi
+
+section "调速器"
+GOV=$(rd /sys/devices/system/cpu/cpufreq/policy0/scaling_governor)
+AV=$(rd /sys/devices/system/cpu/cpufreq/policy0/scaling_available_governors)
+info "scaling_governor=${GOV:-<空>}"
+info "available=${AV:-<空>}"
+case " $AV " in
+*" hmbird "*) pass "hmbird governor 已注册（模块 hmbird_freqgov_init 成功）" ;;
+*) fail "hmbird governor 未注册" ;;
+esac
+if [ "$GOV" = "hmbird" ]; then
+	pass "policy0 当前就用 hmbird governor"
+else
+	fail "policy0 当前是 ${GOV:-<空>}，不是 hmbird：调速器没有在工作"
+fi
+if [ -d /sys/devices/system/cpu/cpufreq/policy0/hmbird ]; then
+	pass "policy0/hmbird sysfs 已建立（governor->init 跑过）"
+else
+	fail "policy0/hmbird sysfs 不存在：governor 没有 start，tunables 未生效"
+fi
+
+F1=$(rd /sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq)
+F2=$(rd /sys/devices/system/cpu/cpufreq/policy6/scaling_cur_freq)
+info "当前频率：policy0=$F1 policy6=$F2"
+if [ "$GOV" = "hmbird" ]; then
+	info "（hmbird 的调频只由 BPF 调度器的 hb_bpf_cpuperf_set 驱动；见下面“用户态调度器”）"
+fi
+
+section "用户态调度器（oplusHmbirdBpfManager + libhmbirdm）"
+if [ -x /system_ext/bin/oplusHmbirdBpfManager ]; then
+	pass "manager 可执行文件在位"
+else
+	fail "缺少 /system_ext/bin/oplusHmbirdBpfManager"
+fi
+if [ -f /system_ext/etc/init/oplusHmbirdBpfManager.rc ]; then
+	pass "manager 的 init rc 在位"
+	KREQ=$(grep -oE 'ro\.kernel\.version=[0-9.]+' /system_ext/etc/init/oplusHmbirdBpfManager.rc | cut -d= -f2 | sort -u | tr '\n' ' ')
+	[ -n "$KREQ" ] && info "rc 只在 ro.kernel.version=[$KREQ] 时 start（本机是 ${KPROP:-?}）"
+else
+	warn "缺少 manager 的 init rc"
+fi
+if [ -f /system_ext/lib64/libhmbirdm.so ] || [ -f /vendor/lib64/libhmbirdm.so ]; then
+	pass "libhmbirdm.so 在位"
+else
+	fail "缺少 libhmbirdm.so（realme 原厂只有 manager 壳，没有插件库）"
+fi
+if [ -d /apex/vendor.oplus.hmbird ] || [ -f /vendor/apex/vendor.oplus.hmbird.apex ]; then
+	pass "vendor.oplus.hmbird APEX 在位"
+else
+	fail "没有 vendor.oplus.hmbird APEX / 未激活"
+fi
+
+REG=$(rd /proc/sys/hmbird/common/hmbird_manager_register)
+info "hmbird_manager_register=\"${REG:-<读不到>}\""
+case "$REG" in
+none|"") fail "manager 没有注册：BPF 调度器未加载，SCX 不会启用" ;;
+*) pass "manager 已向内核注册：$REG" ;;
+esac
+
+MPID=$(rd /proc/oplus_hmbird/manager_pid)
+info "/proc/oplus_hmbird/manager_pid=${MPID:-<无>}"
+if [ -n "$MPID" ] && [ "$MPID" != "0" ]; then
+	pass "内核看到 manager 存活（pid=$MPID）"
+else
+	warn "内核没有 manager pid：要么没启动，要么启动后退出"
+fi
+if ps -A -o NAME 2>/dev/null | grep -q "^oplusHmbirdBpfManager$"; then
+	pass "oplusHmbirdBpfManager 进程在跑"
+else
+	fail "oplusHmbirdBpfManager 进程不在"
+fi
+
+section "sched_ext / 场景"
+if [ -r /sys/kernel/debug/sched_ext/state ]; then
+	pass "sched_ext debugfs：$(rd /sys/kernel/debug/sched_ext/state)"
+else
+	warn "读不到 /sys/kernel/debug/sched_ext/state（debugfs 没挂到 /sys/kernel/debug，无法直接看 ops 状态）"
+fi
+HITS=$(dmesg 2>/dev/null | grep -iE 'hmbird_II|hmbird:|sched_ext|scx_' | grep -vE 'Modules linked in|\(F+O?\)' | tail -n 12)
+if [ -n "$HITS" ]; then
+	info "dmesg 最近相关行："
+	echo "$HITS" | sed 's/^/         /'
+else
+	warn "dmesg 里没有 hmbird/sched_ext 记录（环形缓冲区可能已覆盖开机日志）"
+fi
+
+SCENE=/system_ext/etc/sys_hummingbird_scene_config.xml
+if [ -r "$SCENE" ]; then
+	pass "场景配置在位：$SCENE"
+	info "场景数：$(grep -c '<scene ' "$SCENE" 2>/dev/null)"
+	grep -oE '<scene id="[0-9]+" description="[^"]+"' "$SCENE" 2>/dev/null | sed 's/^/         /'
+else
+	warn "没有 $SCENE"
+fi
+if [ -r /proc/sys/hmbird_Camera/cam_thread_set_params ]; then
+	pass "camera 线程参数入口（cam_thread_set_params）在位"
+else
+	warn "没有 /proc/sys/hmbird_Camera/cam_thread_set_params：Camera HAL 的 CamHmbird 写入会失败"
+fi
+info "CameraScene 控制面：$(ls /proc/sys/hmbird_Camera 2>/dev/null | tr '\n' ' ')"
+
+section "结论"
+echo "  PASS=$PASS_N FAIL=$FAIL_N WARN=$WARN_N"
+if [ "$GOV" = "hmbird" ] && [ -n "$REG" ] && [ "$REG" != "none" ]; then
+	echo "  hmbird 调速器与 BPF 调度器都在位：风驰调度已启用，调频由 BPF 调度器驱动。"
+	exit 0
+fi
+echo "  hmbird 未生效："
+[ "$GOV" = "hmbird" ] || echo "  - 当前 governor 不是 hmbird，调速器不参与调频；"
+case "$REG" in
+none|"") echo "  - manager 未注册/未加载 BPF struct_ops，sched_ext 没启用，hmbird_enable 也不会进入 SCENE；" ;;
+esac
+[ -f /system_ext/lib64/libhmbirdm.so ] || [ -d /apex/vendor.oplus.hmbird ] || \
+	echo "  - 用户态插件库/APEX 缺失（realme 原厂只有 manager 壳）；"
+echo "  详见 patch/sched_ext/RUNTIME.md。"
+exit 1

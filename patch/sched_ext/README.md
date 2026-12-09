@@ -22,6 +22,7 @@ patch/sched_ext/
 │   ├── include_linux_sched_ext_ops.h  # sched_ext_ops（6.6 struct_ops 静态注册需要）
 │   └── include_trace_events_sched_ext.h
 ├── module/                         # hmbird_II 模块源码（drivers/oplus/sched_ext）
+├── RUNTIME.md                      # 运行期调用链 / 场景 / 真机生效判定与差距
 └── SHA256SUMS
 ```
 
@@ -233,6 +234,28 @@ KernelSU 在 early-init 执行；`post-fs-data.sh` 只在 early-init 失败时�
 `vendor_ko_force_load.patch` + `CONFIG_MODULE_FORCE_LOAD=y` 是开机必需项，
 且开机后 `/proc/sys/kernel/tainted` 非 0 是预期现象。
 
+## 运行期：调频到底有没有在跑（2026-12-09 真机只读采集）
+
+`hmbird` governor 注册成功不等于在调频。真机（RMX5010，6.6.118，sched_ext 内核 +
+hmbird_II 模块 + HMBIRD_EXT dtbo）实测：
+
+- `/proc/sys/hmbird_II`、`/proc/sys/hmbird_Camera`、`ext_sched_class`、模块都在；
+  `scaling_available_governors` 含 `hmbird`；
+- 但 `scaling_governor=walt`、`hmbird_manager_register=none`、
+  `oplusHmbirdBpfManager` 未运行、没有 BPF struct_ops；
+- realme 原厂只有 manager 壳，没有 `libhmbirdm.so`/`vendor.oplus.hmbird.apex`；
+  manager 的 rc 又只在 `ro.kernel.version=6.12/6.18` 时启动。
+
+也就是说现在**只有调速器注册，没有调速器在工作**，风驰调度也没启用。调用链、
+场景表、与一加 15 17.0.1 用户态的 kfunc/`bpf_iter_bits` 差距，以及继续移植的顺序，
+见 [RUNTIME.md](RUNTIME.md)。
+
+只读判定命令（不写 sysctl、不加载模块、不启动服务）：
+
+```bash
+adb shell su -c 'sh -s' < tools/hmbird/verify_hmbird.sh
+```
+
 ## 风险（必读）
 
 1. **KMI/ABI：强制加载不是“ABI 没变”**：genksyms 的符号 CRC 会递归包含
@@ -265,9 +288,10 @@ KernelSU 在 early-init 执行；`post-fs-data.sh` 只在 early-init 失败时�
    `set_ttwu_callback` 由 `oplus_bsp_waker_identify.ko` 提供，找不到时
    critical task monitor 的 waker/wakee 计数关闭。频率调速器、CameraScene、
    `/proc/hmbird_II`、DSQ/kfunc 主体不受影响。
-4. **未验证运行期**：本仓库不刷机。调度切换、提频、sysctl、CameraScene
-   等行为仍需真机验证；`/proc/sys/hmbird_II` 出现且 `dmesg` 无
-   `hmbird_prepare_and_check failed` 只能说明初始化路径走通。
+4. **运行期仍未生效**：真机只读检查确认控制面存在，但用户态 manager/BPF 调度器
+   没起来（见 [RUNTIME.md](RUNTIME.md)），所以调度切换、提频、CameraScene 目前都
+   不会发生；`/proc/sys/hmbird_II` 出现、`dmesg` 无
+   `hmbird_prepare_and_check failed` 只说明初始化路径走通。
 5. **DTBO**：必须注入 `config_type=HMBIRD_EXT`（见
    `tools/dtbo/README.md`），否则模块 `hmbird_common_init()` 直接返回
    `-1`，不会注册 kfunc。

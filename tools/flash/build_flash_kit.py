@@ -387,12 +387,19 @@ adb shell dmesg | grep -Ei "hmbird|sched_ext" | tail -50
 # 不能有：hmbird: sched_ext[init] no config dts.
 ```
 
-5. 调速器是否被 hmbird_II 注册：
+5. 调速器是否被 hmbird_II 注册（注册 ≠ 在工作）：
 
 ```bash
-adb shell cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor   # hmbird
+adb shell cat /sys/devices/system/cpu/cpufreq/policy0/scaling_available_governors  # 含 hmbird
+adb shell cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor            # 由用户态 manager 切换
 adb shell cat /proc/sys/hmbird_II/hmbird_debug
 ```
+
+> realme 原厂只有 manager 壳，缺 `libhmbirdm.so`/`vendor.oplus.hmbird.apex`，且
+> manager 的 rc 只在 `ro.kernel.version=6.12/6.18` 启动；在 6.6 上
+> `scaling_governor` 通常仍是 `walt`，hmbird 不会调频。原因、场景表和继续移植的
+> 顺序见 `patch/sched_ext/RUNTIME.md`；只读判定：
+> `adb shell su -c 'sh -s' < tools/hmbird/verify_hmbird.sh`。
 
 6. 风驰控制面与 BPF 调度器：
 

@@ -111,9 +111,14 @@ adb shell cat /data/adb/modules/hmbird_ii/early.log
 adb shell dmesg | grep -Ei "hmbird|sched_ext" | tail -50
 # 不能出现：hmbird: sched_ext[init] no config dts.
 
-# 5) 调速器已由 hmbird_II 注册
-adb shell cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor   # hmbird
+# 5) 调速器已由 hmbird_II 注册（注册 ≠ 在工作）
+adb shell cat /sys/devices/system/cpu/cpufreq/policy0/scaling_available_governors  # 含 hmbird
+adb shell cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor            # 由用户态 manager 切换
 adb shell cat /proc/sys/hmbird_II/hmbird_debug
+# 注意：realme 原厂只有 manager 壳，缺 libhmbirdm.so/APEX，且 manager rc 只在
+# ro.kernel.version=6.12/6.18 启动；6.6 上 scaling_governor 通常仍是 walt。
+# 判定与原因见 patch/sched_ext/RUNTIME.md：
+#   adb shell su -c 'sh -s' < tools/hmbird/verify_hmbird.sh
 
 # 6) 风驰控制面
 adb shell ls /proc/sys/hmbird_II

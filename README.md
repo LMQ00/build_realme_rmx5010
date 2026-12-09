@@ -32,6 +32,7 @@ patch/Fix_Screen_Flickering.patch      # 6.6.118 屏幕闪烁修复
 patch/adios_ioscheduler_6.6.patch      # 可选 ADIOS
 tools/dtbo/patch_hmbird_dtbo.py        # DTBO 注入工具（本地）
 tools/flash/build_flash_kit.py          # 组装 dtbo + AK3 + 模块，生成 FLASH.md
+tools/hmbird/verify_hmbird.sh          # 真机只读体检：hmbird 到底有没有在跑
 ```
 
 ## 构建
@@ -144,7 +145,17 @@ cat /proc/device-tree/soc/oplus,hmbird/version_type/type   # HMBIRD_OGKI
 cat /proc/device-tree/soc/oplus,hmbird/config_type/type    # HMBIRD_EXT
 lsmod | grep oplus_bsp_sched_ext
 ls /proc/sys/hmbird_II
-cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor   # hmbird
+cat /sys/devices/system/cpu/cpufreq/policy0/scaling_available_governors  # 含 hmbird
+```
+
+**这组检查只证明内核侧控制面在位，不证明调速器在调频。** 2026-12-09 在
+RMX5010 上实测：模块和 `/proc/sys/hmbird_II` 都在，但 `scaling_governor=walt`、
+用户态 manager/BPF 调度器没起来，`hmbird` 实际没有参与调频。原因、调用链、
+场景表和继续移植的步骤见 [patch/sched_ext/RUNTIME.md](patch/sched_ext/RUNTIME.md)；
+只读判定用：
+
+```bash
+adb shell su -c 'sh -s' < tools/hmbird/verify_hmbird.sh
 ```
 
 完整命令、回滚与每条验证的期望输出见 [FLASH.md](FLASH.md)（生成版在
