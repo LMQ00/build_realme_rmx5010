@@ -230,6 +230,31 @@ def patch_entry(dtc, blob, nodes, idx):
     return new_blob
 
 
+def append_tail(image, data, old_total, pad_to):
+    """把原镜像 total_size 之后的非零尾部（RMX5010 的 AVB0 footer 在 0x703000）
+    原样放回同一绝对偏移，再补零到 pad_to。返回 (image, tail_offset)。
+
+    只在 --pad-to 时启用：精确 total_size 输出没有空间保留尾部。
+    """
+    tail_start = len(data)
+    for i in range(old_total, len(data)):
+        if data[i]:
+            tail_start = i
+            break
+    if not pad_to:
+        return image, None
+    if tail_start < len(data):
+        if pad_to < tail_start:
+            die("--pad-to %d 小于尾部数据偏移 %d（会截断 AVB/尾部）" % (pad_to, tail_start))
+        if len(image) > tail_start:
+            die("新镜像 %d 已越过尾部数据偏移 %d" % (len(image), tail_start))
+        image += b"\x00" * (tail_start - len(image))
+        image += data[tail_start:min(len(data), pad_to)]
+    if len(image) < pad_to:
+        image += b"\x00" * (pad_to - len(image))
+    return image, tail_start if tail_start < len(data) else None
+
+
 def main():
     ap = argparse.ArgumentParser(description="给 DTBO 注入 HMBIRD_OGKI 版本节点")
     ap.add_argument("--input", required=True)
@@ -336,10 +361,14 @@ def main():
                          entry_count, entries_offset, page_size, version)
     image = header + table + payload
 
-    if args.pad_to:
-        if args.pad_to < new_total:
-            die("--pad-to %d 小于镜像 %d" % (args.pad_to, new_total))
-        image += b"\x00" * (args.pad_to - new_total)
+    if args.pad_to and args.pad_to < new_total:
+        die("--pad-to %d 小于镜像 %d" % (args.pad_to, new_total))
+    image, tail_off = append_tail(image, data, total, args.pad_to)
+    if tail_off is not None:
+        tail = data[tail_off:min(len(data), args.pad_to)]
+        if image[tail_off:tail_off + len(tail)] != tail:
+            die("尾部数据（AVB footer）没有被原样保留")
+        print("preserve tail: 0x%x..0x%x" % (tail_off, tail_off + len(tail)))
 
     # Post checks.
     m2, t2, h2, e2, c2, o2, p2, v2 = struct.unpack_from(">8I", image, 0)

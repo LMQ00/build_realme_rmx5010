@@ -41,17 +41,18 @@ fsck.erofs --extract=ota/se ota/system_ext.img
 ```bash
 python3 tools/hmbird/build_userspace_module.py \
   --manager ota/se/bin/oplusHmbirdBpfManager \
-  --lib     ota/se/lib64/libhmbird_v1.so \
+  --lib     ota/se/lib64/libhmbird_v2.so \
   --out     out/hmbird-userspace
 ```
 
-默认打 `--version 2`（`libhmbird_v2.so`），因为本仓库模块已经补上 v2 多用的
-8 个 `hb_bpf_*`；`customize.sh` 会逐个检查它们是否在 `/proc/kallsyms` 里。
-要退回 v1 时显式加 `--version 1`（v1 只用模块原有的 kfunc）。
+默认按 `--lib` 的 SONAME/文件名推导版本：传 `libhmbird_v2.so` 就打 v2，传
+`libhmbird_v1.so` 就打 v1；显式 `--version` 与文件不一致会直接报错。v2 需要
+本仓库模块补的 8 个 `hb_bpf_*`，`customize.sh` 会逐个检查它们是否在
+`/proc/kallsyms` 里。
 
 模块做的事：
 
-- `bin/oplusHmbirdBpfManager` + `lib/libhmbird_v1.so` 放模块目录，不写分区；
+- `bin/oplusHmbirdBpfManager` + `lib/libhmbird_v2.so` 放模块目录，不写分区；
 - `initrc/hmbird_userspace.rc` 在 `sys.boot_completed=1` 起一个
   `seclabel u:r:ksu:s0` 的服务（realme 策略没有 `oplusHmbirdBpfManager` 域，
   不能直接 start 原厂服务），并声明原厂同款 `HmbirdBpfManager` socket；

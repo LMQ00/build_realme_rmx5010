@@ -141,7 +141,7 @@ manager_pid              0；ps 里没有 oplusHmbirdBpfManager
 | 对仓库 16.0 模块的 `hb_bpf_*` 缺口 | **v1：0 个**；v2：8 个 | 15 个 |
 | 对 6.6.118 的核心 kfunc 缺口 | `bpf_iter_bits_{new,next,destroy}` + `bpf_cpumask_weight` | 同左 |
 | 新特性 | v2 多 per-CPU DSQ/超时扫描 + feature/busy_pct 调参 | 再多 camera subscene、uclamp_ctrl、feature_params、dispatch_enqueue_locked、task_can_run_on_rq 等 |
-| 依赖库 | libbpf_full、libostatslog、libbase/cutils/c++ 等，realme 上都有 | 还要 `libqti-perfd-client_system.so`，realme 上没有 |
+| 依赖库 | libbpf_full、libostatslog、libbase/cutils/c++ 等，realme 上都有 | `libqti-perfd-client_system.so` 在 realme 的 `/system_ext/lib64` 里也有（2026-12-09 真机实测），不是差异点 |
 
 判断依据：
 
@@ -175,7 +175,10 @@ manager_pid              0；ps 里没有 oplusHmbirdBpfManager
    和 `bpf_cpumask_weight`（`KF_RCU`），CI 在 `out/System.map` 里断言四个符号。
 2. **v2 模块 kfunc（本轮已做）**：8 个 `hb_bpf_*` 已进
    `patch/sched_ext/module/hmbird_kfunc.c`，CI 用 `llvm-nm` 断言模块导出。
-3. **用户态 16.0 v2**：从 16.0.10.502 的 `system_ext` 取
+3. **整分区 dtbo**：给真机的 dtbo 必须是 25,165,824 字节，并保留 `0x703000`
+   的 AVB0 尾部（`--pad-to auto` 已处理）；只用 `total_size` 大小的 7.35 MB
+   输出会丢尾部，可能不开机。
+4. **用户态 16.0 v2**：从 16.0.10.502 的 `system_ext` 取
    `bin/oplusHmbirdBpfManager` 与 `lib64/libhmbird_v2.so`，用 KernelSU 模块
    在开机后启动 manager。realme 侧有三个坑：
    - realme 的 `oplusHmbirdBpfManager.rc` 只在 `ro.kernel.version=6.12/6.18`
@@ -192,12 +195,12 @@ manager_pid              0；ps 里没有 oplusHmbirdBpfManager
    `system_ext` 取 manager + v1 插件打成 KernelSU 模块），但按本轮约束只做了
    静态检查，服务能否在 `u:r:ksu:s0` 下启动、libbpf 能否过策略，仍需真机刷入
    验证。
-4. **验收**：`/proc/sys/hmbird/common/hmbird_manager_register` 不再是 `none`
+5. **验收**：`/proc/sys/hmbird/common/hmbird_manager_register` 不再是 `none`
    （内核打印的是 `comm`，只有 15 字节，实际形如 `oplusHmbirdBpfM <pid>`，
    不要 grep 完整进程名）；`scaling_governor=hmbird`；
    `/proc/oplus_hmbird/manager_info` 有记录；进相机 4K60/连拍看
    `/proc/oplus_hmbird/scene_stat` 与 `policyN/hmbird/soft_freq_*`。
-5. **再升级**：17.0（15 个 kfunc + 5 个 sysctl + APEX 依赖），在 v2 真机跑通后再说。
+6. **再升级**：17.0（15 个 kfunc + 5 个 sysctl + APEX 依赖），在 v2 真机跑通后再说。
 
 ### 5.1 v2 kfunc 的实现与降级项
 
@@ -215,6 +218,10 @@ manager_pid              0；ps 里没有 oplusHmbirdBpfManager
 新增 sysctl `scx_enabled` 直接映射 `hmbird_enable`、`qos_min_boost_khz` 只存储，
 两者都是为了让 v2 插件的写入口不失败；`scx_enabled` 的写值语义以 BPF init
 自己置 `HMBIRD_II_SCENE` 为准。
+
+**注意**：`boost_soft_min_freq` 空实现、topapp 表恒空，意味着 v2 的相机软最低频
+与 top-app boost 仍未生效。验收只能写“v2 调度器已加载/SCENE 已进/调频链路通”，
+不能写“v2 已完整生效”。
 
 ## 6. 现有 FLASH.md 验证项的边界
 

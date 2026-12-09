@@ -110,6 +110,7 @@ jobs:
           for f in patch/sched_ext/module_ksu/*.sh; do bash -n "$f"; done
           python3 -m py_compile tools/dtbo/patch_hmbird_dtbo.py
           python3 -m py_compile tools/flash/build_flash_kit.py
+          python3 -m unittest discover -s tools/dtbo -p 'test_*.py' 
           python3 -m unittest discover -s tools/flash -p 'test_*.py'
           python3 -m py_compile tools/hmbird/build_userspace_module.py
           python3 -m unittest discover -s tools/hmbird -p 'test_*.py'

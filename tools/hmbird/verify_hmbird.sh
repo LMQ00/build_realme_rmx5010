@@ -80,6 +80,17 @@ else
 	warn "没有 /proc/sys/hmbird_Camera：CameraScene 控制面缺失"
 fi
 
+MISSING_KF=""
+for s in bpf_iter_bits_new bpf_cpumask_weight hb_bpf_task_prio_type \
+	 hb_bpf_cfg_busy_pct_get hb_bpf_cfg_hmbird_feat_get; do
+	grep -qw "$s" /proc/kallsyms 2>/dev/null || MISSING_KF="$MISSING_KF $s"
+done
+if [ -n "$MISSING_KF" ]; then
+	fail "内核/模块缺 kfunc：$MISSING_KF"
+else
+	pass "核心 kfunc 与 v2 kfunc 已在 kallsyms"
+fi
+
 section "调速器"
 GOV=$(rd /sys/devices/system/cpu/cpufreq/policy0/scaling_governor)
 AV=$(rd /sys/devices/system/cpu/cpufreq/policy0/scaling_available_governors)
@@ -120,15 +131,27 @@ if [ -f /system_ext/etc/init/oplusHmbirdBpfManager.rc ]; then
 else
 	warn "缺少 manager 的 init rc"
 fi
+MODROOT=/data/adb/modules/hmbird_userspace
+LIB_SRC=""
 if [ -f /system_ext/lib64/libhmbirdm.so ] || [ -f /vendor/lib64/libhmbirdm.so ]; then
-	pass "libhmbirdm.so 在位"
+	LIB_SRC="system libhmbirdm"
+elif [ -d /apex/vendor.oplus.hmbird ]; then
+	LIB_SRC="vendor.oplus.hmbird APEX"
+elif [ -f "$MODROOT/lib/libhmbird_v2.so" ]; then
+	LIB_SRC="KSU 模块 libhmbird_v2.so"
+elif [ -f "$MODROOT/lib/libhmbird_v1.so" ]; then
+	LIB_SRC="KSU 模块 libhmbird_v1.so"
+fi
+if [ -n "$LIB_SRC" ]; then
+	pass "插件库在位：$LIB_SRC"
 else
-	fail "缺少 libhmbirdm.so（realme 原厂只有 manager 壳，没有插件库）"
+	fail "缺少插件库（system_ext/APEX/KSU 模块 libhmbird_v*.so 都没有）"
+fi
+if [ -x "$MODROOT/bin/oplusHmbirdBpfManager" ]; then
+	pass "KSU 模块 manager 在位"
 fi
 if [ -d /apex/vendor.oplus.hmbird ] || [ -f /vendor/apex/vendor.oplus.hmbird.apex ]; then
 	pass "vendor.oplus.hmbird APEX 在位"
-else
-	fail "没有 vendor.oplus.hmbird APEX / 未激活"
 fi
 
 REG=$(rd /proc/sys/hmbird/common/hmbird_manager_register)
@@ -191,7 +214,7 @@ echo "  hmbird 未生效："
 case "$REG" in
 none|"") echo "  - manager 未注册/未加载 BPF struct_ops，sched_ext 没启用，hmbird_enable 也不会进入 SCENE；" ;;
 esac
-[ -f /system_ext/lib64/libhmbirdm.so ] || [ -d /apex/vendor.oplus.hmbird ] || \
-	echo "  - 用户态插件库/APEX 缺失（realme 原厂只有 manager 壳）；"
+[ -n "$LIB_SRC" ] || \
+	echo "  - 用户态插件库/APEX/KSU 模块 libhmbird_v*.so 都没有；"
 echo "  详见 patch/sched_ext/RUNTIME.md。"
 exit 1

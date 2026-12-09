@@ -28,8 +28,10 @@ class BuilderTests(unittest.TestCase):
         self.root = pathlib.Path(self.tmp.name)
         self.manager = self.root / "oplusHmbirdBpfManager"
         self.manager.write_bytes(fake_elf(b"hmbird_plugin_main"))
-        self.lib = self.root / "libhmbird_v1.so"
-        self.lib.write_bytes(fake_elf(b"hmbird_plugin_main\x00hmbird_plugin_get_version"))
+        self.lib = self.root / "libhmbird_v2.so"
+        self.lib.write_bytes(fake_elf(b"hmbird_plugin_main\x00hmbird_plugin_get_version\x00libhmbird_v2.so\x00"))
+        self.lib_v1 = self.root / "libhmbird_v1.so"
+        self.lib_v1.write_bytes(fake_elf(b"hmbird_plugin_main\x00hmbird_plugin_get_version\x00libhmbird_v1.so\x00"))
         self.out = self.root / "out"
 
     def tearDown(self):
@@ -41,7 +43,9 @@ class BuilderTests(unittest.TestCase):
         return mod.main(argv)
 
     def test_v1_module_layout(self):
-        self.run_builder("--version", "1")
+        argv = ["--manager", str(self.manager), "--lib", str(self.lib_v1),
+                "--out", str(self.out)]
+        mod.main(argv)
         zpath = self.out / "hmbird_userspace_ksu-6.6.118.zip"
         self.assertTrue(zpath.is_file())
         with zipfile.ZipFile(zpath) as z:
@@ -74,8 +78,12 @@ class BuilderTests(unittest.TestCase):
             self.assertIn("force_version_num 2", post)
             self.assertIn("hb_bpf_task_prio_type", z.read("customize.sh").decode())
 
+    def test_rejects_version_mismatch(self):
+        with self.assertRaises(SystemExit):
+            self.run_builder("--version", "1")
+
     def test_rejects_x86(self):
-        self.lib.write_bytes(fake_elf(machine=62))
+        self.lib.write_bytes(fake_elf(b"hmbird_plugin_main\x00libhmbird_v2.so\x00", machine=62))
         with self.assertRaises(SystemExit):
             self.run_builder()
 

@@ -4,8 +4,8 @@
 输入是已经解出来的两个文件（从 PLK110_16.0.10.502 的 system_ext 分区取）：
 
   bin/oplusHmbirdBpfManager        18.7 KB，自带 v1/v2 双版本选择
-  lib64/libhmbird_v1.so            1.08 MB，对应本仓库 16.0 模块的 kfunc 面
-  lib64/libhmbird_v2.so            1.47 MB，多 8 个 kfunc，默认不用
+  lib64/libhmbird_v2.so            1.47 MB，默认；本仓库模块已补它多用的 8 个 kfunc
+  lib64/libhmbird_v1.so            1.08 MB，仅作退回 v1 时用
 
 输出 hmbird_userspace_ksu-6.6.118.zip。模块不写分区，开机后由 KernelSU 的
 initrc 在 sys.boot_completed=1 起一个自定义服务：
@@ -22,6 +22,7 @@ initrc 在 sys.boot_completed=1 起一个自定义服务：
 import argparse
 import hashlib
 import pathlib
+import re
 import sys
 import zipfile
 
@@ -35,7 +36,7 @@ name=风驰 hmbird 用户态（一加15 16.0 插件 / RMX5010 6.6）
 version=0.1-r0
 versionCode=1
 author=LMQ00
-description=从一加15 16.0 固件解出的 oplusHmbirdBpfManager + libhmbird_v1.so；开机后启动 manager，配合 hmbird_II 内核模块加载 BPF 调度器。需先刷 bpf_core_kfuncs 内核与 HMBIRD_EXT dtbo
+description=从一加15 16.0 固件解出的 oplusHmbirdBpfManager + __PLUGIN__；开机后启动 manager，配合 hmbird_II 内核模块加载 BPF 调度器。需先刷 bpf_core_kfuncs 内核与 HMBIRD_EXT dtbo
 """
 
 CUSTOMIZE = """#!/system/bin/sh
@@ -117,6 +118,7 @@ service hmbird_userspace /system/bin/sh /data/adb/modules/hmbird_userspace/run.s
     group root system readproc
     capabilities CHOWN SYS_ADMIN NET_ADMIN SETGID SETUID
     seclabel u:r:ksu:s0
+    disabled
     socket HmbirdBpfManager seqpacket+passcred 0660 system system u:object_r:opluscvt_socket:s0
 
 on property:sys.boot_completed=1
@@ -154,6 +156,17 @@ def check_aarch64(path, what):
         die("%s 不是 AArch64（e_machine=%d）：%s" % (what, machine, path))
 
 
+def detect_plugin_version(lib):
+    data = lib.read_bytes()
+    m = re.search(rb"libhmbird_v([12])\.so\x00", data)
+    if m:
+        return int(m.group(1))
+    m = re.match(r"libhmbird_v([12])\.so$", lib.name)
+    if m:
+        return int(m.group(1))
+    die("无法从 %s 的 SONAME/文件名判断 v1/v2；请显式 --version" % lib)
+
+
 def check_marker(path, marker, what):
     if marker.encode() not in path.read_bytes():
         die("%s 里找不到 %r，可能拿错文件：%s" % (what, marker, path))
@@ -169,7 +182,7 @@ def build(manager, lib, version, out):
         (stage / d).mkdir(parents=True)
     (stage / "bin" / "oplusHmbirdBpfManager").write_bytes(manager.read_bytes())
     (stage / "lib" / plugin).write_bytes(lib.read_bytes())
-    (stage / "module.prop").write_text(MODULE_PROP.replace("__ID__", KSU_ID), encoding="utf-8")
+    (stage / "module.prop").write_text(MODULE_PROP.replace("__ID__", KSU_ID).replace("__PLUGIN__", plugin), encoding="utf-8")
     (stage / "customize.sh").write_text(CUSTOMIZE.replace("__PLUGIN__", plugin), encoding="utf-8")
     (stage / "post-fs-data.sh").write_text(
         POST_FS_DATA.replace("__PLUGIN__", plugin).replace("__VERSION__", str(version)),
@@ -205,8 +218,8 @@ def main(argv=None):
                     help="oplusHmbirdBpfManager（16.0 system_ext/bin）")
     ap.add_argument("--lib", required=True, type=pathlib.Path,
                     help="libhmbird_v1.so 或 libhmbird_v2.so")
-    ap.add_argument("--version", type=int, choices=(1, 2), default=2,
-                    help="插件版本；v2 需要本仓库模块补的 8 个 hb_bpf_* kfunc")
+    ap.add_argument("--version", type=int, choices=(1, 2), default=None,
+                    help="插件版本；默认从 --lib 的 SONAME/文件名推导，v2 需要模块补的 8 个 kfunc")
     ap.add_argument("--out", type=pathlib.Path, default=REPO / "out" / "hmbird-userspace")
     args = ap.parse_args(argv)
 
@@ -219,8 +232,15 @@ def main(argv=None):
     check_marker(manager, "hmbird_plugin_main", "manager")
     check_marker(lib, "hmbird_plugin_main", "插件库")
 
+    detected = detect_plugin_version(lib)
+    if args.version is not None and args.version != detected:
+        die("--version %d 与 %s 的实际版本 v%d 不一致" % (args.version, lib.name, detected))
+    version = detected
+    if PLUGIN_NAMES[version].encode() not in lib.read_bytes():
+        die("%s 里没有 %s 的 SONAME，可能拿错文件" % (lib, PLUGIN_NAMES[version]))
+
     args.out.mkdir(parents=True, exist_ok=True)
-    build(manager, lib, args.version, args.out)
+    build(manager, lib, version, args.out)
     return 0
 
 

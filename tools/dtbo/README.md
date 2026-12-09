@@ -49,13 +49,32 @@ python3 tools/dtbo/patch_hmbird_dtbo.py \
 - `--type VALUE`：`version_type` 的字符串，空串跳过；
 - `--config-type VALUE`：`config_type` 的字符串，默认 `HMBIRD_EXT`，空串跳过；
 - `--fragment N`：强制 fragment 编号；默认取现有最大编号 +1；
-- `--pad-to N`：补零到 N 字节，给要求整分区镜像的刷写工具；
+- `--pad-to N`：输出整分区镜像（N = 25,165,824）时使用；会把原镜像
+  `total_size` 之后的非零尾部（AVB0 footer 在 `0x703000`）原样放回同一绝对
+  偏移，再补零；
 - `--dtc PATH`：指定 dtc。
 
 要求 **dtc >= 1.7.1**（本工具用 1.7.2 验证）。dtc 1.7.0（Ubuntu 24.04
 默认包）在 DTS round-trip 时会把 `\0` 开头的字符串转义解析错，导致
 `oplus,panel-power-*-sequence` 这类属性被改写；工具检测到 1.7.0 会直接
 报错退出，不会生成坏镜像。
+
+## 整分区镜像与 AVB 尾部（不开机的坑）
+
+RMX5010 的 `dtbo` 分区是 25,165,824 字节；DTBO blob 的 `total_size` 只有约
+7.35 MB，`0x703000` 开始是 **AVB0 footer**，后面到分区末尾是零。只输出
+`total_size` 大小的“精确镜像”会丢掉这段尾部：用 fastboot 写进去后，分区尾部
+（包括 AVB0）不再是原厂内容，部分 bootloader/AVB 流程会拒绝启动。
+
+所以给真机用的 dtbo 必须：
+
+1. 文件大小 = 原分区大小 25,165,824；
+2. `total_size` 之后的尾部（至少 `0x703000` 的 AVB0）保持原内容、原偏移。
+
+`--pad-to 25165824`（或 `tools/flash/build_flash_kit.py` 默认的
+`--pad-to auto`）会做这两件事。仓库里的 `dtbo_hmbird_full_fit.img` 就是
+25,165,824 字节、`0x703000` 有 AVB0 的已验证可开机样本；不要用只有 7.35 MB
+的输出替换它。
 
 ## 算法
 
@@ -65,7 +84,10 @@ python3 tools/dtbo/patch_hmbird_dtbo.py \
 3. 目标 entry 用 `dtc` 反编译；先做一次未修改的 round-trip，把原 FDT 和
    重编译后的 FDT 都解析成 `{节点路径: {属性: 原始字节}}` 做语义比较（不比较
    DTS 文本，避免不同 dtc 版本的格式差异）。
-4. 在根节点收尾前插入一个 fragment：
+4. 若给了 `--pad-to`，重建后把原镜像 `total_size` 之后的非零尾部放回同一
+   绝对偏移，再补零到 `--pad-to`；新 payload 越过尾部起点会直接报错，避免
+   覆盖 AVB0。
+5. 在根节点收尾前插入一个 fragment：
 
    ```dts
    fragment@N+1 {

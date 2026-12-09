@@ -25,8 +25,9 @@ python3 tools/flash/build_flash_kit.py \
 ```
 
 要求 `dtc >= 1.7.1`（Ubuntu 24.04 自带的 1.7.0 会把字符串转义改坏，工具会
-直接拒绝）。注入默认用 `--pad-to auto` 补零到原 `dtbo.img` 大小，和
-`fastboot flash dtbo` 的整分区写法一致。
+直接拒绝）。注入默认用 `--pad-to auto` 补零到原 `dtbo.img` 大小，并保留原镜像
+`total_size` 之后 `0x703000` 的 AVB0 尾部；少了这段尾部刷进去可能不开机，
+详见 `tools/dtbo/README.md`。
 
 产物：
 

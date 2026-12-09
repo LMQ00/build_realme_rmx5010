@@ -108,7 +108,8 @@ python3 tools/dtbo/patch_hmbird_dtbo.py \
   --output /storage/emulated/0/Download/111/dtbo_hmbird.img \
   --project-id 0x6018 \
   --type HMBIRD_OGKI \
-  --config-type HMBIRD_EXT
+  --config-type HMBIRD_EXT \
+  --pad-to 25165824
 ```
 
 - 只改 `oplus,project-id = 0x6018` 的 entry（本机为 entry 1 与 4）。
@@ -117,16 +118,25 @@ python3 tools/dtbo/patch_hmbird_dtbo.py \
   `oplus,hmbird/version_type/type = HMBIRD_OGKI` 与
   `oplus,hmbird/config_type/type = HMBIRD_EXT`；`--config-type ""` 可只写前者。
 - 其余 entry 逐字节不变；原 `dtbo.img` 不动；重复运行幂等。
-- 默认输出精确 `total_size` 镜像（dtc 1.7.2 下为 7,349,316 字节）；需要
-  整分区镜像时加 `--pad-to 25165824`。dtc 1.7.0（Ubuntu 24.04 默认）的
-  字符串转义 round-trip 有损，工具会拒绝运行，请用 dtc >= 1.7.1。
+- 给真机刷写的 dtbo 必须是整分区镜像：文件 25,165,824 字节，且原镜像
+  `total_size` 之后 `0x703000` 的 AVB0 尾部保持原内容/原偏移。加
+  `--pad-to 25165824`（或 build_flash_kit 默认的 `--pad-to auto`）会自动
+  保留尾部；只输出 7,349,316 字节的精确镜像会丢 AVB0，可能不开机。
+  dtc 1.7.0（Ubuntu 24.04 默认）的字符串转义 round-trip 有损，工具会拒绝
+  运行，请用 dtc >= 1.7.1。
 
 ### 已验证
 
 - `dtc` 可解析；entry 1/4 各含 1 个 `HMBIRD_OGKI` 与 1 个
   `HMBIRD_EXT`；`__fixups__/soc` 含 `/fragment@154:target:0`。
 - 用 `vendor_boot.img` 里的 Sun 基 DTB + `fdtoverlay` 叠加单 fragment 后，`/soc/oplus,hmbird/version_type` 存在。
-- 当前产物：`/storage/emulated/0/Download/111/dtbo_hmbird_ext.img`，sha256 `ca24cbf5294f549fdd4bb78970713f1710b08dbc2e6d388bd353ee43080aaaab`（dtc 1.7.2）。
+- 2026-12-09 用 dtc 1.7.2 从原厂 `dtbo.img` 重新生成整分区镜像：
+  `dtbo_hmbird_ext.img` sha256
+  `e4241435f46862e84dc15eb1fb363caa94d1f92e98300a9b8ca1a59c3b8946c2`，
+  25,165,824 字节；entry 1/4 各含 `HMBIRD_OGKI`+`HMBIRD_EXT`，非目标
+  entry 逐字节不变，`0x703000` 起的 AVB0 尾部与原厂逐字节相同。
+  对照：`dtbo_hmbird_full_fit.img` 是已验证可开机样本（只含
+  `HMBIRD_OGKI`、无 `HMBIRD_EXT`）。
 
 ## 可刷组合与手动刷入（用户自行操作，本仓库不执行）
 
