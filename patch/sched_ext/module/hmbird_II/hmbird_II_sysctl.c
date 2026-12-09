@@ -20,6 +20,7 @@ extern struct heavy_boost_params heavy_boost_param;
 extern unsigned int hb_busy_pct;
 extern unsigned int hb_hmbird_feat;
 extern unsigned int hb_qos_min_boost_khz;
+extern atomic_t __hb_ops_enabled;
 
 static int cfg_debug(struct ctl_table *table,
 				int write, void *buffer, size_t *lenp,
@@ -731,10 +732,13 @@ struct ctl_table hmbird_table[] = {
 		.proc_handler	= proc_dointvec,
 	},
 	{
+		/* stock 17.0 的 scx_enabled 就是 __hb_ops_enabled（0/1），只读；
+		 * 不能映射 hmbird_enable（场景里是 2），否则 v2 插件状态判断错误。
+		 */
 		.procname	= "scx_enabled",
-		.data		= &hmbird_enable,
-		.maxlen		= sizeof(unsigned int),
-		.mode		= 0644,
+		.data		= (int *)&__hb_ops_enabled,
+		.maxlen		= sizeof(int),
+		.mode		= 0444,
 		.proc_handler	= proc_dointvec,
 	},
 	{

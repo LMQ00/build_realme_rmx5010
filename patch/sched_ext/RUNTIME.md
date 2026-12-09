@@ -221,9 +221,9 @@ manager_pid              0；ps 里没有 oplusHmbirdBpfManager
 | `hb_bpf_sched_hook_excuting` | `preempt_disable_notrace()` + per-CPU 标记 + `preempt_enable_notrace()` | 与 17.0 反汇编一致 |
 | `hb_bpf_boost_soft_min_freq` | 空实现 | 相机软最低频 boost 未搬；相机提频仍走 `hb_bpf_cpuperf_set` |
 
-新增 sysctl `scx_enabled` 直接映射 `hmbird_enable`、`qos_min_boost_khz` 只存储，
-两者都是为了让 v2 插件的写入口不失败；`scx_enabled` 的写值语义以 BPF init
-自己置 `HMBIRD_II_SCENE` 为准。
+新增 sysctl `scx_enabled` 映射 `__hb_ops_enabled`（0/1，只读 0444，与 17.0
+stock 一致），v2 插件用它判断调度器是否已启用；`qos_min_boost_khz` 只存储，
+避免插件写入口失败。
 
 **注意**：`boost_soft_min_freq` 空实现、topapp 表恒空，意味着 v2 的相机软最低频
 与 top-app boost 仍未生效。验收只能写“v2 调度器已加载/SCENE 已进/调频链路通”，

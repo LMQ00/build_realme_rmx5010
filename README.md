@@ -132,9 +132,12 @@ python3 tools/dtbo/patch_hmbird_dtbo.py \
 - 用 `vendor_boot.img` 里的 Sun 基 DTB + `fdtoverlay` 叠加单 fragment 后，`/soc/oplus,hmbird/version_type` 存在。
 - 2026-12-09 用 dtc 1.7.2 从原厂 `dtbo.img` 重新生成整分区镜像：
   `dtbo_hmbird_ext.img` sha256
-  `e4241435f46862e84dc15eb1fb363caa94d1f92e98300a9b8ca1a59c3b8946c2`，
+  `9364ec93e092d8b684e8995dd70e0d8f9c055b5f99c21ad697e317d6c6ea22a1`，
   25,165,824 字节；entry 1/4 各含 `HMBIRD_OGKI`+`HMBIRD_EXT`，非目标
-  entry 逐字节不变，`0x703000` 起的 AVB0 尾部与原厂逐字节相同。
+  entry 逐字节不变。`0x703000` 的 AVB0/vbmeta 结构保留在同一偏移，但
+  `AVBf.original_image_size` 与 dtbo hash descriptor 的 image_size/摘要已
+  更新到新 `total_size`（7,349,316）；vbmeta 签名不重签（设备必须已关闭
+  AVB 验证），所以 vbmeta 内这部分字节与 stock 不同、不是逐字节相同。
   对照：`dtbo_hmbird_full_fit.img` 是已验证可开机样本（只含
   `HMBIRD_OGKI`、无 `HMBIRD_EXT`）。
 
