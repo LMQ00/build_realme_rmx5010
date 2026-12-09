@@ -230,6 +230,73 @@ def patch_entry(dtc, blob, nodes, idx):
     return new_blob
 
 
+def _be32(buf, off):
+    return struct.unpack_from(">I", buf, off)[0]
+
+
+def _be64(buf, off):
+    return struct.unpack_from(">Q", buf, off)[0]
+
+
+def update_avb(image, new_total):
+    """更新 AVBf.original_image_size 与 dtbo hash descriptor 的 image_size/digest。
+
+    只改尺寸和摘要，不重签 vbmeta（签名仍然无效，设备必须已关闭 AVB 验证）。
+    返回 (footer_updated, desc_updated)。
+    """
+    if len(image) < 64:
+        return False, False
+    foot_off = len(image) - 64
+    if image[foot_off:foot_off + 4] != b"AVBf":
+        print("warning: 末尾没有 AVBf footer，跳过 AVB 尺寸更新")
+        return False, False
+    voff = _be64(image, foot_off + 20)
+    vsize = _be64(image, foot_off + 28)
+    if voff + 256 > len(image) or image[voff:voff + 4] != b"AVB0":
+        print("warning: AVB footer 指到的 vbmeta 无效，跳过 AVB 尺寸更新")
+        return False, False
+    auth = _be64(image, voff + 12)
+    desc_off = _be64(image, voff + 96)
+    desc_size = _be64(image, voff + 104)
+    p = voff + 256 + auth + desc_off
+    end = p + desc_size
+    updated = False
+    while p + 16 <= end and p + 16 <= len(image):
+        tag = _be64(image, p)
+        following = _be64(image, p + 8)
+        if tag == 0:
+            break
+        if tag == 2 and p + 132 <= len(image):
+            image_size = _be64(image, p + 16)
+            alg = bytes(image[p + 24:p + 56]).split(b"\x00")[0].decode("ascii", "replace")
+            pn = _be32(image, p + 56)
+            salt_len = _be32(image, p + 60)
+            digest_len = _be32(image, p + 64)
+            name_off = p + 132
+            name = bytes(image[name_off:name_off + pn])
+            salt_off = name_off + pn
+            digest_off = salt_off + salt_len
+            if name == b"dtbo" and image_size == new_total:
+                updated = True
+                break
+            if name == b"dtbo" and digest_off + digest_len <= len(image):
+                import hashlib
+                salt = bytes(image[salt_off:digest_off])
+                digest = hashlib.new(alg, salt + bytes(image[:new_total])).digest()
+                if len(digest) != digest_len:
+                    die("AVB 摘要长度不一致：%s 期望 %d 实际 %d" % (alg, digest_len, len(digest)))
+                struct.pack_into(">Q", image, p + 16, new_total)
+                image[digest_off:digest_off + digest_len] = digest
+                updated = True
+                print("avb: dtbo hash descriptor image_size=%d digest=%s"
+                      % (new_total, digest.hex()[:16]))
+                break
+        p += 16 + following
+    struct.pack_into(">Q", image, foot_off + 12, new_total)
+    print("avb: footer original_image_size=%d" % new_total)
+    return True, updated
+
+
 def append_tail(image, data, old_total, pad_to):
     """把原镜像 total_size 之后的非零尾部（RMX5010 的 AVB0 footer 在 0x703000）
     原样放回同一绝对偏移，再补零到 pad_to。返回 (image, tail_offset)。
@@ -369,6 +436,9 @@ def main():
         if image[tail_off:tail_off + len(tail)] != tail:
             die("尾部数据（AVB footer）没有被原样保留")
         print("preserve tail: 0x%x..0x%x" % (tail_off, tail_off + len(tail)))
+    if args.pad_to:
+        image = bytearray(image)
+        update_avb(image, new_total)
 
     # Post checks.
     m2, t2, h2, e2, c2, o2, p2, v2 = struct.unpack_from(">8I", image, 0)

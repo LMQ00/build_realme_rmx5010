@@ -132,20 +132,18 @@ else
 	warn "缺少 manager 的 init rc"
 fi
 MODROOT=/data/adb/modules/hmbird_userspace
+LIB_V1=""
+LIB_V2=""
+for d in /system_ext/lib64 /vendor/lib64 /apex/vendor.oplus.hmbird/lib64 "$MODROOT/lib"; do
+	[ -f "$d/libhmbird_v1.so" ] && LIB_V1="$d/libhmbird_v1.so"
+	[ -f "$d/libhmbird_v2.so" ] && LIB_V2="$d/libhmbird_v2.so"
+done
 LIB_SRC=""
-if [ -f /system_ext/lib64/libhmbirdm.so ] || [ -f /vendor/lib64/libhmbirdm.so ]; then
-	LIB_SRC="system libhmbirdm"
-elif [ -d /apex/vendor.oplus.hmbird ]; then
-	LIB_SRC="vendor.oplus.hmbird APEX"
-elif [ -f "$MODROOT/lib/libhmbird_v2.so" ]; then
-	LIB_SRC="KSU 模块 libhmbird_v2.so"
-elif [ -f "$MODROOT/lib/libhmbird_v1.so" ]; then
-	LIB_SRC="KSU 模块 libhmbird_v1.so"
-fi
-if [ -n "$LIB_SRC" ]; then
-	pass "插件库在位：$LIB_SRC"
+if [ -n "$LIB_V1" ] && [ -n "$LIB_V2" ]; then
+	LIB_SRC="v1=$LIB_V1 v2=$LIB_V2"
+	pass "v1/v2 插件库都在位（manager 的 DT_NEEDED 两个都要）"
 else
-	fail "缺少插件库（system_ext/APEX/KSU 模块 libhmbird_v*.so 都没有）"
+	fail "插件库不全：v1=${LIB_V1:-缺} v2=${LIB_V2:-缺}"
 fi
 if [ -x "$MODROOT/bin/oplusHmbirdBpfManager" ]; then
 	pass "KSU 模块 manager 在位"
@@ -215,6 +213,6 @@ case "$REG" in
 none|"") echo "  - manager 未注册/未加载 BPF struct_ops，sched_ext 没启用，hmbird_enable 也不会进入 SCENE；" ;;
 esac
 [ -n "$LIB_SRC" ] || \
-	echo "  - 用户态插件库/APEX/KSU 模块 libhmbird_v*.so 都没有；"
+	echo "  - 用户态 v1/v2 插件库不全（manager DT_NEEDED 同时要 libhmbird_v1.so 和 v2.so）；"
 echo "  详见 patch/sched_ext/RUNTIME.md。"
 exit 1

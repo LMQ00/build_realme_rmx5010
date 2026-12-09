@@ -72,7 +72,10 @@ RMX5010 的 `dtbo` 分区是 25,165,824 字节；DTBO blob 的 `total_size` 只�
 2. `total_size` 之后的尾部（至少 `0x703000` 的 AVB0）保持原内容、原偏移。
 
 `--pad-to 25165824`（或 `tools/flash/build_flash_kit.py` 默认的
-`--pad-to auto`）会做这两件事。仓库里的 `dtbo_hmbird_full_fit.img` 就是
+`--pad-to auto`）会做这两件事，并把 AVBf.original_image_size 和 dtbo hash
+descriptor 的 image_size/摘要更新到新 `total_size`；只把尾部原样拷回、不改
+这两个尺寸会让 bootloader 按旧尺寸截断新增内容。vbmeta 签名不重签（设备必须
+已关闭 AVB 验证）。仓库里的 `dtbo_hmbird_full_fit.img` 就是
 25,165,824 字节、`0x703000` 有 AVB0 的已验证可开机样本；不要用只有 7.35 MB
 的输出替换它。
 
@@ -86,7 +89,8 @@ RMX5010 的 `dtbo` 分区是 25,165,824 字节；DTBO blob 的 `total_size` 只�
    DTS 文本，避免不同 dtc 版本的格式差异）。
 4. 若给了 `--pad-to`，重建后把原镜像 `total_size` 之后的非零尾部放回同一
    绝对偏移，再补零到 `--pad-to`；新 payload 越过尾部起点会直接报错，避免
-   覆盖 AVB0。
+   覆盖 AVB0。随后更新 AVBf.original_image_size 与 dtbo hash descriptor 的
+   image_size/摘要（签名保持无效）。
 5. 在根节点收尾前插入一个 fragment：
 
    ```dts

@@ -98,6 +98,24 @@ def inspect_hmbird_ksu(path):
     }
 
 
+def inspect_userspace_ksu(path):
+    try:
+        z = zipfile.ZipFile(path)
+    except zipfile.BadZipFile:
+        die("%s 不是 zip" % path)
+    names = set(z.namelist())
+    if "module.prop" not in names:
+        die("%s 里没有 module.prop，不是 KernelSU 模块" % path)
+    prop = z.read("module.prop").decode("utf-8", "replace")
+    if "id=hmbird_userspace" not in prop:
+        die("%s 的 module.prop id 不是 hmbird_userspace" % path)
+    for name in ("bin/oplusHmbirdBpfManager",
+                 "lib/libhmbird_v1.so", "lib/libhmbird_v2.so"):
+        if name not in names:
+            die("%s 缺少 %s（manager 的 DT_NEEDED 同时要 v1/v2）" % (path, name))
+    return {"path": str(path), "sha256": sha256(path), "bytes": path.stat().st_size}
+
+
 def inspect_lz4_ksu(path):
     try:
         z = zipfile.ZipFile(path)
@@ -160,6 +178,47 @@ def verify_dtbo(path, project_id, version_type, config_type):
         targets.append({"entry": i, "nodes": nodes})
     if not targets:
         die("%s 里没有 oplus,project-id=0x%x 的 entry" % (path, project_id))
+
+    # 刷机用 dtbo 必须保留 AVBf footer，且 footer.original_image_size / hash
+    # descriptor image_size 要与新 total_size 一致，否则 bootloader 会按旧尺寸截断。
+    foot = data[-64:]
+    if foot[:4] != b"AVBf":
+        die("%s 缺少 AVBf footer（不能用精确 total_size 镜像刷机）" % path)
+    orig = struct.unpack_from(">Q", foot, 12)[0]
+    if orig != total:
+        die("%s 的 AVBf.original_image_size=%d 与 header total_size=%d 不一致" % (path, orig, total))
+    voff = struct.unpack_from(">Q", foot, 20)[0]
+    auth = struct.unpack_from(">Q", data, voff + 12)[0]
+    desc_off = struct.unpack_from(">Q", data, voff + 96)[0]
+    desc_size = struct.unpack_from(">Q", data, voff + 104)[0]
+    p = voff + 256 + auth + desc_off
+    end = p + desc_size
+    checked = False
+    while p + 16 <= end:
+        tag = struct.unpack_from(">Q", data, p)[0]
+        following = struct.unpack_from(">Q", data, p + 8)[0]
+        if tag == 0:
+            break
+        if tag == 2:
+            image_size = struct.unpack_from(">Q", data, p + 16)[0]
+            alg = data[p + 24:p + 56].split(b"\x00")[0].decode()
+            pn, salt_len, digest_len = struct.unpack_from(">III", data, p + 56)
+            name_off = p + 132
+            name = data[name_off:name_off + pn]
+            salt = data[name_off + pn:name_off + pn + salt_len]
+            digest = data[name_off + pn + salt_len:name_off + pn + salt_len + digest_len]
+            if name == b"dtbo":
+                if image_size != total:
+                    die("%s 的 dtbo hash descriptor image_size=%d 与 total_size=%d 不一致"
+                        % (path, image_size, total))
+                calc = hashlib.new(alg, salt + data[:total]).digest()
+                if calc != digest:
+                    die("%s 的 dtbo hash descriptor 摘要不匹配" % path)
+                checked = True
+                break
+        p += 16 + following
+    if not checked:
+        die("%s 里没有 dtbo hash descriptor，无法确认 AVB 尺寸" % path)
     return {
         "sha256": hashlib.sha256(data).hexdigest(),
         "bytes": len(data),
@@ -448,12 +507,64 @@ adb shell cat /data/adb/modules/lz4kds/early.log
     )
 
 
+def add_userspace_steps(manifest, ksu_name, userspace_name):
+    row = ("| 4 | `%s` | 不写分区（KernelSU 模块） | 管理器安装模块 | 第 5 节 4、5、6 条 |\n"
+           % ksu_name)
+    if row not in manifest:
+        die("FLASH.md 模板里找不到 hmbird_II 表格行，无法插入用户态模块")
+    manifest = manifest.replace(
+        row,
+        row + "| 5 | `%s` | 不写分区（KernelSU 模块） | 管理器安装模块 | 第 5 节 8 条 |\n"
+        % userspace_name, 1)
+    step = """### 第 5 步：hmbird 用户态（manager + libhmbird_v1/v2）
+
+```bash
+adb push %s /sdcard/
+```
+
+在 BakaSU/KernelSU 管理器里安装这个 zip，重启。它把
+`oplusHmbirdBpfManager` 与 `libhmbird_v1.so`/`libhmbird_v2.so` 放在
+`/data/adb/modules/hmbird_userspace/`，由模块自己的 initrc 在
+`sys.boot_completed=1` 启动 manager；不需要改 /system_ext。
+
+验证：
+
+```bash
+adb shell 'su -c "cat /proc/sys/hmbird/common/hmbird_manager_register"'
+# 期望不是 none，形如 oplusHmbirdBpfM <pid>（comm 只有 15 字节）
+adb shell 'su -c "ls /data/adb/modules/hmbird_userspace/lib"'
+adb shell 'su -c "cat /data/adb/modules/hmbird_userspace/run.log"'
+adb shell 'su -c "cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor"'
+```
+
+""" % userspace_name
+    marker = "## 4. 回滚"
+    if marker not in manifest:
+        die("FLASH.md 模板里找不到回滚章节，无法插入用户态步骤")
+    manifest = manifest.replace(marker, step + marker, 1)
+    vmark = "## 6. 已知边界"
+    if vmark not in manifest:
+        die("FLASH.md 模板里找不到已知边界章节，无法插入用户态验证项")
+    verify = """8. hmbird 用户态 manager 已注册（如果装了第 5 步）：
+
+```bash
+adb shell 'su -c "cat /proc/sys/hmbird/common/hmbird_manager_register"'
+# 期望不是 none，形如 oplusHmbirdBpfM <pid>
+adb shell 'su -c "cat /data/adb/modules/hmbird_userspace/run.log"'
+adb shell 'su -c "cat /proc/sys/hmbird_II/scx_enabled"'
+```
+
+"""
+    return manifest.replace(vmark, verify + vmark, 1)
+
+
 def build(args):
     stock = pathlib.Path(args.stock_dtbo)
     ak3 = pathlib.Path(args.ak3)
     ksu = pathlib.Path(args.hmbird_ksu)
+    userspace = pathlib.Path(args.hmbird_userspace) if getattr(args, "hmbird_userspace", "") else None
     lz4 = pathlib.Path(args.lz4_ksu) if getattr(args, "lz4_ksu", "") else None
-    for p in filter(None, (stock, ak3, ksu, lz4)):
+    for p in filter(None, (stock, ak3, ksu, userspace, lz4)):
         if not p.is_file():
             die("输入不存在: %s" % p)
     if stock.resolve() in {ak3.resolve(), ksu.resolve(), lz4.resolve() if lz4 else None}:
@@ -466,6 +577,7 @@ def build(args):
 
     ak3_info = inspect_ak3(ak3)
     ksu_info = inspect_hmbird_ksu(ksu)
+    userspace_info = inspect_userspace_ksu(userspace) if userspace else None
     lz4_info = inspect_lz4_ksu(lz4) if lz4 else None
 
     pad_to = len(stock.read_bytes()) if args.pad_to == "auto" else int(args.pad_to, 0)
@@ -477,17 +589,22 @@ def build(args):
 
     shutil.copy2(ak3, out / ak3.name)
     shutil.copy2(ksu, out / ksu.name)
+    if userspace:
+        shutil.copy2(userspace, out / userspace.name)
     if lz4:
         shutil.copy2(lz4, out / lz4.name)
 
     ctx = {
         "ak3": ak3_info,
         "ksu": ksu_info,
+        "userspace": userspace_info,
         "lz4": lz4_info,
         "dtbo": dtbo_info,
         "stock": {"path": str(stock), "sha256": sha256(stock)},
     }
     manifest = render_manifest(ctx)
+    if userspace_info:
+        manifest = add_userspace_steps(manifest, ksu.name, userspace.name)
     (out / "FLASH.md").write_text(manifest, encoding="utf-8")
 
     lines = [
@@ -497,6 +614,8 @@ def build(args):
         "%s  %s" % (ak3_info["sha256"], ak3.name),
         "%s  %s" % (ksu_info["sha256"], ksu.name),
     ]
+    if userspace_info:
+        lines.append("%s  %s" % (userspace_info["sha256"], userspace.name))
     if lz4_info:
         lines.append("%s  %s" % (lz4_info["sha256"], lz4.name))
     lines += [
@@ -508,6 +627,8 @@ def build(args):
     print("  dtbo_hmbird_ext.img  %s" % dtbo_info["sha256"])
     print("  %s  %s" % (ak3.name, ak3_info["sha256"]))
     print("  %s  %s" % (ksu.name, ksu_info["sha256"]))
+    if userspace_info:
+        print("  %s  %s" % (userspace.name, userspace_info["sha256"]))
     print("  FLASH.md")
 
 
@@ -516,6 +637,8 @@ def main():
     ap.add_argument("--stock-dtbo", required=True, help="原厂 dtbo.img")
     ap.add_argument("--ak3", required=True, help="enable_hmbird_ext=true 的 AK3 zip")
     ap.add_argument("--hmbird-ksu", required=True, help="hmbird_II KernelSU 模块 zip")
+    ap.add_argument("--hmbird-userspace", default="",
+                    help="hmbird 用户态 KernelSU 模块 zip（libhmbird_v1/v2 + manager）")
     ap.add_argument("--lz4-ksu", default="", help="可选：LZ4KDS KernelSU 模块 zip（内层）")
     ap.add_argument("--out", required=True, help="输出目录")
     ap.add_argument("--project-id", type=lambda s: int(s, 0), default=0x6018)

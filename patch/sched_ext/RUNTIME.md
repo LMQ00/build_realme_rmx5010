@@ -175,12 +175,15 @@ manager_pid              0；ps 里没有 oplusHmbirdBpfManager
    和 `bpf_cpumask_weight`（`KF_RCU`），CI 在 `out/System.map` 里断言四个符号。
 2. **v2 模块 kfunc（本轮已做）**：8 个 `hb_bpf_*` 已进
    `patch/sched_ext/module/hmbird_kfunc.c`，CI 用 `llvm-nm` 断言模块导出。
-3. **整分区 dtbo**：给真机的 dtbo 必须是 25,165,824 字节，并保留 `0x703000`
-   的 AVB0 尾部（`--pad-to auto` 已处理）；只用 `total_size` 大小的 7.35 MB
-   输出会丢尾部，可能不开机。
+3. **整分区 dtbo**：给真机的 dtbo 必须是 25,165,824 字节，保留 `0x703000`
+   的 AVB0 尾部，并把 AVBf.original_image_size 与 dtbo hash descriptor 的
+   image_size/摘要更新到新 total_size（`--pad-to auto` 已处理）；只用
+   7.35 MB 的 total_size 镜像会丢尾部，可能不开机。签名不重签，设备必须
+   已关闭 AVB 验证。
 4. **用户态 16.0 v2**：从 16.0.10.502 的 `system_ext` 取
-   `bin/oplusHmbirdBpfManager` 与 `lib64/libhmbird_v2.so`，用 KernelSU 模块
-   在开机后启动 manager。realme 侧有三个坑：
+   `bin/oplusHmbirdBpfManager` 与 `lib64/libhmbird_v1.so`、`libhmbird_v2.so`，
+   用 KernelSU 模块在开机后启动 manager。**manager 的 DT_NEEDED 同时要 v1/v2，
+   两个库都必须装**；`--version 2` 只决定 force_version。realme 侧还有：
    - realme 的 `oplusHmbirdBpfManager.rc` 只在 `ro.kernel.version=6.12/6.18`
      启动，6.6 不会触发；需要模块自己的 initrc 在 `sys.boot_completed=1`
      起一个服务。
@@ -188,9 +191,12 @@ manager_pid              0；ps 里没有 oplusHmbirdBpfManager
      `oplusHmbirdBpfManager` 域**（`grep` plat/system_ext/vendor sepolicy 都是 0）
      所以不能直接 `start oplusHmbirdBpfManager`；要用 `seclabel u:r:ksu:s0`
      的自定义服务，或补策略。
-   - `libhmbird_v1.so` 不在 realme 分区里；用 wrapper 服务设
+   - v1/v2 两个库都不在 realme 分区里；用 wrapper 服务设
      `LD_LIBRARY_PATH=<模块目录>/lib`，manager 从模块目录执行，避免给只读
      `/system_ext` 加文件的 bind mount 问题。
+   - 原厂 rc 的 `setprop sys.oplus.hmbird.manager.enable 1` 和 CameraScene
+     时给 policy0/6 `soft_freq_min` 的 chmod 要在模块里补上，否则插件可能
+     不启用或写 sysfs 被拒。
    这一层已经落成 `tools/hmbird/build_userspace_module.py`（从 16.0 的
    `system_ext` 取 manager + v1 插件打成 KernelSU 模块），但按本轮约束只做了
    静态检查，服务能否在 `u:r:ksu:s0` 下启动、libbpf 能否过策略，仍需真机刷入

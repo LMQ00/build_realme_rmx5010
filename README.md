@@ -140,20 +140,26 @@ python3 tools/dtbo/patch_hmbird_dtbo.py \
 
 ## 可刷组合与手动刷入（用户自行操作，本仓库不执行）
 
-用 `tools/flash/build_flash_kit.py` 把原厂 `dtbo.img`、sched_ext AK3 和
-hmbird_II KernelSU 模块组装成一个目录，并生成逐分区的 `FLASH.md`：
+用 `tools/flash/build_flash_kit.py` 把原厂 `dtbo.img`、sched_ext AK3、
+hmbird_II 与 hmbird 用户态 KernelSU 模块组装成一个目录，并生成逐分区的
+`FLASH.md`：
 
 ```bash
 python3 tools/flash/build_flash_kit.py \
   --stock-dtbo  /path/dtbo.img \
   --ak3         /path/AK3_<ksuver>_realme_GT7pro_BakaSU.zip \
   --hmbird-ksu  /path/hmbird_II_ksu-6.6.118.zip \
+  --hmbird-userspace /path/hmbird_userspace_ksu-6.6.118.zip \
   --lz4-ksu     /path/lz4kds-ksu-6.6.118.zip \
   --out         ./out/flash-kit
 ```
 
-顺序固定为：备份 → `fastboot flash dtbo` → BakaSU 管理器刷 AK3 →
-重启并确认内核 → 安装 LZ4KDS（可选）与 hmbird_II 模块 → 重启验证。
+顺序固定为：备份 → `fastboot flash dtbo`（整分区 25,165,824 字节，保留
+AVB0 尾部并更新 AVB 尺寸/摘要）→ BakaSU 管理器刷 AK3 → 重启并确认内核 →
+安装 LZ4KDS（可选）、hmbird_II 模块、hmbird 用户态模块（manager + v1/v2
+插件）→ 重启验证。`hmbird_userspace_ksu` 由
+`tools/hmbird/build_userspace_module.py` 从一加 15 16.0 的 manager 与
+`libhmbird_v1.so`/`libhmbird_v2.so` 打出。
 开机后必须能看到：
 
 ```bash

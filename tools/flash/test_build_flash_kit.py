@@ -38,6 +38,15 @@ def make_ksu(path, module_id="hmbird_ii", machine=183):
     return path
 
 
+def make_userspace(path):
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("module.prop", "id=hmbird_userspace\nname=test\n")
+        z.writestr("bin/oplusHmbirdBpfManager", fake_elf())
+        z.writestr("lib/libhmbird_v1.so", fake_elf())
+        z.writestr("lib/libhmbird_v2.so", fake_elf())
+    return path
+
+
 def make_lz4(path):
     with zipfile.ZipFile(path, "w") as z:
         z.writestr("module.prop", "id=lz4kds\nname=test\n")
@@ -54,6 +63,7 @@ class FlashKitTests(unittest.TestCase):
         self.ak3 = make_ak3(self.root / "AK3_test.zip")
         self.ksu = make_ksu(self.root / "hmbird_II_ksu-6.6.118.zip")
         self.lz4 = make_lz4(self.root / "lz4kds-ksu-6.6.118.zip")
+        self.userspace = make_userspace(self.root / "hmbird_userspace_ksu-6.6.118.zip")
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -61,7 +71,8 @@ class FlashKitTests(unittest.TestCase):
     def args(self, out, force=False):
         return argparse.Namespace(
             stock_dtbo=str(self.stock), ak3=str(self.ak3),
-            hmbird_ksu=str(self.ksu), lz4_ksu=str(self.lz4), out=str(out), force=force,
+            hmbird_ksu=str(self.ksu), lz4_ksu=str(self.lz4),
+            hmbird_userspace=str(self.userspace), out=str(out), force=force,
             project_id=0x6018, type="HMBIRD_OGKI", config_type="HMBIRD_EXT",
             dtc="dtc", pad_to="auto",
         )
@@ -108,7 +119,10 @@ class FlashKitTests(unittest.TestCase):
         self.assertIn(kit.BASELINE_VERSION, manifest)
         self.assertIn(self.ak3.name, manifest)
         self.assertIn(self.lz4.name, manifest)
+        self.assertIn(self.userspace.name, manifest)
+        self.assertIn("hmbird_userspace", manifest)
         sums = (out / "sha256sums.txt").read_text(encoding="utf-8")
+        self.assertIn(self.userspace.name, sums)
         self.assertIn("dtbo_hmbird_ext.img", sums)
 
     def test_build_refuses_nonempty_out(self):

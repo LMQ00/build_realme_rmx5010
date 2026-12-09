@@ -8,6 +8,7 @@ python3 tools/flash/build_flash_kit.py \
   --stock-dtbo  /path/dtbo.img \
   --ak3         /path/AK3_<ksuver>_realme_GT7pro_BakaSU.zip \
   --hmbird-ksu  /path/hmbird_II_ksu-6.6.118.zip \
+  --hmbird-userspace /path/hmbird_userspace_ksu-6.6.118.zip \
   --lz4-ksu     /path/lz4kds-ksu-6.6.118.zip \
   --out         ./out/flash-kit
 ```
@@ -22,6 +23,7 @@ python3 tools/flash/build_flash_kit.py \
 | 2 | `AK3_<ksuver>_realme_GT7pro_BakaSU.zip` | `boot` / `init_boot`（AK3 自己判断） | 必须含 `ext_sched_class`、`CONFIG_MODULE_FORCE_LOAD=y`、关闭 `CONFIG_HMBIRD_SCHED` |
 | 3 | `lz4kds-ksu-6.6.118.zip` | 不写分区（KernelSU 模块，early-init） | 可选；基线同款 zram 接管 |
 | 4 | `hmbird_II_ksu-6.6.118.zip` | 不写分区（KernelSU 模块，early-init） | 必须在内核启动后安装；模块会检查 dtbo 的 `config_type` |
+| 5 | `hmbird_userspace_ksu-6.6.118.zip` | 不写分区（KernelSU 模块） | manager + `libhmbird_v1.so`/`libhmbird_v2.so`；装完 manager 才会注册 BPF 调度器 |
 
 GitHub artifact 外面还有一层 zip：`LZ4KDS_module_realme_GT7pro.zip` 里是
 `lz4kds-ksu-6.6.118.zip`，`hmbird_II_ksu_realme_GT7pro.zip` 里是
@@ -87,6 +89,26 @@ adb push hmbird_II_ksu-6.6.118.zip /sdcard/
 `/lib/modules/oplus_bsp_sched_ext.ko` 和
 `/vendor_dlkm/lib/modules/oplus_bsp_sched_ext.ko`，避免被原厂模块抢占。
 
+### 第 5 步：hmbird 用户态（manager + v1/v2 插件）
+
+```bash
+adb push hmbird_userspace_ksu-6.6.118.zip /sdcard/
+```
+
+在 KernelSU 管理器安装，重启。模块把 `oplusHmbirdBpfManager`、
+`libhmbird_v1.so`、`libhmbird_v2.so` 放在
+`/data/adb/modules/hmbird_userspace/`，用 `LD_LIBRARY_PATH` 启动 manager，
+并由模块 initrc 在 `sys.boot_completed=1` 拉起；不改 /system_ext。
+
+验证：
+
+```bash
+adb shell 'su -c "cat /proc/sys/hmbird/common/hmbird_manager_register"'
+# 期望不是 none，形如 oplusHmbirdBpfM <pid>
+adb shell 'su -c "cat /data/adb/modules/hmbird_userspace/run.log"'
+adb shell 'su -c "cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor"'
+```
+
 ## 3. 开机验证
 
 ```bash
@@ -129,6 +151,12 @@ adb shell dmesg | grep -Ei "hmbird_II|scx" | tail -50
 adb shell cat /sys/block/zram0/comp_algorithm
 adb shell cat /data/adb/modules/lz4kds/early.log
 ```
+
+# 8) hmbird 用户态 manager 已注册（如果刷了第 5 步）
+adb shell 'su -c "cat /proc/sys/hmbird/common/hmbird_manager_register"'
+# 期望不是 none，形如 oplusHmbirdBpfM <pid>
+adb shell 'su -c "cat /data/adb/modules/hmbird_userspace/run.log"'
+adb shell 'su -c "cat /proc/sys/hmbird_II/scx_enabled"'
 
 ## 4. 回滚
 
