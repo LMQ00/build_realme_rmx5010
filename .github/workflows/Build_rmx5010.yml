@@ -962,6 +962,16 @@ jobs:
           fi
           awk '/randomized_struct_fields_end/{seen=1} /struct sched_ext_entity/ && /scx;/{if (seen) ok=1} END{exit ok?0:1}' \
             include/linux/sched.h || { echo "::error::task_struct.scx 不在结构体末尾"; exit 1; }
+          # 没有 BPF 调度器时必须跳过 ext 类，否则 sched_init() 类顺序 BUG
+          # 或 balance_scx() 解引用未初始化的 global_dsqs，开机直接 panic。
+          if ! grep -q '#elif defined(CONFIG_SCHED_CLASS_EXT)' kernel/sched/core.c; then
+            echo "::error::sched_init() 缺少 ext-only 类顺序检查"
+            exit 1
+          fi
+          if ! grep -q 'class == &ext_sched_class && !scx_enabled()' kernel/sched/sched.h; then
+            echo "::error::for_each_class() 没有在 scx_enabled() 前跳过 ext_sched_class"
+            exit 1
+          fi
 
       - name: 🧪 ABI precheck (刷机前 ABI 预检)
         if: ${{ env.ENABLE_HMBIRD_EXT != 'true' }}

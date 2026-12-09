@@ -23,6 +23,22 @@
 > 只读验证命令：`adb shell su -c 'sh -s' < tools/hmbird/verify_hmbird.sh`
 > （脚本只读，不写 sysctl、不加载模块、不启动服务）。
 
+## 0. 首启 bootloop 的根因（2026-12-09 真机反馈）
+
+用户刷 `enable_hmbird_ext=true` 的 AK3 后无限重启、恢复原 boot 才开机。原因不是
+dtbo/模块：本分支此前少了 `sl-fix-boot-failure` 的首启修复，内核在 `init`
+之前就 panic：
+
+1. `sched_init()` 在 `CONFIG_HMBIRD_SCHED=n` 下仍走
+   `BUG_ON(&idle_sched_class != &fair_sched_class + 1 ...)`，ext 类插在
+   fair/idle 之间导致类地址不连续；
+2. 修掉后 `for_each_class()` 仍会遍历未启用的 `ext_sched_class`，`balance_scx()`
+   解引用尚未分配的 `global_dsqs`。
+
+本轮已把三处修复补回本分支（`sched_ext_core.patch` / `sched_ext_hmbird_off.patch`
+/ `sched_ext_layout.patch`），并在 CI 加源码断言。**之前下载的 AK3 都会
+bootloop，必须用补丁后的新构建重刷**。
+
 ## 1. 内核侧调用链
 
 模块 init（`patch/sched_ext/module/main.c:33`）依次做：

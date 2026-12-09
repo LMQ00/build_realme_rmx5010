@@ -240,6 +240,26 @@ KernelSU 在 early-init 执行；`post-fs-data.sh` 只在 early-init 失败时�
 `vendor_ko_force_load.patch` + `CONFIG_MODULE_FORCE_LOAD=y` 是开机必需项，
 且开机后 `/proc/sys/kernel/tainted` 非 0 是预期现象。
 
+## 启动期崩溃修复（2026-12-09 补回）
+
+本分支此前缺少 `sl-fix-boot-failure` 里的首启修复，`enable_hmbird_ext=true`
+的内核刷入后会无限重启（卡在 `init` 之前）。现已补回三处：
+
+1. `kernel/sched/core.c` 的 `sched_init()`：`CONFIG_SCHED_CLASS_EXT=y` 且
+   `CONFIG_HMBIRD_SCHED=n` 时不再走旧的
+   `BUG_ON(&idle_sched_class != &fair_sched_class + 1 ...)`；ext 类插在
+   fair 和 idle 之间，类地址不连续，会 `kernel BUG at kernel/sched/core.c`。
+   改成 `#elif defined(CONFIG_SCHED_CLASS_EXT)` 下的 WARN 检查。
+2. `kernel/sched/sched.h` 的 `for_class_range()`：`!scx_enabled()` 时跳过
+   `ext_sched_class`，避免 `put_prev_task_balance()` 调 `balance_scx()` 去
+   解引用 `scx_ops_enable()` 还没分配的 `global_dsqs`。
+3. `task_struct.scx` 放到 `thread_struct` 之后（整个结构体最后），既有字段
+   （含 `thread`）偏移不变；旧版放在 `thread` 前面会移动 `thread` 偏移。
+
+CI 已加源码断言；QEMU 复现记录见
+[sl-fix-boot-failure 分支的说明](https://github.com/LMQ00/build_realme_rmx5010/commit/e06b778)：
+修复前两个 panic 都在 `init` 之前，修复后能走到 `Run /init`。
+
 ## 16.0 与 17.0 用户态：先用哪个
 
 两版一加 15 固件解出的插件不是同一套：16.0.10.502 用

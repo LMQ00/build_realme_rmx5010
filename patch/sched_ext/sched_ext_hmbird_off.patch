@@ -69,3 +69,35 @@
  	trace_android_vh_scheduler_tick(rq);
  #ifdef CONFIG_HMBIRD_SCHED
  	scheduler_tick_handler(NULL, NULL);
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -2470,6 +2470,29 @@ extern const struct sched_class idle_sched_class;
+ #define scx_switched_all()	false
+ #endif /* !CONFIG_SCHED_CLASS_EXT */
+ 
++#if defined(CONFIG_SCHED_CLASS_EXT) && !defined(CONFIG_HMBIRD_SCHED)
++/*
++ * CONFIG_HMBIRD_SCHED=n leaves core.c using the generic for_each_class().
++ * With ext_sched_class linked in, that would also visit ext while no BPF
++ * scheduler is enabled; its balance/pick callbacks dereference state that
++ * scx_ops_enable() has not allocated yet. Skip the ext class until
++ * scx_enabled(), matching the 6.12 next_active_class() behavior.
++ */
++static inline const struct sched_class *next_active_class(const struct sched_class *class)
++{
++	for (class++; class < __sched_class_lowest; class++) {
++		if (class == &ext_sched_class && !scx_enabled())
++			continue;
++		return class;
++	}
++	return class;
++}
++
++#undef for_class_range
++#define for_class_range(class, _from, _to) \
++	for (class = (_from); class < (_to); class = next_active_class(class))
++#endif
++
+ static inline bool sched_stop_runnable(struct rq *rq)
+ {
+ 	return rq->stop && task_on_rq_queued(rq->stop);
