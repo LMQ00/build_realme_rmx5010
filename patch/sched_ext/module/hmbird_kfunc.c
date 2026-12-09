@@ -410,6 +410,8 @@ __bpf_kfunc int hb_bpf_task_prio_type(struct task_struct *p)
 			return 6;
 		return 4;
 	}
+	if (is_idle_task(p))
+		return 11;
 	return 0;
 }
 

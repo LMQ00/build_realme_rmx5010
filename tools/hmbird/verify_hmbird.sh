@@ -154,19 +154,42 @@ fi
 
 REG=$(rd /proc/sys/hmbird/common/hmbird_manager_register)
 info "hmbird_manager_register=\"${REG:-<读不到>}\""
+REG_PID=""
+REG_ALIVE=0
 case "$REG" in
-none|"") fail "manager 没有注册：BPF 调度器未加载，SCX 不会启用" ;;
-*) pass "manager 已向内核注册：$REG" ;;
+none|"")
+	fail "manager 没有注册：BPF 调度器未加载，SCX 不会启用"
+	;;
+*)
+	case "${REG##* }" in
+	''|*[!0-9]*) fail "manager 注册项格式异常：$REG" ;;
+	*)
+		REG_PID=${REG##* }
+		CMD=$(rd "/proc/$REG_PID/cmdline" 2>/dev/null)
+		case "$CMD" in
+		*bin/oplusHmbirdBpfManager*)
+			REG_ALIVE=1
+			pass "manager 已注册且进程存活：$REG"
+			;;
+		*)
+			fail "manager 注册项是残留：pid=$REG_PID 已不存在或不是 manager（内核注册后不会自动清）"
+			;;
+		esac
+		;;
+	esac
+	;;
 esac
 
 MPID=$(rd /proc/oplus_hmbird/manager_pid)
 info "/proc/oplus_hmbird/manager_pid=${MPID:-<无>}"
-if [ -n "$MPID" ] && [ "$MPID" != "0" ]; then
-	pass "内核看到 manager 存活（pid=$MPID）"
+if [ "$REG_ALIVE" = "1" ] && [ "$MPID" = "$REG_PID" ]; then
+	pass "内核 manager_pid 与存活进程一致（pid=$MPID）"
+elif [ -n "$MPID" ] && [ "$MPID" != "0" ]; then
+	warn "manager_pid=$MPID 与注册项不一致：可能是退出后的残留"
 else
-	warn "内核没有 manager pid：要么没启动，要么启动后退出"
+	warn "内核没有 manager pid"
 fi
-if ps -A -o NAME 2>/dev/null | grep -q "^oplusHmbirdBpfManager$"; then
+if ps -A -o NAME 2>/dev/null | grep -q 'bin/oplusHmbirdBpfManager$'; then
 	pass "oplusHmbirdBpfManager 进程在跑"
 else
 	fail "oplusHmbirdBpfManager 进程不在"
@@ -203,7 +226,7 @@ info "CameraScene 控制面：$(ls /proc/sys/hmbird_Camera 2>/dev/null | tr '\n'
 
 section "结论"
 echo "  PASS=$PASS_N FAIL=$FAIL_N WARN=$WARN_N"
-if [ "$GOV" = "hmbird" ] && [ -n "$REG" ] && [ "$REG" != "none" ]; then
+if [ "$GOV" = "hmbird" ] && [ "$REG_ALIVE" = "1" ]; then
 	echo "  hmbird 调速器与 BPF 调度器都在位：风驰调度已启用，调频由 BPF 调度器驱动。"
 	exit 0
 fi
@@ -211,6 +234,7 @@ echo "  hmbird 未生效："
 [ "$GOV" = "hmbird" ] || echo "  - 当前 governor 不是 hmbird，调速器不参与调频；"
 case "$REG" in
 none|"") echo "  - manager 未注册/未加载 BPF struct_ops，sched_ext 没启用，hmbird_enable 也不会进入 SCENE；" ;;
+*) [ "$REG_ALIVE" = "1" ] || echo "  - manager 注册项是退出残留（pid 已不存在），SCX 已 detach；" ;;
 esac
 [ -n "$LIB_SRC" ] || \
 	echo "  - 用户态 v1/v2 插件库不全（manager DT_NEEDED 同时要 libhmbird_v1.so 和 v2.so）；"
