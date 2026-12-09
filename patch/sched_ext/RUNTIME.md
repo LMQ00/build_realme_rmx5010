@@ -88,16 +88,21 @@ camera HAL (libcsextimpl.so):
   CamHmbird 写 /proc/sys/hmbird_Camera/cam_thread_set_params（线程级 tid/ops/scene/tag）
 ```
 
-### 什么场景会调用 hmbird
+### 哪些场景会启用 hmbird
 
-| 场景 | 触发者 | 证据 |
+| 场景 | 是否启用 hmbird | 触发者 / 证据 |
 |---|---|---|
-| 开机常驻 | init rc：`sys.boot_completed=1` + 内核版本匹配 | `/system_ext/etc/init/oplusHmbirdBpfManager.rc` |
-| 相机 4K60 录像 `id=50 video_4k60` | system_server → hummingbird HAL → manager | `/system_ext/etc/sys_hummingbird_scene_config.xml`：`hmbird state=false fps=60 phr=1,80,100 coefficient=900,1024,1024` |
-| 相机连拍/无影抓拍 `id=90 burstcapture` | 同上；`hmbird state=true fps=30 phr=50,100 freq_policy=1,0 busy_pct=100` | 同上 |
-| camera 线程级提频/隔离 | Camera HAL `libcsextimpl.so` 的 `CamHmbird` | 字符串 `/proc/sys/hmbird_Camera/cam_thread_set_params`；本仓库模块没有这个入口 |
-| 小窗 / 后台相机 / 悬浮窗 | system_server `HmBirdWinManager`（`FLAG_HMBIRD_WIN`、`HmbirdWinInfoManager`） | `oplus-framework.jar` / `oplus-services.jar` 字符串 |
-| multimedia 子场景 | `libhmbirdm.so` 的 `multimedia_*` struct_ops + `/proc/sys/hmbird_Camera/camera_sub_scene` | `strings libhmbirdm.so` |
+| 开机常驻 | manager 启动后才有 | init rc：`sys.boot_completed=1` + 内核版本匹配（6.6 不匹配） |
+| 相机连拍/无影抓拍 `id=90 burstcapture` | **是**：`hmbird state=true` | `/system_ext/etc/sys_hummingbird_scene_config.xml`：`fps=30 phr=50,100 freq_policy=1,0 busy_pct=100` |
+| 相机 4K60 录像 `id=50 video_4k60` | **否**：`hmbird state=false`，只下发 CPU/MTL/频率参数 | 同一 XML：`bpf=1` 但 `hmbird state=false fps=60 phr=1,80,100` |
+| camera 线程级提频/隔离 | 取决于 manager 是否起 | Camera HAL `libcsextimpl.so` 的 `CamHmbird` 写 `/proc/sys/hmbird_Camera/cam_thread_set_params`；本仓库模块没有这个入口 |
+| 小窗 / 后台相机 / 悬浮窗 | 取决于 manager 是否起 | system_server `HmBirdWinManager`（`FLAG_HMBIRD_WIN`、`HmbirdWinInfoManager`），`oplus-framework.jar` / `oplus-services.jar` |
+| multimedia 子场景 | 取决于 manager 是否起 | `libhmbirdm.so` 的 `multimedia_*` struct_ops + `/proc/sys/hmbird_Camera/camera_sub_scene` |
+
+注意：`hmbird state=false` 的场景按配置语义会清掉 `hmbird_enable`（见
+`hb_bpf_hmbird_II_init_deinit(false)`），不能算“调用 hmbird”；4K60 只是用
+`bpf=1` 走 CPU/MTL 参数。真正会把 hmbird 调度打开的是 `state=true` 的场景
+（当前 XML 里只有 burstcapture）。
 
 这些场景全部依赖 manager 先启动并加载 BPF 调度器；manager 不在时，
 写场景配置、写 `/proc/sys/hmbird_Camera`、system_server attach 场景都不会让
@@ -132,10 +137,10 @@ manager_pid              0；ps 里没有 oplusHmbirdBpfManager
 | 插件载体 | `system_ext/lib64/libhmbird_v1.so`、`libhmbird_v2.so` | `vendor.oplus.hmbird.apex` 里的 `libhmbirdm.so` |
 | manager | 18.7 KB，自带 v1/v2 双版本选择 | 只认 APEX/`libhmbirdm.so` 路径 |
 | 版本选择 | `ro.sys.oplus.hmbird_bpf.version` / `persist.sys.oplus.hmbird.force_version`，检测失败默认 V1 | APEX namespace，回退 `/system_ext/lib64/libhmbirdm.so` |
-| BPF 调度器 | `hmbird_II_ops`、`multimedia_ops`、`CameraScene_ops` | 同样三套，外加更多 tracing/调参程序 |
+| BPF 调度器 | v1/v2 都有 `hmbird_II_ops`、`multimedia_ops`、`CameraScene_ops`；**v2 多 `hmbird_create_pcp_dsq`/`pcp_dsqc_id_to_idx`/`scan_timeout_dsqs`/`cpu_cluster_id`/`btf_hb_sched_switch`，v1 只有 `switch_systrace_c`** | 同样三套，另有 17 新增的 camera subscene/uclamp/feature_params 等 |
 | 对仓库 16.0 模块的 `hb_bpf_*` 缺口 | **v1：0 个**；v2：8 个 | 15 个 |
 | 对 6.6.118 的核心 kfunc 缺口 | `bpf_iter_bits_{new,next,destroy}` + `bpf_cpumask_weight` | 同左 |
-| 新特性 | v2 多 feature / busy_pct 调参 | 再多 camera subscene、uclamp_ctrl、feature_params、dispatch_enqueue_locked、task_can_run_on_rq 等 |
+| 新特性 | v2 多 per-CPU DSQ/超时扫描 + feature/busy_pct 调参 | 再多 camera subscene、uclamp_ctrl、feature_params、dispatch_enqueue_locked、task_can_run_on_rq 等 |
 | 依赖库 | libbpf_full、libostatslog、libbase/cutils/c++ 等，realme 上都有 | 还要 `libqti-perfd-client_system.so`，realme 上没有 |
 
 判断依据：
@@ -144,18 +149,24 @@ manager_pid              0；ps 里没有 oplusHmbirdBpfManager
    `hb_bpf_*` 与本仓库 16.0 模块的 `BTF_ID_FLAGS` 集合完全一致（差集为空），
    13 个 `scx_bpf_*` 也都在回移的 `ext.c` 里；所以 16.0 v1 是“不用改模块就能对齐”
    的版本，这才是上一轮建议 16 的真正原因，不是内核只支持 16。
-2. **16.0 v1 不是“阉割调度器”。** 它内嵌的 3 个 ELF 分别就是
-   `hmbird_II_ops`、`multimedia_ops`、`CameraScene_ops` 三套 struct_ops，与 v2/17
-   同源；16.0 v2 只多出 `hmbird_feature_update` / `hmbird_busy_pct_update` 两个
-   tracing 程序，17 再多 camera subscene / uclamp_ctrl / feature_params 等。
-3. **会不会落后**：用 16.0 v1，落后的是 v2/17 新增的“调参/新场景”能力，不是主调度器
-   本身；用 16.0 v2 只差 8 个 kfunc，用 17 差 15 个。OnePlusOSS 公开的 sm8850
-   分支只有 `sm8850_b_16.0.0_oneplus_15`，16.0 公开源码对应的正是 v1 这一代；
-   16.0 v2 与 17 的模块源码都不公开，要补只能从对应 stock KO（17 的是 6.12
-   二进制）反推语义。
-4. **推荐路线**：先按 16.0 v1 把“能加载、能进 SCENE、能调频”跑通（16.0 的三套
-   BPF 调度器 + 本仓库模块已对齐），把 17 的 15 个 kfunc 作为下一阶段。这样
-   “先有作用”与“不落后”分开推进，不用为了追新把整条链卡在反推 17 模块上。
+2. **16.0 v1 和 v2 不是“只差调参”。** 三套 struct_ops 都在，但 v2 的
+   `hmbird_II_ops`/`CameraScene_ops` 里多了 per-CPU DSQ
+   （`hmbird_create_pcp_dsq`、`pcp_dsqc_id_to_idx`）、超时扫描
+   （`scan_timeout_dsqs`）、`cpu_cluster_id`、`btf_hb_sched_switch`，v1 只有
+   `switch_systrace_c`；v2 还多 `hmbird_feature_update`/`hmbird_busy_pct_update`
+   两个 tracing 程序。**这些是调度器内部机制，不是纯调参。**
+3. **会不会落后**：会。16.0 v1 落后 v2/17 的 per-CPU DSQ、超时扫描、
+   feature/busy_pct 调参，以及 17 的 camera subscene / uclamp_ctrl /
+   feature_params / dispatch_enqueue_locked / task_can_run_on_rq。用 16.0 v1
+   只能算“能跑起来的基础版”；要追上至少用 16.0 v2（差 8 个 kfunc），要用最新
+   就是 17.0（差 15 个 kfunc + 5 个 sysctl）。OnePlusOSS 公开的 sm8850 分支只有
+   `sm8850_b_16.0.0_oneplus_15`，对应的正是 v1 这一代；16.0 v2 与 17 的模块源码
+   都不公开，补 kfunc 只能从对应 stock KO（17 的是 6.12 二进制）反推语义。
+4. **推荐路线**：分两步。先用 16.0 v1 做“整链打通”的基线（它不需要补任何
+   `hb_bpf_*`，只差本轮已补的 4 个核心 kfunc），确认 manager→struct_ops→SCENE
+   →调频这条链在 6.6 上能走通；再把 16.0 v2 的 8 个 kfunc 和 busy_pct/feature
+   sysctl 补上，作为“不落后”的目标版本。直接上 17 的 15 个 kfunc 成本最高，
+   除非确定 v1/v2 的机制差距不可接受。
 
 ## 5. 继续移植的步骤（按依赖顺序）
 
@@ -180,8 +191,9 @@ manager_pid              0；ps 里没有 oplusHmbirdBpfManager
    `system_ext` 取 manager + v1 插件打成 KernelSU 模块），但按本轮约束只做了
    静态检查，服务能否在 `u:r:ksu:s0` 下启动、libbpf 能否过策略，仍需真机刷入
    验证。
-3. **验收**：`/proc/sys/hmbird/common/hmbird_manager_register` 出现
-   `oplusHmbirdBpfManager <pid>`；`scaling_governor=hmbird`；
+3. **验收**：`/proc/sys/hmbird/common/hmbird_manager_register` 不再是 `none`
+   （内核打印的是 `comm`，只有 15 字节，实际形如 `oplusHmbirdBpfM <pid>`，
+   不要 grep 完整进程名）；`scaling_governor=hmbird`；
    `/proc/oplus_hmbird/manager_info` 有记录；进相机 4K60/连拍看
    `/proc/oplus_hmbird/scene_stat` 与 `policyN/hmbird/soft_freq_*`。
 4. **再升级**：16.0 v2（补 8 个 kfunc + busy_pct/feature sysctl）或 17.0

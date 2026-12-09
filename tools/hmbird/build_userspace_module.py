@@ -82,10 +82,11 @@ MOD=${MODPATH:-/data/adb/modules/hmbird_userspace}
 chmod 0755 "$MOD/run.sh" "$MOD/bin/oplusHmbirdBpfManager" 2>/dev/null
 chmod 0644 "$MOD/lib/__PLUGIN__" 2>/dev/null
 
-# 16.0 的 manager 会先看 force_version(_num)，没有就按 ro.sys.oplus.hmbird_bpf.version
-# 自动检测，检测不到默认 V1；这里显式钉到 __VERSION__，避免以后刷了别的 prop 跑偏。
+# 16.0 的 manager 用 GetBoolProperty(force_version) + GetIntProperty(force_version_num)
+# 选插件；没有就按 ro.sys.oplus.hmbird_bpf.version 自动检测，检测不到默认 V1。
+# 这里把 bool 置 true、num 钉到插件版本，避免刷了别的 prop 后跑偏。
+setprop persist.sys.oplus.hmbird.force_version true 2>/dev/null
 setprop persist.sys.oplus.hmbird.force_version_num __VERSION__ 2>/dev/null
-setprop persist.sys.oplus.hmbird.force_version __VERSION__ 2>/dev/null
 exit 0
 """
 
@@ -115,8 +116,8 @@ on property:sys.boot_completed=1
 """
 
 UNINSTALL = """#!/system/bin/sh
-setprop persist.sys.oplus.hmbird.force_version_num "" 2>/dev/null
-setprop persist.sys.oplus.hmbird.force_version "" 2>/dev/null
+setprop persist.sys.oplus.hmbird.force_version false 2>/dev/null
+setprop persist.sys.oplus.hmbird.force_version_num 0 2>/dev/null
 exit 0
 """
 

@@ -8,7 +8,7 @@
  
  #include "../../lib/kstrtox.h"
  
-@@ -2593,6 +2594,107 @@
+@@ -2593,6 +2594,110 @@
  BTF_ID(func, bpf_cgroup_release_dtor)
  #endif
  
@@ -93,7 +93,10 @@
 +	if (!nr_bits || bit >= nr_bits)
 +		return NULL;
 +
-+	bits = nr_bits == 64 ? (const unsigned long *)&kit->bits_copy : kit->bits;
++	if (nr_bits == 64)
++		bits = (const unsigned long *)&kit->bits_copy;
++	else
++		bits = (const unsigned long *)kit->bits;
 +	bit = find_next_bit(bits, nr_bits, bit + 1);
 +	if (bit >= nr_bits) {
 +		kit->bit = bit;
@@ -116,7 +119,7 @@
  BTF_SET8_START(common_btf_ids)
  BTF_ID_FLAGS(func, bpf_cast_to_kern_ctx)
  BTF_ID_FLAGS(func, bpf_rdonly_cast)
-@@ -2603,6 +2705,9 @@
+@@ -2603,6 +2708,9 @@
  BTF_ID_FLAGS(func, bpf_iter_num_new, KF_ITER_NEW)
  BTF_ID_FLAGS(func, bpf_iter_num_next, KF_ITER_NEXT | KF_RET_NULL)
  BTF_ID_FLAGS(func, bpf_iter_num_destroy, KF_ITER_DESTROY)
@@ -126,7 +129,7 @@
  BTF_ID_FLAGS(func, bpf_dynptr_adjust)
  BTF_ID_FLAGS(func, bpf_dynptr_is_null)
  BTF_ID_FLAGS(func, bpf_dynptr_is_rdonly)
-@@ -2623,6 +2728,8 @@
+@@ -2623,6 +2731,8 @@
  static int __init kfunc_init(void)
  {
  	int ret;

@@ -249,8 +249,11 @@ KernelSU 在 early-init 执行；`post-fs-data.sh` 只在 early-init 失败时�
 三者的共同前提是本轮补的 `bpf_iter_bits*` + `bpf_cpumask_weight`。
 
 16.0 v1 同样带 `hmbird_II_ops`/`multimedia_ops`/`CameraScene_ops` 三套 BPF
-调度器，落后的是 v2/17 新增的调参/新场景程序，不是主调度器。详细对比、为什么
-上一轮建议 16、以及 17 需要补哪些 kfunc/sysctl，见
+调度器，但 v2 在这三个 object 里加了 per-CPU DSQ（`hmbird_create_pcp_dsq`、
+`pcp_dsqc_id_to_idx`）、超时扫描（`scan_timeout_dsqs`）、`cpu_cluster_id`、
+`btf_hb_sched_switch`，17 再往上有 camera subscene/uclamp/feature_params。
+所以 v1 落后的是调度器内部机制 + 调参，不只是“调参/新场景”，只能当打通整条链
+的基线。详细对比、为什么上一轮建议 16、以及 v2/17 各要补哪些 kfunc/sysctl，见
 [RUNTIME.md](RUNTIME.md#4-160-与-170-用户态对比16-是不是硬前提)。
 
 ## 运行期：调频到底有没有在跑（2026-12-09 真机只读采集）

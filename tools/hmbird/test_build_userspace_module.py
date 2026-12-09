@@ -69,7 +69,9 @@ class BuilderTests(unittest.TestCase):
         with zipfile.ZipFile(self.out / "hmbird_userspace_ksu-6.6.118.zip") as z:
             self.assertIn("lib/libhmbird_v2.so", z.namelist())
             self.assertNotIn("lib/libhmbird_v1.so", z.namelist())
-            self.assertIn("force_version_num 2", z.read("post-fs-data.sh").decode())
+            post = z.read("post-fs-data.sh").decode()
+            self.assertIn("force_version true", post)
+            self.assertIn("force_version_num 2", post)
 
     def test_rejects_x86(self):
         self.lib.write_bytes(fake_elf(machine=62))
