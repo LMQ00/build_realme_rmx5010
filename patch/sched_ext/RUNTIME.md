@@ -5,23 +5,26 @@
 1. 已经刷进去的 `hmbird` 调速器现在有没有作用？
 2. 什么场景会调用 hmbird？
 
-结论先行（2026-12-09，RMX5010 真机只读采集）：
+结论先行（2026-12-10，RMX5010 真机只读采集）：
 
-- **内核侧在位**：sched_ext 内核、`ext_sched_class`、`HMBIRD_EXT` dtbo、`oplus_bsp_sched_ext.ko`、
-  `/proc/sys/hmbird_II`、`/proc/sys/hmbird_Camera` 都在，`hmbird` governor 也已注册
-  （`scaling_available_governors` 里有 `hmbird`）。
-- **运行期没生效**：当前 `scaling_governor=walt`；`hmbird_manager_register=none`；
-  `oplusHmbirdBpfManager` 进程不在；没有 BPF struct_ops，`hmbird_enable` 进不了
-  `HMBIRD_II_SCENE`，`hmbird` governor 也不参与调频。
-- **根因是用户态缺件，不是内核没编进去**：
-  1. realme 原厂只有 manager 壳 `/system_ext/bin/oplusHmbirdBpfManager` 和它的 rc，
-     **没有 `libhmbirdm.so`、没有 `vendor.oplus.hmbird.apex`**；
-  2. realme 的 rc 只在 `ro.kernel.version=6.12` / `6.18` 时启动 manager，本机是 `6.6`；
-  3. 一加 15 的 BPF 调度器（16.0 的 `libhmbird_v1/v2.so`、17.0 的 `libhmbirdm.so`）
-     都依赖 `bpf_iter_bits_{new,next,destroy}` 和 `bpf_cpumask_weight`，6.6.118 两样都没有；
-     17.0 还额外要 15 个本仓库 16.0 源码里没有的 `hb_bpf_*` kfunc（16.0 v1 一个都不缺）。
+- **内核侧在位**：6.6.118 + `CONFIG_SCHED_CLASS_EXT=y`、`ext_sched_class`、`HMBIRD_EXT`
+  dtbo、**内置** `hmbird_II`（`CONFIG_OPLUS_BSP_SCHED_EXT=y`）、`/proc/sys/hmbird_II`、
+  `/proc/sys/hmbird_Camera` 都在，`hmbird` governor 已注册。
+- **内置化修掉了上一轮的 kfunc/模块 BTF 阻断**：run.log 不再报
+  `hb_bpf_* ... not found in kernel or module BTFs`，三个 skeleton 现在只剩
+  `Cannot find member cgroup_init in kernel BTF` / `-95`。
+- **剩余原因是内核代际，不是用户态**：当前 boot（09:14 启动）跑的是修
+  `cgroup_init` 之前的 AK3；修 cgroup_init 的提交 09:17/09:34 才落，CI run
+  48458884448（10:49 产出，AK3 sha256 `b05731…`）才带新内核。设备还没刷这版。
+- **运行期仍未生效**：`scaling_governor=walt`、`hmbird_manager_register=none`、
+  `scx_enabled=0`、`oplusHmbirdBpfManager` 不在、没有 BPF struct_ops；
+  `hmbird_enable` 进不了 `HMBIRD_II_SCENE`，governor 也不参与调频。
+- **旧 hmbird_II KSU 侧载模块已不在 `/data/adb/modules`**；`/vendor_dlkm/lib/modules` 的原厂
+  `oplus_bsp_sched_ext.ko` 还在 `modules.load` 里，但没加载（无模块 BTF、无 `sections`），
+  不影响内置实现。
 > 只读验证命令：`adb shell su -c 'sh -s' < tools/hmbird/verify_hmbird.sh`
-> （脚本只读，不写 sysctl、不加载模块、不启动服务）。
+> （脚本只读，不写 sysctl、不加载模块、不启动服务；2026-12-10 起它会从 run.log
+> 判定当前内核是否已带 `cgroup_init`）。
 
 ## 0. 首启 bootloop 的根因（2026-12-09 真机反馈）
 
@@ -124,25 +127,34 @@ camera HAL (libcsextimpl.so):
 写场景配置、写 `/proc/sys/hmbird_Camera`、system_server attach 场景都不会让
 `hmbird` 真正参与调度/调频。
 
-## 3. 真机现状（2026-12-09，只读采集）
+## 3. 真机现状（2026-12-10 11:10，只读采集）
 
 ```text
 uname -r                 6.6.118-android15-8-g9bc34d5b0c79-abogki537459655-4k
 ro.kernel.version        6.6
-tainted                  4610（FORCE_LOAD 原厂 KO，预期）
+uptime / boot            7039s，约 09:14 启动（CI 48458884448 的 AK3 10:49 才产出）
 dtbo                     version_type=HMBIRD_OGKI  config_type=HMBIRD_EXT
-module                   oplus_bsp_sched_ext 已加载（srcversion 8C918D5B69234B1440501C8）
-/proc/sys/hmbird_II      存在（hmbird_debug/frame_per_sec/...）
-/proc/sys/hmbird_Camera  存在（8 项，无 cam_thread_set_params）
-governor                 scaling_governor=walt；available 含 hmbird
-manager                  /proc/sys/hmbird/common/hmbird_manager_register = none
-manager_pid              0；ps 里没有 oplusHmbirdBpfManager
-用户态文件               manager 壳 + rc + scene xml 在位；libhmbirdm.so/APEX 缺失
-场景配置                 2 个：video_4k60、burstcapture
+hmbird_II                内置：无 /sys/kernel/btf/oplus_bsp_sched_ext、无 sections；
+                         /sys/module/oplus_bsp_sched_ext 只有 uevent/version
+vendor_dlkm              modules.load 含原厂 oplus_bsp_sched_ext.ko，但 /proc/modules 里没有（没加载）
+/proc/sys/hmbird_II      存在（.../scx_enabled=0，hmbird_debug=0）
+/proc/sys/hmbird_Camera  存在（8 项，仍无 cam_thread_set_params）
+governor                 policy0/policy6 都是 walt；available 含 hmbird；policy0/hmbird 不存在
+manager                  hmbird_manager_register=none；manager_pid 每次启动被写成新 pid，进程随即退出
+用户态模块                hmbird_userspace 在跑，run.sh 每 5s 起一次 manager（1402 次启动，4206 条 cgroup_init 错误）
+run.log                  三个 skeleton 都是 `Cannot find member cgroup_init in kernel BTF` / -95；
+                         已无 `hb_bpf_* not found` 与模块 BTF -22
+kit AK3                  sha256 b05731cc…（与 CI run 48458884448 的 artifact 字节一致），尚未刷入
 ```
 
-`tools/hmbird/verify_hmbird.sh` 的判定输出：`PASS=10 FAIL=6 WARN=5`，
-退出码 1，结论“hmbird 未生效”。
+`/proc/oplus_hmbird/scene_stat` 里三套 ops 都是 `load_ret=-6`，`hmbird_II` 未 attach；
+`/proc/sys/hmbird_Camera/boost_enable=0`，相机场景没有 manager 驱动。
+`tools/hmbird/verify_hmbird.sh` 的判定输出：`PASS=14 FAIL=5 WARN=5`，退出码 1，
+新增“内核代际”一节会明确报“旧 AK3：BTF 缺 cgroup_init”。
+
+结论：**这一轮不是再改内核，而是把已经带 cgroup_init 的 AK3 刷进去**。刷入后
+run.log 里的 `cgroup_init`/`-95` 应消失；若还在，说明刷的不是本 kit 的 AK3，或
+libbpf 又报了别的 struct_ops 成员缺失（按同样方法看 run.log）。
 
 ## 4. 16.0 与 17.0 用户态对比：16 是不是硬前提
 
@@ -270,6 +282,19 @@ vendor 模块 BTF 时被坏模块（qti_thermal_vendor_hooks）打断，hmbird_I
 `late_initcall`，等 cpufreq/topology 就绪后再初始化。CI 用 System.map
 断言内置符号，刷机包不再有 hmbird_II 模块。
 
+**2026-12-10 真机结果**：内置化生效——run.log 的模块 BTF / `not found in kernel
+or module BTFs` 已经消失，只剩 `Cannot find member cgroup_init in kernel BTF`
+（-95）。这说明 kfunc 在内核 BTF 里已可见，卡住的是 v2 插件的 `sched_ext_ops`
+带 `cgroup_*` 成员，而旧内核按 `CONFIG_EXT_GROUP_SCHED=n` 把这些字段编掉了。
+修法见 `63d1200`：`include_linux_sched_ext_ops.h` 无条件保留这些字段（不是打开
+EXT_GROUP_SCHED，6.6 没有 `task_group.scx_weight/scx_flags` 编不过），CI 用
+`pahole -C sched_ext_ops` 断言 `cgroup_init` 在 vmlinux BTF 里。
+
+设备上这套修复合入前的 boot 早于 10:49 的 AK3，所以真机仍在刷前状态；本 kit 的
+AK3 已经和 CI run 48458884448 一致，刷入后这个 -95 才会消失。v2 插件内嵌的
+`sched_ext_ops` BTF 是 39 成员/size 424，与本仓库头文件补上 cgroup 字段后的布局
+一致，不存在“修了 cgroup_init 又缺下一个成员”的已知差距。
+
 ## 6. 现有 FLASH.md 验证项的边界
 
 `FLASH.md` 第 3 节的检查只能证明“内置 hmbird_II 初始化 + 控制面出现 +
@@ -277,3 +302,8 @@ governor 注册”，
 **不能证明调频/调度在跑**。本机实测就是这组检查全过、但 `scaling_governor` 仍是
 `walt`、manager 未注册。判定“是否生效”请用
 `tools/hmbird/verify_hmbird.sh`，它把上面每条链路分开报 PASS/FAIL。
+
+2026-12-10 起生成的 `FLASH.md` 还要求看 run.log 最后一次 manager 启动后有没有
+`Cannot find member cgroup_init in kernel BTF` / `-95`：这是判断“AK3 是否真的
+换成带 struct_ops cgroup 字段的内核”的直接证据，`uname -r` 在多次构建之间不变，
+不能拿它区分。

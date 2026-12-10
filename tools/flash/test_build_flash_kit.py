@@ -117,6 +117,8 @@ class FlashKitTests(unittest.TestCase):
         self.assertIn(self.userspace.name, manifest)
         self.assertIn("hmbird_userspace", manifest)
         self.assertIn("已编进 vmlinux", manifest)
+        self.assertIn("cgroup_init", manifest)
+        self.assertIn("tail -n 60", manifest)
         self.assertNotIn("hmbird_II_ksu", manifest)
         sums = (out / "sha256sums.txt").read_text(encoding="utf-8")
         self.assertIn(self.userspace.name, sums)

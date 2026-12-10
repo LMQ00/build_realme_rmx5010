@@ -14,6 +14,7 @@ PATH=/system/bin:/system/xbin:/vendor/bin:$PATH
 PASS_N=0
 FAIL_N=0
 WARN_N=0
+STALE_BTF=0
 
 pass() { PASS_N=$((PASS_N + 1)); echo "  [PASS] $*"; }
 fail() { FAIL_N=$((FAIL_N + 1)); echo "  [FAIL] $*"; }
@@ -67,9 +68,15 @@ if grep -qw hmbird_prepare_and_check /proc/kallsyms 2>/dev/null; then
 else
 	fail "内核没有内置 hmbird_II：CONFIG_OPLUS_BSP_SCHED_EXT 不是 y？"
 fi
-if [ -d /sys/module/oplus_bsp_sched_ext ]; then
-	info "另有同名模块已加载（内置方案下不应出现；检查是否残留侧载 KO）"
+# 内置 hmbird_II 没有模块 BTF，也不会有 /sys/module/*/sections；有就说明旧 .ko
+# 被加载了（内置方案下二者会抢 governor/同名 sysctl）。
+if [ -e /sys/kernel/btf/oplus_bsp_sched_ext ] || [ -d /sys/module/oplus_bsp_sched_ext/sections ]; then
+	fail "独立 oplus_bsp_sched_ext.ko 已加载（有模块 BTF/sections）：这是旧 =m 残留，和内置 hmbird_II 冲突"
+else
+	pass "hmbird_II 是内置实现（没有模块 BTF/sections）"
 fi
+[ -f /vendor_dlkm/lib/modules/oplus_bsp_sched_ext.ko ] && \
+	info "vendor_dlkm 仍有原厂 .ko 文件；未加载则不影响内置实现"
 
 if [ -d /proc/sys/hmbird_II ]; then
 	pass "/proc/sys/hmbird_II 已建立（内置 hmbird_II 初始化成功）"
@@ -91,6 +98,35 @@ if [ -n "$MISSING_KF" ]; then
 	fail "内核/模块缺 kfunc：$MISSING_KF"
 else
 	pass "核心 kfunc 与 v2 kfunc 已在 kallsyms"
+fi
+
+section "内核代际（struct_ops BTF 是否含 cgroup_init）"
+LOG=/data/adb/modules/hmbird_userspace/run.log
+if [ -r "$LOG" ]; then
+	# run.log 跨重启追加：只取最后一次 "start hmbird manager" 之后的行，
+	# 否则上一代内核的旧 -95 会一直留在文件里。
+	CUR=$(tail -n 200 "$LOG" 2>/dev/null | awk '/start hmbird manager/ {buf=""} {buf=buf $0 "\n"} END {printf "%s", buf}')
+	STARTS=$(tail -n 200 "$LOG" 2>/dev/null | grep -c 'start hmbird manager')
+	info "run.log 最近 200 行里 manager 启动 $STARTS 次"
+	case "$CUR" in
+	*"Cannot find member cgroup_init in kernel BTF"*)
+		STALE_BTF=1
+		fail "内核 BTF 的 struct sched_ext_ops 缺 cgroup_init：skeleton 仍会 -95，当前是旧 AK3"
+		info "这是内核代际问题，不是用户态/SELinux；刷入修过 cgroup_init 的新 AK3 后这一行会消失"
+		;;
+	*"not found in kernel or module BTFs"*)
+		STALE_BTF=1
+		fail "kfunc 不在内核/模块 BTF：当前不是内置 hmbird_II 的 AK3（旧 =m 构建）"
+		;;
+	*"start hmbird manager"*)
+		pass "最近一次 manager 启动没有 cgroup_init/-95 错误（内核 struct_ops BTF 已具备）"
+		;;
+	*)
+		warn "run.log 里没有可判定的 manager 启动记录"
+		;;
+	esac
+else
+	warn "读不到 $LOG：用户态模块没装或还没启动过，无法从日志判定内核代际"
 fi
 
 section "调速器"
@@ -247,5 +283,7 @@ none|"") echo "  - manager 未注册/未加载 BPF struct_ops，sched_ext 没启
 esac
 [ -n "$LIB_SRC" ] || \
 	echo "  - 用户态 v1/v2 插件库不全（manager DT_NEEDED 同时要 libhmbird_v1.so 和 v2.so）；"
+[ "$STALE_BTF" = "1" ] && \
+	echo "  - 当前内核 BTF 缺 struct_ops cgroup_init（run.log -95）：设备还是旧 AK3，先刷 enable_hmbird_ext=true 的新 AK3；"
 echo "  详见 patch/sched_ext/RUNTIME.md。"
 exit 1
