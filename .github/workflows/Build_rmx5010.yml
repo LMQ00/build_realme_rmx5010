@@ -966,9 +966,10 @@ jobs:
           fi
           # libhmbird_v2 的 tp_btf 程序按名字找内核 BTF：feature/busy_pct 与
           # hb_sched_switch 三个 tracepoint 缺一个，hmbird_II skeleton 就 -22。
-          "$PAHOLE" -F btf out/vmlinux > out/vmlinux-btf.txt 2>/dev/null
+          # pahole -F btf 的 C 输出去掉了未引用的 typedef，看不到 btf_trace_*；
+          # 直接查 vmlinux 的 BTF 字符串表（tracepoint 会让该 typedef 进 BTF）。
           for tp in hmbird_feature_update hmbird_busy_pct_update hb_sched_switch; do
-            if ! grep -q "btf_trace_$tp" out/vmlinux-btf.txt; then
+            if ! grep -a -q "btf_trace_$tp" out/vmlinux; then
               echo "::error::vmlinux BTF 缺少 tracepoint $tp（v2 插件 tp_btf 无法 attach）"
               exit 1
             fi
