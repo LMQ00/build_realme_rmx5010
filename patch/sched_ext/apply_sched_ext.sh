@@ -111,7 +111,7 @@ if [ -f "$DEFCONFIG" ]; then
 		sed -i 's/^# CONFIG_OPLUS_BSP_SCHED_EXT is not set$/CONFIG_OPLUS_BSP_SCHED_EXT=y/' "$DEFCONFIG"
 		echo "    CONFIG_OPLUS_BSP_SCHED_EXT=y（替换 not set）"
 	fi
-	for cfg in CONFIG_SCHED_CLASS_EXT=y CONFIG_OPLUS_BSP_SCHED_EXT=y; do
+	for cfg in CONFIG_SCHED_CLASS_EXT=y CONFIG_OPLUS_BSP_SCHED_EXT=y CONFIG_EXT_GROUP_SCHED=y; do
 		if ! grep -qx "$cfg" "$DEFCONFIG"; then
 			printf '%s\n' "$cfg" >> "$DEFCONFIG"
 			echo "    + $cfg"
@@ -128,6 +128,9 @@ if [ -f "$DEFCONFIG" ]; then
 		echo "    + CONFIG_MODULE_FORCE_LOAD=y"
 	fi
 
+	# libhmbird_v2 的 BPF 对象带 cgroup_init/cgroup_exit/... 成员；
+	# CONFIG_EXT_GROUP_SCHED=n 时 struct sched_ext_ops 会把它们编掉，
+	# libbpf 会报 "Cannot find member cgroup_init in kernel BTF"。
 	# 内置 hmbird_II 自己注册 hmbird 调速器；in-tree hmbird 的 late_initcall
 	# 也会注册同名 governor，二者只能留一个，否则内置 init 拿到 -EEXIST。
 	if grep -qx 'CONFIG_HMBIRD_SCHED=y' "$DEFCONFIG"; then

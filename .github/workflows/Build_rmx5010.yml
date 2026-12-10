@@ -951,11 +951,18 @@ jobs:
             fi
             grep " $s$" out/System.map
           done
-          if ! grep -qx "CONFIG_OPLUS_BSP_SCHED_EXT=y" out/.config; then
-            echo "::error::CONFIG_OPLUS_BSP_SCHED_EXT 不是 y，hmbird_II 没编进 vmlinux"
+          for cfg in CONFIG_OPLUS_BSP_SCHED_EXT=y CONFIG_EXT_GROUP_SCHED=y; do
+            if ! grep -qx "$cfg" out/.config; then
+              echo "::error::out/.config 缺少 $cfg"
+              exit 1
+            fi
+            grep -x "$cfg" out/.config
+          done
+          # libhmbird_v2 的 struct_ops 带 cgroup_init；确认它进了内核 BTF。
+          if ! pahole -F btf out/vmlinux 2>/dev/null | grep -q "cgroup_init"; then
+            echo "::error::vmlinux BTF 的 sched_ext_ops 缺少 cgroup_init（EXT_GROUP_SCHED 没开全？）"
             exit 1
           fi
-          grep -x "CONFIG_OPLUS_BSP_SCHED_EXT=y" out/.config
           # 让 stock vendor_boot 的首阶段 KO 能过 check_version()；缺了这两项，
           # ufs/iommu/clk/pinctrl 会被 module_layout 拒绝，/data 挂不上。
           for cfg in "CONFIG_MODVERSIONS=y" "CONFIG_MODULE_FORCE_LOAD=y"; do
