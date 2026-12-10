@@ -372,7 +372,10 @@ adb shell su -c 'dmesg | grep -Ei "hmbird|sched_ext|scx" | tail -50'
 ```
 
 - `/proc/sys/hmbird_II` 与 `busy_pct` 存在 = 内置 hmbird_II 已初始化；
-- `scaling_governor=hmbird`、`manager_register` 非 none = manager 已注册并切了 governor；
+- `scaling_governor=hmbird`、`manager_register` 非 none 只说明 manager 注册；
+  还要 `cat /proc/sys/hmbird_II/scx_enabled` 为 1，且
+  `/proc/oplus_hmbird/scene_stat` 里 hmbird_II 的 load_ret=1，才算 BPF
+  调度器真的加载（load_ret=-6 / scx_enabled=0 时 governor 不会切）。
 - run.log 出现 `not found in kernel or module BTFs` 说明 kfunc 又没暴露，先查
   `CONFIG_OPLUS_BSP_SCHED_EXT=y` 与 `System.map`。
 - run.log 出现 `Cannot find member cgroup_init in kernel BTF` 或
@@ -382,6 +385,10 @@ adb shell su -c 'dmesg | grep -Ei "hmbird|sched_ext|scx" | tail -50'
   `'hmbird_busy_pct_update'` = 内核缺 v2 的 tp_btf tracepoint；
   `reg type unsupported for arg#...` 或 `bpf_rcu_read_unlock is missing` =
   6.6 verifier 子程序语义未回移。两者都会让 skeleton -22，需要带修复的新 AK3。
+- run.log 出现 `R? unbounded memory access` / `failed to load ...: -13` =
+  6.6 标量边界比 6.12 粗（boost/load 表下标被当成无界），需要带
+  `verifier_jne_bounds.patch` 的新 AK3；`multimedia_tick` 的 load 表下标
+  仍可能单独失败，届时看 hmbird_II 是否已 load_ret=1。
 - 相机场景：进相机 4K60/连拍，看 `/proc/oplus_hmbird/scene_stat` 与
   `/sys/devices/system/cpu/cpufreq/policy*/hmbird/soft_freq_*`。
 
