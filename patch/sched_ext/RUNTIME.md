@@ -337,6 +337,30 @@ libbpf: failed to load BPF skeleton 'CameraScene': -22
 `btf: type ... is not FUNC_PROTO` / `[tango32] BTF -22` 仍会出现，但 libbpf
 只把它当告警继续，不是本轮阻断点。
 
+### 5.4 v2 的 6.6 标量边界差距（2026-12-10 刷 f3e7701c 后）
+
+刷入带 5.3 修复的新 AK3、重启后真机结果：
+
+- `hmbird_manager_register` 从 `none` 变成 `oplusHmbirdBpfM 7149`，manager
+  进程存活，`CameraScene` skeleton 加载成功（`/proc/oplus_hmbird/scene_stat`
+  里 `CameraScene 2 (load)`）；上一层的 `failed to find kernel BTF type ID`、
+  `reg type unsupported`、`bpf_rcu_read_unlock is missing` 都没再出现。
+- `hmbird_II` 与 `multimedia` 仍 `-13`，run.log 具体拒绝：
+  - `hmbird_II_select_cpu`：`R2 unbounded memory access`，位置在
+    `topapp_boost_tbl[i-1]`；源程序先用 `if (top_app_boost == 0) return`，
+    6.6 的 `reg_set_min_max()` 只把“相等”分支标成 0，fallthrough 的
+    `umin` 仍是 0，`i-1` 经 32 位零扩展后变成 0xffffffff。
+  - `multimedia_tick`：`R3 unbounded memory access`，位置在
+    `curr_table[new_index]`；同属 6.12 标量范围/精度比 6.6 强的差距。
+- 因为 hmbird_II 没挂上 struct_ops，`scx_enabled` 仍 0、`scaling_governor`
+  仍 walt；CameraScene 的加载只说明用户态 manager 能过 BTF/verifier 的前半段。
+
+本轮修复：`verifier_jne_bounds.patch` 把 6.12 的“比较 != 常量时推开
+min/max 边界”搬到 6.6：JNE 分支对 true_reg、JEQ 的 fallthrough 对 dst_reg
+调用 `reg_refine_neq_const()`。这一条能修 hmbird_II 的 boost 表下标；如果
+multimedia 的 `curr_table[new_index]` 还失败，需要继续把 6.12 的范围跟踪
+（`regs_refine_cond_op`/`reg_bounds_sync` 的完整重写）回移，或先切 v1 基线。
+
 ## 6. 现有 FLASH.md 验证项的边界
 
 `FLASH.md` 第 3 节的检查只能证明“内置 hmbird_II 初始化 + 控制面出现 +

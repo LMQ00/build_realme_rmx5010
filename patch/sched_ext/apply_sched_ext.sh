@@ -108,6 +108,19 @@ else
 	die "verifier_subprog_args.patch 无法应用（源码树不匹配）"
 fi
 
+echo "==> 回移 6.12 的“不等于常量”标量边界"
+# v2 的 hmbird_II_select_cpu 用 `if (top_app_boost == 0) return` 的
+# fallthrough 做 boost 表下标；6.6 只把“相等”分支标成常量，fallthrough
+# 的 umin 仍是 0，verifier 报 topapp_boost_tbl[i-1] 无界（-13）。
+if grep -q 'reg_refine_neq_const' "$KDIR/kernel/bpf/verifier.c" 2>/dev/null; then
+	echo "    verifier_jne_bounds.patch 已存在，跳过"
+elif patch -d "$KDIR" -p1 --dry-run --forward -s < "$HERE/verifier_jne_bounds.patch" 2>/dev/null; then
+	patch -d "$KDIR" -p1 --forward -s < "$HERE/verifier_jne_bounds.patch"
+	echo "    verifier_jne_bounds.patch 已应用"
+else
+	die "verifier_jne_bounds.patch 无法应用（源码树不匹配）"
+fi
+
 echo "==> 安装 hmbird_II 源码（编进 vmlinux）"
 install -d "$KDIR/drivers/oplus/sched_ext"
 cp -a "$HERE/module/." "$KDIR/drivers/oplus/sched_ext/"

@@ -102,12 +102,21 @@ fi
 
 section "内核代际（struct_ops BTF 是否含 cgroup_init）"
 LOG=/data/adb/modules/hmbird_userspace/run.log
+if [ ! -r "$LOG" ]; then
+	# manager 把 stdout/stderr 重定向到 run.log；KSU 模块重装/删除后文件
+	# 可能已 unlink，但 manager 还持有 fd，可从 /proc/<pid>/fd/1 读回。
+	MPID_RAW=$(rd /proc/oplus_hmbird/manager_pid)
+	case "$MPID_RAW" in
+	''|*[!0-9]*) ;;
+	*) [ -r "/proc/$MPID_RAW/fd/1" ] && LOG="/proc/$MPID_RAW/fd/1" ;;
+	esac
+fi
 if [ -r "$LOG" ]; then
-	# run.log 跨重启追加：只取最后一次 "start hmbird manager" 之后的行，
-	# 否则上一代内核的旧 -95 会一直留在文件里。
-	CUR=$(tail -n 200 "$LOG" 2>/dev/null | awk '/start hmbird manager/ {buf=""} {buf=buf $0 "\n"} END {printf "%s", buf}')
-	STARTS=$(tail -n 200 "$LOG" 2>/dev/null | grep -c 'start hmbird manager')
-	info "run.log 最近 200 行里 manager 启动 $STARTS 次"
+	# run.log 跨重启追加：只取最后一次 "start hmbird manager" 到 EOF 的行，
+	# 不能固定 tail -n 200（真机上一次启动的 verifier 日志就超过 200 行）。
+	CUR=$(awk '/start hmbird manager/ {buf=""} {buf=buf $0 "\n"} END {printf "%s", buf}' "$LOG" 2>/dev/null)
+	STARTS=$(grep -c 'start hmbird manager' "$LOG" 2>/dev/null)
+	info "run.log 里 manager 启动 $STARTS 次；只判最后一次之后的内容"
 	case "$CUR" in
 	*"Cannot find member cgroup_init in kernel BTF"*)
 		STALE_BTF=1
@@ -125,18 +134,34 @@ if [ -r "$LOG" ]; then
 		warn "run.log 里没有可判定的 manager 启动记录"
 		;;
 	esac
-	if printf '%s' "$CUR" | grep -qF "failed to find kernel BTF type ID of 'hmbird_feature_update'"; then
+	# 直接 case 匹配 $CUR：run.log 一次失败的 verifier dump 可能上千行，
+	# 用 `printf '%s' "$CUR" | grep` 会触发 Argument list too long。
+	case "$CUR" in
+	*"failed to find kernel BTF type ID of 'hmbird_feature_update'"*)
 		fail "内核缺 tracepoint hmbird_feature_update：v2 插件的 tp_btf 程序无法 attach，hmbird_II -22"
-	fi
-	if printf '%s' "$CUR" | grep -qF "failed to find kernel BTF type ID of 'hmbird_busy_pct_update'"; then
+		;;
+	esac
+	case "$CUR" in
+	*"failed to find kernel BTF type ID of 'hmbird_busy_pct_update'"*)
 		fail "内核缺 tracepoint hmbird_busy_pct_update：v2 插件的 tp_btf 程序无法 attach"
-	fi
-	if printf '%s' "$CUR" | grep -q "reg type unsupported for arg#"; then
-		fail "6.6 verifier 拒绝静态子程序指针参数（6.12 已放行）：multimedia/hmbird_II select_cpu 会 -22"
-	fi
-	if printf '%s' "$CUR" | grep -qF "bpf_rcu_read_unlock is missing"; then
+		;;
+	esac
+	case "$CUR" in
+	*"reg type unsupported for arg#"*)
+		warn "run.log 有 reg type unsupported（verifier 对子程序参数的警告/拒绝；看同 prog 是否 failed to load -22）"
+		;;
+	esac
+	case "$CUR" in
+	*"bpf_rcu_read_unlock is missing"*)
 		fail "6.6 verifier 在子程序返回时要求先 RCU unlock（6.12 只在最外层退出检查）：skeleton 会 -22"
-	fi
+		;;
+	esac
+	case "$CUR" in
+	*"unbounded memory access"*)
+		fail "6.6 verifier 标量边界比 6.12 粗（R? unbounded）：v2 的 boost 表/load 表下标会被拒，skeleton -13"
+		info "看 run.log 里该 prog 的失败行；hmbird_II_select_cpu 对应 top_app_boost==0 后的 umin 丢失"
+		;;
+	esac
 else
 	warn "读不到 $LOG：用户态模块没装或还没启动过，无法从日志判定内核代际"
 fi
@@ -253,6 +278,22 @@ else
 fi
 
 section "sched_ext / 场景"
+SCX=$(rd /proc/sys/hmbird_II/scx_enabled)
+info "scx_enabled=${SCX:-<无>}"
+if [ "$SCX" = "1" ]; then
+	pass "scx_enabled=1（BPF 调度器已启用）"
+else
+	fail "scx_enabled=${SCX:-<无>}，不是 1：hmbird_II struct_ops 没加载/没启用"
+fi
+HB_LOAD=$(awk '$1=="hmbird_II"{print $5}' /proc/oplus_hmbird/scene_stat 2>/dev/null | head -1)
+info "hmbird_II skeleton load_ret=${HB_LOAD:-<无>}"
+if [ "$HB_LOAD" = "1" ]; then
+	pass "hmbird_II skeleton 已加载（load_ret=1）"
+elif [ -n "$HB_LOAD" ]; then
+	fail "hmbird_II skeleton 没加载（load_ret=$HB_LOAD）：看 run.log 的 verifier 拒绝"
+else
+	warn "读不到 /proc/oplus_hmbird/scene_stat 的 hmbird_II 状态"
+fi
 if [ -r /sys/kernel/debug/sched_ext/state ]; then
 	pass "sched_ext debugfs：$(rd /sys/kernel/debug/sched_ext/state)"
 else
@@ -283,7 +324,8 @@ info "CameraScene 控制面：$(ls /proc/sys/hmbird_Camera 2>/dev/null | tr '\n'
 
 section "结论"
 echo "  PASS=$PASS_N FAIL=$FAIL_N WARN=$WARN_N"
-if [ "$GOV" = "hmbird" ] && [ "$REG_ALIVE" = "1" ]; then
+if [ "$GOV" = "hmbird" ] && [ "$REG_ALIVE" = "1" ] && \
+   [ "$SCX" = "1" ] && [ "$HB_LOAD" = "1" ]; then
 	echo "  hmbird 调速器与 BPF 调度器都在位：风驰调度已启用，调频由 BPF 调度器驱动。"
 	exit 0
 fi
@@ -293,6 +335,8 @@ case "$REG" in
 none|"") echo "  - manager 未注册/未加载 BPF struct_ops，sched_ext 没启用，hmbird_enable 也不会进入 SCENE；" ;;
 *) [ "$REG_ALIVE" = "1" ] || echo "  - manager 注册项是退出残留（pid 已不存在），SCX 已 detach；" ;;
 esac
+[ "$SCX" = "1" ] || echo "  - scx_enabled=${SCX:-<无>} 不是 1：BPF struct_ops 未启用；"
+[ "$HB_LOAD" = "1" ] || echo "  - hmbird_II skeleton load_ret=${HB_LOAD:-<无>} 不是 1：调度器 BPF 对象没加载；"
 [ -n "$LIB_SRC" ] || \
 	echo "  - 用户态 v1/v2 插件库不全（manager DT_NEEDED 同时要 libhmbird_v1.so 和 v2.so）；"
 [ "$STALE_BTF" = "1" ] && \

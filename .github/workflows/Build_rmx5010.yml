@@ -985,6 +985,10 @@ jobs:
             echo "::error::verifier_subprog_args.patch 没应用（kernel/bpf/verifier.c）"
             exit 1
           }
+          grep -q 'reg_refine_neq_const' kernel/bpf/verifier.c || {
+            echo "::error::verifier_jne_bounds.patch 没应用（kernel/bpf/verifier.c）"
+            exit 1
+          }
           # 让 stock vendor_boot 的首阶段 KO 能过 check_version()；缺了这两项，
           # ufs/iommu/clk/pinctrl 会被 module_layout 拒绝，/data 挂不上。
           for cfg in "CONFIG_MODVERSIONS=y" "CONFIG_MODULE_FORCE_LOAD=y"; do
