@@ -308,12 +308,28 @@ else
 fi
 
 SCENE=/system_ext/etc/sys_hummingbird_scene_config.xml
+SCENE_ATTACHED=$(getprop persist.sys.oplus.hmbird.bpf.scene.attached)
+info "persist.sys.oplus.hmbird.bpf.scene.attached=${SCENE_ATTACHED:-<无>}"
 if [ -r "$SCENE" ]; then
 	pass "场景配置在位：$SCENE"
-	info "场景数：$(grep -c '<scene ' "$SCENE" 2>/dev/null)"
+	info "场景数：$(grep -c '<scene ' "$SCENE" 2>/dev/null)，hmbird state=true 的 sched 配置数：$(grep -c '<hmbird state="true"' "$SCENE" 2>/dev/null)"
 	grep -oE '<scene id="[0-9]+" description="[^"]+"' "$SCENE" 2>/dev/null | sed 's/^/         /'
+	case "$SCENE_ATTACHED" in
+	none|"") warn "当前没有 attached 场景：hmbird 是否由游戏/云控触发需进游戏后再看（空载 governor=walt 不等于部署失败）" ;;
+	*) pass "当前 attached 场景：$SCENE_ATTACHED" ;;
+	esac
 else
 	warn "没有 $SCENE"
+fi
+# 游戏场景不在 sys_hummingbird_scene_config.xml 里：一加15 16.0 的
+# my_product/etc/extension 版本也只有微信/抖音多媒体场景；游戏列表在
+# /my_product/etc/extension/sys_game_manager_config.json，是否给 hmbird
+# 下发 scene 由云控/游戏管理器决定。
+if [ -r /my_product/etc/extension/sys_hummingbird_scene_config.xml ]; then
+	info "另有 my_product 扩展场景：$(grep -c '<scene ' /my_product/etc/extension/sys_hummingbird_scene_config.xml 2>/dev/null) 个"
+fi
+if [ -r /proc/oplus_hmbird/manager_info ]; then
+	info "manager_info 场景行：$(grep -c -E '^[0-9]{4}-' /proc/oplus_hmbird/manager_info 2>/dev/null)"
 fi
 if [ -r /proc/sys/hmbird_Camera/cam_thread_set_params ]; then
 	pass "camera 线程参数入口（cam_thread_set_params）在位"
@@ -329,12 +345,17 @@ if [ "$GOV" = "hmbird" ] && [ "$REG_ALIVE" = "1" ] && \
 	echo "  hmbird 调速器与 BPF 调度器都在位：风驰调度已启用，调频由 BPF 调度器驱动。"
 	exit 0
 fi
-echo "  hmbird 未生效："
-[ "$GOV" = "hmbird" ] || echo "  - 当前 governor 不是 hmbird，调速器不参与调频；"
+echo "  hmbird 未确认生效："
+[ "$GOV" = "hmbird" ] || echo "  - 当前 governor 不是 hmbird；空载/无场景时这不是唯一判据，需进游戏或相机 burst 场景再验；"
 case "$REG" in
 none|"") echo "  - manager 未注册/未加载 BPF struct_ops，sched_ext 没启用，hmbird_enable 也不会进入 SCENE；" ;;
 *) [ "$REG_ALIVE" = "1" ] || echo "  - manager 注册项是退出残留（pid 已不存在），SCX 已 detach；" ;;
 esac
+if [ "$HB_LOAD" = "1" ] && [ "$SCX" != "1" ]; then
+	echo "  - hmbird_II skeleton 已加载（load_ret=1），但 struct_ops 还没 attach/scx_enabled=0；"
+	echo "    当前 scene.attached=${SCENE_ATTACHED:-<无>}，没有游戏/多媒体场景时这属于“已挂载、未触发”，不是部署失败；"
+	echo "    进游戏或相机 burstcapture 后再看 scx_enabled/governor。"
+fi
 [ "$SCX" = "1" ] || echo "  - scx_enabled=${SCX:-<无>} 不是 1：BPF struct_ops 未启用；"
 [ "$HB_LOAD" = "1" ] || echo "  - hmbird_II skeleton load_ret=${HB_LOAD:-<无>} 不是 1：调度器 BPF 对象没加载；"
 [ -n "$LIB_SRC" ] || \

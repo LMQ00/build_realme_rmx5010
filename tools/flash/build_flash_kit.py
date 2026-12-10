@@ -391,6 +391,10 @@ adb shell su -c 'dmesg | grep -Ei "hmbird|sched_ext|scx" | tail -50'
   仍可能单独失败，届时看 hmbird_II 是否已 load_ret=1。
 - 相机场景：进相机 4K60/连拍，看 `/proc/oplus_hmbird/scene_stat` 与
   `/sys/devices/system/cpu/cpufreq/policy*/hmbird/soft_freq_*`。
+- hmbird 不是常驻调频：空载 governor 可能是 walt；`scx_enabled=1` 只说明
+  struct_ops 已挂载。真正场景要看 `sys_hummingbird_scene_config.xml` 的
+  `<hmbird state="true">` 或游戏/云控下发的 scene；当前 ROM XML 只有相机
+  burstcapture，游戏 scene 不在包内。进游戏/相机 burst 后再判 governor。
 
 ## 5. 已知边界
 

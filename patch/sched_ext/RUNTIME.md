@@ -361,6 +361,39 @@ min/max 边界”搬到 6.6：JNE 分支对 true_reg、JEQ 的 fallthrough 对 d
 multimedia 的 `curr_table[new_index]` 还失败，需要继续把 6.12 的范围跟踪
 （`regs_refine_cond_op`/`reg_bounds_sync` 的完整重写）回移，或先切 v1 基线。
 
+### 5.5 生效口径：常驻挂载、场景触发与云控（2026-12-10）
+
+hmbird（风驰）不是“开机就一直按 hmbird 调频”的常驻 governor，至少有三层要分开：
+
+1. **内核/用户态挂载**：`hmbird_II` skeleton 能 open/load（`/proc/oplus_hmbird/scene_stat`
+   里 hmbird_II `load_ret=1`），manager 进程注册；
+2. **sched_ext 启用**：struct_ops attach 成功后 `scx_enabled=1`，`hmbird_enable`
+   由 BPF init 的 `hb_bpf_hmbird_II_init_deinit(true)` 置成 `HMBIRD_II_SCENE`；
+3. **场景触发**：`sys_hummingbird_scene_config.xml` 里 `<hmbird state="true">`
+   的 sched 配置，或游戏/多媒体场景由 system_server/SceneManager 进入；只有这时
+   `android_vh_task_should_scx` 才把任务切进 ext 类，hmbird 才真正参与调度/调频。
+   空载时 `scaling_governor` 仍可能是 `walt`，**不能只凭 idle governor 判部署失败**。
+
+本轮从 `tmp` 的整包 OTA 里核对到的场景/云控证据：
+
+- 真机（RMX5010 17.0.1.200）的 `/system_ext/etc/sys_hummingbird_scene_config.xml`
+  只有 2 个场景：`video_4k60`（hmbird state=false）与 `burstcapture`
+  （hmbird state=true）；没有游戏 scene。
+- 一加15 16.0.10.502 的 `my_product/etc/extension/sys_hummingbird_scene_config.xml`
+  也只有微信视频小窗/大窗、抖音等多媒体 scene（hmbird state=true），没有游戏 scene。
+- 两份包的 `sys_game_manager_config.json` 有游戏包名（sgame/pubgm/Yuanshen 等），
+  但里面没有 hmbird 字段；游戏是否给 hmbird 下发 scene 由云控/GameManager 决定，
+  当前 XML 里没有可复现的“游戏→hmbird”条目。
+- 所以“是否需要伪造云控”目前没有代码证据：能把 `sys_hummingbird_scene_config.xml`
+  下发成带游戏 scene 的版本才可能让游戏触发 hmbird；这份云控是否按
+  `ro.product.model`/SoC（GT7P 是 SM8750，一加15 也是 SM8850/SM8750 代）区分、
+  是否包含 GT7P 的机型白名单，未知，不能把“伪造云控”写进已经验证的步骤。
+- 可复现的最小场景验证：进相机 burstcapture（当前 XML 里唯一 hmbird state=true
+  的 scene），或在已安装游戏（`sys_game_manager_config.json` 列表）里进入游戏，
+  看 `/proc/oplus_hmbird/scene_stat`、`persist.sys.oplus.hmbird.bpf.scene.attached`、
+  `scx_enabled`、`scaling_governor` 是否变化。只读脚本已把“已挂载未触发”和
+  “场景已触发”分开输出。
+
 ## 6. 现有 FLASH.md 验证项的边界
 
 `FLASH.md` 第 3 节的检查只能证明“内置 hmbird_II 初始化 + 控制面出现 +
