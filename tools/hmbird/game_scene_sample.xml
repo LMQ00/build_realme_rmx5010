@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  游戏 scene 模板（只作离线校验，不是可直接覆盖 device 的完整配置）：
+  - HmbirdSceneRecogManager 只认 10/20/30/40 四个槽位，20/30 是全屏媒体；
+  - delay 必填，activity 必须与游戏实际 Activity 完全一致，不能用通配符；
+  - 推到 /my_product/etc/extension/sys_hummingbird_scene_config.xml 前，
+    必须把本 scene 合并进原文件，保留相机/多媒体 scene；
+  - RUS 云 XML 非空时本地文件会被忽略。
+  把 packagename/activity 换成目标游戏（例如用 dumpsys activity 查）：
+    com.tencent.tmgp.sgame / com.tencent.tmgp.sgame.SGameActivity
+-->
+<config name="hmbird_multimedia">
+    <filter-conf>
+        <version>20260811</version>
+        <filter-name>sys_hummingbird_multimedia_config</filter-name>
+        <loglevel>3</loglevel>
+        <delaytime>3000</delaytime>
+    </filter-conf>
+    <scene id="20" description="game_sample" delay="0">
+        <fullwindow description="full window status">
+            <packagename value="com.tencent.tmgp.sgame">
+                <activity value="com.tencent.tmgp.sgame.SGameActivity"/>
+            </packagename>
+        </fullwindow>
+        <baseconfig>
+            <sched param_fps="0" bpf="1">
+                <cpu silver_min="0" silver_max="0" gold_min="0" gold_max="0"
+                    prime_min="0" prime_max="" titanium_min="" titanium_max=""
+                    mtl_c0="" mtl_c1="" mtl_c2=""
+                    soft_freq_min_c0="" soft_freq_min_c1="" soft_freq_min_c2=""
+                    soft_freq_max_c0="" soft_freq_max_c1="" soft_freq_max_c2=""
+                    apply_freq_im_c0="" apply_freq_im_c1="" apply_freq_im_c2=""/>
+                <hmbird state="true" fps="60" resv="0xc0" excs="0x0"
+                    phr="50,100" freq_policy="1,0" coefficient="1024,1024"
+                    busy_pct="100" feature="0" camBoostEnable="false"
+                    camBoostThr=""/>
+            </sched>
+        </baseconfig>
+    </scene>
+</config>

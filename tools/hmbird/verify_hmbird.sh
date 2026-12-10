@@ -321,10 +321,11 @@ if [ -r "$SCENE" ]; then
 else
 	warn "没有 $SCENE"
 fi
-# 游戏场景不在 sys_hummingbird_scene_config.xml 里：一加15 16.0 的
-# my_product/etc/extension 版本也只有微信/抖音多媒体场景；游戏列表在
-# /my_product/etc/extension/sys_game_manager_config.json，是否给 hmbird
-# 下发 scene 由云控/游戏管理器决定。
+# 游戏场景不在 sys_hummingbird_scene_config.xml 里：一加15 16.0/17 与
+# realme 的 my_product/etc/extension 版本都只有微信/抖音或相机场景；
+# sys_game_manager_config.json 也没有 hmbird 字段。游戏只能靠 RUS 云 XML
+# 或本地合并 XML（固定 id=10/20/30/40，需 packagename+activity+delay），
+# 且 RUS 非空时本地 XML 会被忽略。
 if [ -r /my_product/etc/extension/sys_hummingbird_scene_config.xml ]; then
 	info "另有 my_product 扩展场景：$(grep -c '<scene ' /my_product/etc/extension/sys_hummingbird_scene_config.xml 2>/dev/null) 个"
 fi

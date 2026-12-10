@@ -441,6 +441,55 @@ hmbird（风驰）不是“开机就一直按 hmbird 调频”的常驻 governor
    要区分，需要先让一个有效 scene（burstcapture 或游戏/云控）进来再看
    `scx_enabled`；若届时仍为 0，再回到 multimedia/attach 顺序排查。
 
+### 5.7 游戏/云控链路离线取证：游戏 scene 从哪里来（2026-12-10）
+
+一加15 16.0 与 17.0.1 的整包（`tmp/ota/plk15`、`tmp/ota/plk15_17`）里，
+`/system_ext/etc/sys_hummingbird_scene_config.xml` 都只有相机 4K60/连拍；
+`/my_product/etc/extension/sys_hummingbird_scene_config.xml` 只有微信/抖音
+多媒体 scene（id=10，`hmbird state=true`）；`sys_game_manager_config.json`
+只有帧率/超分/预加载白名单，**没有 hmbird 字段**，也没有游戏 scene。
+
+游戏侧可离线确认的只有**数据驱动的 XML 通路**，没有 Java 游戏专用分支：
+
+1. **加载器**：system_server `HmbirdRusParser` 读本地
+   `/system_ext/etc/sys_hummingbird_scene_config.xml`、`my_product/etc/`、
+   `/my_product/etc/extension/sys_hummingbird_scene_config.xml`、`odm/etc/`，
+   或查 RUS 内容提供者
+   `content://com.oplus.romupdate.provider.db/update_list`
+   （`filtername="sys_hummingbird_scene_config"`，列 `version,xml`）。
+   **RUS 返回非空时优先用云 XML，本地文件被忽略**；`RomUpdateObserver`
+   收到更新后会重新解析。
+2. **场景格式**：`<scene id delay description>` + `<fullwindow>/<floatwindow>/
+   <splitwindow>` 的 `<packagename value=...><activity value=.../></packagename>`
+   + `<baseconfig><sched><hmbird state="true" .../></sched></baseconfig>`。
+   `delay` 必填（缺了 `Integer.parseInt` 直接丢弃）；`activity` 会被
+   `checkActivity()` 精确比对，**不能用通配符**。
+3. **固定槽位**：`HmbirdWinInfoManager.checkHmbirdScene()` 只认
+   `id=10`（全屏+浮窗）、`20/30`（全屏媒体）、`40`（分屏），
+   `notifyHmbirdAppStatus()` 也按这四个 id 分发；没有“任意游戏 id”分支。
+   所以云 XML 若加游戏，必须复用 20/30/10/40 槽位；一个槽位只能命中
+   `HmbirdSceneMgr.getHmbirdScene(id)` 返回的第一个 scene，不能无限多游戏。
+4. **云控/机型门**：`HmbirdRusParser` 本地代码只用 filter name，没有
+   model/SoC 判断；是否下发由 RUS 服务端决定，离线包看不到。能确认的本地
+   SoC 门只有 `oplusHmbirdBpfManager.rc:17` 的
+   `ro.vendor.qti.soc_model=SM8850` 相机 soft_freq chmod；GT7P 是 SM8750。
+   因此“一加15 游戏云控会按 model/SM8850 白名单发给 GT7P”**没有证据**，
+   改 `ro.product.model`/`ro.vendor.qti.soc_model` 去骗云控也没有验证过，
+   且可能影响相机/EAS/OTA，不建议当作已确认方案。
+5. **能否在 RMX5010 复刻**：
+   - 若 RUS 云 XML 为空，可把带游戏 scene 的 XML 放到
+     `/my_product/etc/extension/sys_hummingbird_scene_config.xml`（需 root/模块，
+     且要保留原相机/多媒体 scene），走本地加载；能否 attach 仍需真机验证。
+   - 若 RUS 已有 XML，本地文件会被覆盖，纯本地改 XML 不生效；要真正复刻
+     游戏通路，得拿到/修改云 XML，或在 system_server 放开固定槽位/增加游戏
+     识别，这不是内核仓库能完成的。
+   - `tools/hmbird/game_scene_sample.xml` 给出一个可离线校验的样例
+     （id=20、全屏、`hmbird state=true`、`delay`、`activity`），只作模板；
+     推进设备前必须与现有 XML 合并，activity 用 `dumpsys activity` 实际值。
+6. **结论**：一加15 的“风驰游戏内核”在本仓库能看到的用户态里没有独立游戏
+   代码；游戏只能靠云 XML 复用 10/20/30/40 槽位。OTA 包没有游戏条目，
+   云控是否给 GT7P 下发未知。此项需云 XML 或真机验证，不能宣称已复刻。
+
 ## 6. 现有 FLASH.md 验证项的边界
 
 `FLASH.md` 第 3 节的检查只能证明“内置 hmbird_II 初始化 + 控制面出现 +

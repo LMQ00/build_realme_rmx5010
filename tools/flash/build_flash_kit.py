@@ -398,6 +398,10 @@ adb shell su -c 'dmesg | grep -Ei "hmbird|sched_ext|scx" | tail -50'
   struct_ops 已挂载。真正场景要看 `sys_hummingbird_scene_config.xml` 的
   `<hmbird state="true">` 或游戏/云控下发的 scene；当前 ROM XML 只有相机
   burstcapture，游戏 scene 不在包内。进游戏/相机 burst 后再判 governor。
+- 游戏场景：OTA 的 `sys_game_manager_config.json` 没有 hmbird 字段；游戏只能靠
+  RUS 云 XML 复用 id=10/20/30/40 槽位（需 packagename+activity+delay），或把
+  本地 XML 合并到 `/my_product/etc/extension/sys_hummingbird_scene_config.xml`。
+  RUS 返回非空时本地文件会被忽略；改 model/SoC 骗云控未验证，不要当确定方案。
 
 ## 5. 已知边界
 
