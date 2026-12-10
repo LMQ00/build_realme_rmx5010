@@ -125,6 +125,18 @@ if [ -r "$LOG" ]; then
 		warn "run.log 里没有可判定的 manager 启动记录"
 		;;
 	esac
+	if printf '%s' "$CUR" | grep -qF "failed to find kernel BTF type ID of 'hmbird_feature_update'"; then
+		fail "内核缺 tracepoint hmbird_feature_update：v2 插件的 tp_btf 程序无法 attach，hmbird_II -22"
+	fi
+	if printf '%s' "$CUR" | grep -qF "failed to find kernel BTF type ID of 'hmbird_busy_pct_update'"; then
+		fail "内核缺 tracepoint hmbird_busy_pct_update：v2 插件的 tp_btf 程序无法 attach"
+	fi
+	if printf '%s' "$CUR" | grep -q "reg type unsupported for arg#"; then
+		fail "6.6 verifier 拒绝静态子程序指针参数（6.12 已放行）：multimedia/hmbird_II select_cpu 会 -22"
+	fi
+	if printf '%s' "$CUR" | grep -qF "bpf_rcu_read_unlock is missing"; then
+		fail "6.6 verifier 在子程序返回时要求先 RCU unlock（6.12 只在最外层退出检查）：skeleton 会 -22"
+	fi
 else
 	warn "读不到 $LOG：用户态模块没装或还没启动过，无法从日志判定内核代际"
 fi

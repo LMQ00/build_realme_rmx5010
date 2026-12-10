@@ -94,6 +94,20 @@ else
 	die "bpf_core_kfuncs.patch 无法应用（源码树不匹配）"
 fi
 
+echo "==> 回移 6.12 的 BPF 子程序参数/RCU 退出语义"
+# v2 插件的 multimedia_select_cpu 用 map_value 指针调用静态子程序
+# hmbird_pick_idle_preempt_cpu_wrapper，并在 bpf_rcu_read_lock() 内返回；
+# 6.6 的 verifier 分别报 "reg type unsupported for arg#0" 和
+# "bpf_rcu_read_unlock is missing"，整个 skeleton -22。
+if grep -q '静态子程序接收指针参数' "$KDIR/kernel/bpf/btf.c" 2>/dev/null; then
+	echo "    verifier_subprog_args.patch 已存在，跳过"
+elif patch -d "$KDIR" -p1 --dry-run --forward -s < "$HERE/verifier_subprog_args.patch" 2>/dev/null; then
+	patch -d "$KDIR" -p1 --forward -s < "$HERE/verifier_subprog_args.patch"
+	echo "    verifier_subprog_args.patch 已应用"
+else
+	die "verifier_subprog_args.patch 无法应用（源码树不匹配）"
+fi
+
 echo "==> 安装 hmbird_II 源码（编进 vmlinux）"
 install -d "$KDIR/drivers/oplus/sched_ext"
 cp -a "$HERE/module/." "$KDIR/drivers/oplus/sched_ext/"

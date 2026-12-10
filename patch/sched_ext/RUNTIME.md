@@ -26,6 +26,10 @@
 > （脚本只读，不写 sysctl、不加载模块、不启动服务；2026-12-10 起它会从 run.log
 > 判定当前内核是否已带 `cgroup_init`）。
 
+> 2026-12-10 更新：用户已刷入带 struct_ops cgroup 字段的新 AK3，真机重启后
+> `run.log` 的 `Cannot find member cgroup_init` / -95 消失；manager 接下来卡在
+> v2 的 tracepoint 与 6.6 verifier 子程序语义上，修复见 5.3。
+
 ## 0. 首启 bootloop 的根因（2026-12-09 真机反馈）
 
 用户刷 `enable_hmbird_ext=true` 的 AK3 后无限重启、恢复原 boot 才开机。原因不是
@@ -294,6 +298,44 @@ EXT_GROUP_SCHED，6.6 没有 `task_group.scx_weight/scx_flags` 编不过），CI
 AK3 已经和 CI run 48458884448 一致，刷入后这个 -95 才会消失。v2 插件内嵌的
 `sched_ext_ops` BTF 是 39 成员/size 424，与本仓库头文件补上 cgroup 字段后的布局
 一致，不存在“修了 cgroup_init 又缺下一个成员”的已知差距。
+
+### 5.3 新 AK3 刷入后的 v2 BPF 加载差距（2026-12-10 真机 + 源码）
+
+新 AK3（struct_ops 带 cgroup 字段）刷入、重启后，`run.log` 里的
+`Cannot find member cgroup_init` / -95 已经消失；manager 继续加载三套
+skeleton，暴露下一层 6.6 与 6.12 的差距：
+
+```text
+libbpf: prog 'btf_hmbird_feature_update': failed to find kernel BTF type ID of 'hmbird_feature_update': -22
+libbpf: prog 'multimedia_select_cpu': BPF program load failed: Invalid argument
+reg type unsupported for arg#0 function hmbird_pick_idle_preempt_cpu_wrapper#643
+bpf_rcu_read_unlock is missing
+libbpf: failed to load BPF skeleton 'hmbird_II': -22
+libbpf: failed to load BPF skeleton 'multimedia': -22
+libbpf: failed to load BPF skeleton 'CameraScene': -22
+```
+
+三处修复（本轮源码）：
+
+1. **补 tracepoint**：v2 的 `tp_btf/hmbird_feature_update`、
+   `tp_btf/hmbird_busy_pct_update` 需要内核有同名 trace event。6.6 回移版
+   原先只有 `/proc/sys/hmbird_II/{feature,busy_pct}`，没有 tracepoint；
+   在 `module/hmbird_II/trace_hmbird_II.h` 用 `hmbird_cfg_val` 增加两个
+   event，并在 `hmbird_II_sysctl.c` 的 sysctl 写入路径触发它们。
+2. **子程序指针参数**：`multimedia_select_cpu` 用 map_value 指针调用静态
+   子程序 `hmbird_pick_idle_preempt_cpu_wrapper`，6.6 的
+   `btf_check_subprog_call()` 只在 `is_global` 时放行，6.12 允许静态子程序
+   按 BTF 类型大小检查内存；补丁改为调用参数检查传 `ptr_to_mem_ok=true`。
+3. **子程序返回的 RCU 锁**：6.6 在每个 `BPF_EXIT` 上都检查
+   `bpf_rcu_read_unlock`，子程序在 `bpf_rcu_read_lock()` 内 return 就报
+   missing；6.12 只在最外层（`!curframe`）检查。补丁加 `curframe` 条件。
+
+对应文件：`verifier_subprog_args.patch`、
+`module/hmbird_II/trace_hmbird_II.h`、`module/hmbird_II/hmbird_II_sysctl.c`。
+这些改动只在源码/本地 Docker 编译层验证过；要等 CI 重建 AK3 并在真机刷入
+后才能确认三套 skeleton 是否全部加载。`vendor` 模块的
+`btf: type ... is not FUNC_PROTO` / `[tango32] BTF -22` 仍会出现，但 libbpf
+只把它当告警继续，不是本轮阻断点。
 
 ## 6. 现有 FLASH.md 验证项的边界
 

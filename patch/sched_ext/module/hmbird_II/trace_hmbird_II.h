@@ -36,6 +36,45 @@ DEFINE_EVENT(hmbird_cfg_val, hmbird_frame_update,
 	TP_PROTO(unsigned int frame),
 	TP_ARGS(frame));
 
+/* 16.0 v2 插件用 tp_btf/hmbird_feature_update 和
+ * tp_btf/hmbird_busy_pct_update 把 sysctl 写到 BPF 全局；6.6 回移版原先
+ * 没有这两个 tracepoint，libbpf 报 "failed to find kernel BTF type ID"。
+ */
+DEFINE_EVENT(hmbird_cfg_val, hmbird_feature_update,
+	TP_PROTO(unsigned int feature),
+	TP_ARGS(feature));
+
+DEFINE_EVENT(hmbird_cfg_val, hmbird_busy_pct_update,
+	TP_PROTO(unsigned int busy_pct),
+	TP_ARGS(busy_pct));
+
+/* v2 的 tp_btf/hb_sched_switch 盯这个事件（读第 3 个参数 next）；
+ * 参数顺序与 sched_switch 对齐，由 shadow tick 的 sched_switch hook 触发。
+ */
+TRACE_EVENT(hb_sched_switch,
+
+	TP_PROTO(bool preempt, struct task_struct *prev,
+		 struct task_struct *next, unsigned int prev_state),
+
+	TP_ARGS(preempt, prev, next, prev_state),
+
+	TP_STRUCT__entry(
+		__field(bool, preempt)
+		__field(pid_t, prev_pid)
+		__field(pid_t, next_pid)
+		__field(unsigned int, prev_state)),
+
+	TP_fast_assign(
+		__entry->preempt = preempt;
+		__entry->prev_pid = prev->pid;
+		__entry->next_pid = next->pid;
+		__entry->prev_state = prev_state;),
+
+	TP_printk("preempt=%d prev=%d next=%d state=%u",
+		__entry->preempt, __entry->prev_pid,
+		__entry->next_pid, __entry->prev_state)
+);
+
 TRACE_EVENT(hmbird_cfg_coefficient,
 
 	TP_PROTO(int cluster_id, unsigned long coefficient),

@@ -55,6 +55,75 @@ unlock:
 	return ret;
 }
 
+/* v2 插件的 tp_btf 程序盯这两个 tracepoint，把 sysctl 值同步进 BPF 全局；
+ * 内核侧必须在写入后真正触发 trace，否则 feature/busy_pct 只停在 sysctl。
+ */
+static int cfg_hmbird_feature(struct ctl_table *table,
+				int write, void *buffer, size_t *lenp,
+				loff_t *ppos)
+{
+	int ret;
+	unsigned int val;
+	static DEFINE_MUTEX(mutex);
+
+	struct ctl_table tmp = {
+		.data	= &val,
+		.maxlen	= sizeof(val),
+		.mode	= table->mode,
+	};
+
+	mutex_lock(&mutex);
+
+	val = hb_hmbird_feat;
+	trace_hmbird_feature_update(val);
+	ret = proc_dointvec(&tmp, write, buffer, lenp, ppos);
+	if (ret) {
+		HMBIRD_SYSCTL_WARN("get illegal hmbird feature value\n");
+		goto unlock;
+	}
+	if (!write || (val == hb_hmbird_feat)) {
+		goto unlock;
+	}
+	hb_hmbird_feat = val;
+	trace_hmbird_feature_update(val);
+unlock:
+	mutex_unlock(&mutex);
+	return ret;
+}
+
+static int cfg_hmbird_busy_pct(struct ctl_table *table,
+				int write, void *buffer, size_t *lenp,
+				loff_t *ppos)
+{
+	int ret;
+	unsigned int val;
+	static DEFINE_MUTEX(mutex);
+
+	struct ctl_table tmp = {
+		.data	= &val,
+		.maxlen	= sizeof(val),
+		.mode	= table->mode,
+	};
+
+	mutex_lock(&mutex);
+
+	val = hb_busy_pct;
+	trace_hmbird_busy_pct_update(val);
+	ret = proc_dointvec(&tmp, write, buffer, lenp, ppos);
+	if (ret) {
+		HMBIRD_SYSCTL_WARN("get illegal hmbird busy_pct value\n");
+		goto unlock;
+	}
+	if (!write || (val == hb_busy_pct)) {
+		goto unlock;
+	}
+	hb_busy_pct = val;
+	trace_hmbird_busy_pct_update(val);
+unlock:
+	mutex_unlock(&mutex);
+	return ret;
+}
+
 static unsigned long coefficient[MAX_NR_CLUSTER];
 #define DEFAULT_COEFFCIENT 1024
 #define MIN_COEFFCIENT 8
@@ -722,14 +791,14 @@ struct ctl_table hmbird_table[] = {
 		.data		= &hb_busy_pct,
 		.maxlen		= sizeof(unsigned int),
 		.mode		= 0644,
-		.proc_handler	= proc_dointvec,
+		.proc_handler	= cfg_hmbird_busy_pct,
 	},
 	{
 		.procname	= "feature",
 		.data		= &hb_hmbird_feat,
 		.maxlen		= sizeof(unsigned int),
 		.mode		= 0644,
-		.proc_handler	= proc_dointvec,
+		.proc_handler	= cfg_hmbird_feature,
 	},
 	{
 		/* stock 17.0 的 scx_enabled 就是 __hb_ops_enabled（0/1），只读；

@@ -14,6 +14,7 @@ patch/sched_ext/
 ├── sched_ext_layout.patch          # 把 scx 字段挪到 task_struct/rq 末尾（保 vendor KO 偏移）
 ├── vendor_ko_force_load.patch      # check_version() 的 CRC mismatch 改为强制加载（taint）
 ├── bpf_core_kfuncs.patch           # 6.6 补 bpf_iter_bits*/bpf_cpumask_weight（hmbird BPF 调度器要用）
+├── verifier_subprog_args.patch     # 6.6 补 6.12 的静态子程序指针参数 / 子程序 RCU 退出语义
 ├── core/                           # 新增的 6.12 文件
 │   ├── ext.c                       # 6.12 kernel/sched/ext.c
 │   ├── kernel_sched_ext.h          # 6.12 kernel/sched/ext.h
@@ -45,6 +46,9 @@ patch/sched_ext/
    `libhmbirdm.so` 内嵌的 BPF 调度器都会调用这四个 kfunc，6.6 原树只有
    `bpf_iter_num_*` 和其余 `bpf_cpumask_*`，缺了会在 verifier 阶段报
    unknown kfunc；
+7.1 用 `verifier_subprog_args.patch` 补 6.12 的两条 verifier 语义：静态
+   子程序可按 BTF 类型接收指针参数；RCU/spin lock 只在最外层退出检查。
+   v2 的 `multimedia_select_cpu` 和 `hmbird_II` 子程序缺这两条会 -22。
 8. 把 `module/` 拷到 `drivers/oplus/sched_ext/`，并在 `gki_defconfig` 打开
    `CONFIG_SCHED_CLASS_EXT=y`、`CONFIG_OPLUS_BSP_SCHED_EXT=y`（编进
    vmlinux，`late_initcall`）、`CONFIG_MODULE_FORCE_LOAD=y`，关闭

@@ -378,6 +378,10 @@ adb shell su -c 'dmesg | grep -Ei "hmbird|sched_ext|scx" | tail -50'
 - run.log 出现 `Cannot find member cgroup_init in kernel BTF` 或
   `failed to load BPF skeleton ...: -95` 说明内核还是旧 AK3（`struct sched_ext_ops`
   的 cgroup 字段没进 BTF），换本清单的 AK3 重刷；这不是用户态/SELinux 问题。
+- run.log 出现 `failed to find kernel BTF type ID of 'hmbird_feature_update'` /
+  `'hmbird_busy_pct_update'` = 内核缺 v2 的 tp_btf tracepoint；
+  `reg type unsupported for arg#...` 或 `bpf_rcu_read_unlock is missing` =
+  6.6 verifier 子程序语义未回移。两者都会让 skeleton -22，需要带修复的新 AK3。
 - 相机场景：进相机 4K60/连拍，看 `/proc/oplus_hmbird/scene_stat` 与
   `/sys/devices/system/cpu/cpufreq/policy*/hmbird/soft_freq_*`。
 

@@ -964,6 +964,26 @@ jobs:
             "$PAHOLE" -F btf -C sched_ext_ops out/vmlinux 2>&1 | head -30
             exit 1
           fi
+          # libhmbird_v2 的 tp_btf 程序按名字找内核 BTF：feature/busy_pct 与
+          # hb_sched_switch 三个 tracepoint 缺一个，hmbird_II skeleton 就 -22。
+          BTF_DUMP=$("$PAHOLE" -F btf out/vmlinux 2>/dev/null)
+          for tp in hmbird_feature_update hmbird_busy_pct_update hb_sched_switch; do
+            if ! printf '%s\n' "$BTF_DUMP" | grep -q "btf_trace_$tp"; then
+              echo "::error::vmlinux BTF 缺少 tracepoint $tp（v2 插件 tp_btf 无法 attach）"
+              exit 1
+            fi
+            echo "tracepoint $tp in vmlinux BTF"
+          done
+          # v2 的 multimedia_select_cpu / hmbird_II 子程序需要 6.12 的
+          # BTF 指针参数与子程序返回时不再强制 RCU unlock 的语义。
+          grep -q '静态子程序接收指针参数' kernel/bpf/btf.c || {
+            echo "::error::verifier_subprog_args.patch 没应用（kernel/bpf/btf.c）"
+            exit 1
+          }
+          grep -q '!env->cur_state->curframe' kernel/bpf/verifier.c || {
+            echo "::error::verifier_subprog_args.patch 没应用（kernel/bpf/verifier.c）"
+            exit 1
+          }
           # 让 stock vendor_boot 的首阶段 KO 能过 check_version()；缺了这两项，
           # ufs/iommu/clk/pinctrl 会被 module_layout 拒绝，/data 挂不上。
           for cfg in "CONFIG_MODVERSIONS=y" "CONFIG_MODULE_FORCE_LOAD=y"; do
