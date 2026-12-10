@@ -490,6 +490,38 @@ hmbird（风驰）不是“开机就一直按 hmbird 调频”的常驻 governor
    代码；游戏只能靠云 XML 复用 10/20/30/40 槽位。OTA 包没有游戏条目，
    云控是否给 GT7P 下发未知。此项需云 XML 或真机验证，不能宣称已复刻。
 
+### 5.8 云控伪装请求可行性（2026-12-11，仅离线，不发送请求）
+
+问：能否在电脑上伪装成 PLK110/SM8850 直接向 OTA/RUS 服务器请求
+`sys_hummingbird_scene_config`？离线结论：**从这三个整包里还原不出可发的请求**。
+
+1. **客户端只有 ContentProvider 查询**：`HmbirdRusParser.getRusXml()` 只查
+   `content://com.oplus.romupdate.provider.db/update_list`
+   （`filtername="sys_hummingbird_scene_config"`，列 `version,xml`），
+   没有 HTTP URL、域名、token、签名、IMEI/serial/OAID 字段，也没有重试/
+   加密代码。它把“有没有云 XML”完全交给 provider。
+2. **Provider 不在整包里**：对一加15 16.0、一加15 17.0.1、realme 17 三个包
+   全量扫 APK manifest，**没有任何 APK 声明
+   `com.oplus.romupdate.provider.db` authority**；也没有 `com.oplus.romupdate`
+   这个包。也就是说云端同步客户端要么是 `/data` 动态安装的，要么这两个
+   机型根本没有 provider。没有 provider 时 `getRusXml` 返回空，直接回退
+   本地 `/system_ext/etc`/`my_product/etc/extension` XML。
+3. **服务端字段/鉴权不可见**：`HmbirdRusParser` 本地代码没有 model/SoC/版本
+   判断，RUS 服务端是否按 `ro.product.model`、`ro.vendor.qti.soc_model`、
+   region、运营商、签名 token 做白名单，离线包无法证明；唯一能确认的本地
+   SoC 门仍是 rc 的 SM8850 相机 chmod。伪造 model/SoC 也没有服务端信任链。
+4. **实测边界**：本轮**没有发出任何对外请求**，也没有伪造 IMEI/serial/OAID。
+   原因是没有可还原的 endpoint/签名/字段，盲猜域名发出的请求只会是未鉴权
+   垃圾请求，既不能证明服务端行为，也会把设备标识暴露给第三方。建议不要
+   用真实设备标识去试；如果一定要做，只能在用户明确授权、使用无真实标识的
+   测试环境、并接受 ToS/风控风险的前提下另行评估。
+5. **对 RMX5010 的实际路径**：如果真机也没有 `com.oplus.romupdate` provider，
+   本地 XML 就是实际生效路径（`tools/hmbird/game_scene_sample.xml` 可作为
+   游戏 scene 模板）；如果真机 `/data` 有 provider 且返回云 XML，本地会被
+   覆盖，此时需要拿到云 XML 或修改 provider 数据库，纯电脑请求不可行。
+   云 XML 即使拿到，也要看游戏 scene 是否复用 10/20/30/40 槽位、activity
+   是否匹配，否则 `checkHmbirdScene()` 仍不会命中。
+
 ## 6. 现有 FLASH.md 验证项的边界
 
 `FLASH.md` 第 3 节的检查只能证明“内置 hmbird_II 初始化 + 控制面出现 +

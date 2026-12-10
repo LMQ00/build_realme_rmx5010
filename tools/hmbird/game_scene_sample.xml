@@ -5,7 +5,8 @@
   - delay 必填，activity 必须与游戏实际 Activity 完全一致，不能用通配符；
   - 推到 /my_product/etc/extension/sys_hummingbird_scene_config.xml 前，
     必须把本 scene 合并进原文件，保留相机/多媒体 scene；
-  - RUS 云 XML 非空时本地文件会被忽略。
+  - RUS 云 XML 非空时本地文件会被忽略；如果设备没有
+    com.oplus.romupdate provider（本仓库扫过的整包都没有），本地文件就是回退路径。
   把 packagename/activity 换成目标游戏（例如用 dumpsys activity 查）：
     com.tencent.tmgp.sgame / com.tencent.tmgp.sgame.SGameActivity
 -->
