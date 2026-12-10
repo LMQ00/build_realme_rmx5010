@@ -315,7 +315,7 @@ if [ -r "$SCENE" ]; then
 	info "场景数：$(grep -c '<scene ' "$SCENE" 2>/dev/null)，hmbird state=true 的 sched 配置数：$(grep -c '<hmbird state="true"' "$SCENE" 2>/dev/null)"
 	grep -oE '<scene id="[0-9]+" description="[^"]+"' "$SCENE" 2>/dev/null | sed 's/^/         /'
 	case "$SCENE_ATTACHED" in
-	none|"") warn "当前没有 attached 场景：hmbird 是否由游戏/云控触发需进游戏后再看（空载 governor=walt 不等于部署失败）" ;;
+	none|"") warn "当前没有 attached 场景：相机只有 burstcapture(90) 是 state=true；4K60(50) state=false。迅驰闪拍/连拍若仍 none，先查相机侧有没有上报 sceneId=burstcapture，不是只改 XML（空载 governor=walt 不等于部署失败）" ;;
 	*) pass "当前 attached 场景：$SCENE_ATTACHED" ;;
 	esac
 else

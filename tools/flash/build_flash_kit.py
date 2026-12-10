@@ -389,8 +389,11 @@ adb shell su -c 'dmesg | grep -Ei "hmbird|sched_ext|scx" | tail -50'
   6.6 标量边界比 6.12 粗（boost/load 表下标被当成无界），需要带
   `verifier_jne_bounds.patch` 的新 AK3；`multimedia_tick` 的 load 表下标
   仍可能单独失败，届时看 hmbird_II 是否已 load_ret=1。
-- 相机场景：进相机 4K60/连拍，看 `/proc/oplus_hmbird/scene_stat` 与
+- 相机场景：只有 `burstcapture`(90) 是 `hmbird state=true`；4K60(50)
+  `state=false`，不能用来判 hmbird。看 `/proc/oplus_hmbird/scene_stat` 与
   `/sys/devices/system/cpu/cpufreq/policy*/hmbird/soft_freq_*`。
+- realme 的迅驰闪拍/普通连拍与 `burstcapture` 之间离线没有找到映射；若
+  `scene.attached=none`，先看相机侧是否上报 `sceneId=burstcapture`，不要只改 XML。
 - hmbird 不是常驻调频：空载 governor 可能是 walt；`scx_enabled=1` 只说明
   struct_ops 已挂载。真正场景要看 `sys_hummingbird_scene_config.xml` 的
   `<hmbird state="true">` 或游戏/云控下发的 scene；当前 ROM XML 只有相机

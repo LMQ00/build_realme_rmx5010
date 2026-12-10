@@ -116,7 +116,7 @@ camera HAL (libcsextimpl.so):
 | 场景 | 是否启用 hmbird | 触发者 / 证据 |
 |---|---|---|
 | 开机常驻 | manager 启动后才有 | init rc：`sys.boot_completed=1` + 内核版本匹配（6.6 不匹配） |
-| 相机连拍/无影抓拍 `id=90 burstcapture` | **是**：`hmbird state=true` | `/system_ext/etc/sys_hummingbird_scene_config.xml`：`fps=30 phr=50,100 freq_policy=1,0 busy_pct=100` |
+| 相机连拍/无影抓拍 `id=90 burstcapture` | **是**：`hmbird state=true` | `/system_ext/etc/sys_hummingbird_scene_config.xml`：`fps=30 phr=50,100 freq_policy=1,0 busy_pct=100`；注释明确写“无影抓拍（照片模式连拍，HAL description=burstcapture）”，不是“迅驰闪拍” |
 | 相机 4K60 录像 `id=50 video_4k60` | **否**：`hmbird state=false`，只下发 CPU/MTL/频率参数 | 同一 XML：`bpf=1` 但 `hmbird state=false fps=60 phr=1,80,100` |
 | camera 线程级提频/隔离 | 取决于 manager 是否起 | Camera HAL `libcsextimpl.so` 的 `CamHmbird` 写 `/proc/sys/hmbird_Camera/cam_thread_set_params`；本仓库模块没有这个入口 |
 | 小窗 / 后台相机 / 悬浮窗 | 取决于 manager 是否起 | system_server `HmBirdWinManager`（`FLAG_HMBIRD_WIN`、`HmbirdWinInfoManager`），`oplus-framework.jar` / `oplus-services.jar` |
@@ -237,8 +237,8 @@ libbpf 又报了别的 struct_ops 成员缺失（按同样方法看 run.log）�
 5. **验收**：`/proc/sys/hmbird/common/hmbird_manager_register` 不再是 `none`
    （内核打印的是 `comm`，只有 15 字节，实际形如 `oplusHmbirdBpfM <pid>`，
    不要 grep 完整进程名）；`scaling_governor=hmbird`；
-   `/proc/oplus_hmbird/manager_info` 有记录；进相机 4K60/连拍看
-   `/proc/oplus_hmbird/scene_stat` 与 `policyN/hmbird/soft_freq_*`。
+   `/proc/oplus_hmbird/manager_info` 有记录；进相机 burstcapture（90，非 4K60）
+   或游戏场景看 `/proc/oplus_hmbird/scene_stat` 与 `policyN/hmbird/soft_freq_*`。
 6. **再升级**：17.0（15 个 kfunc + 5 个 sysctl + APEX 依赖），在 v2 真机跑通后再说。
 
 ### 5.1 v2 kfunc 的实现与降级项
@@ -397,6 +397,49 @@ hmbird（风驰）不是“开机就一直按 hmbird 调频”的常驻 governor
   看 `/proc/oplus_hmbird/scene_stat`、`persist.sys.oplus.hmbird.bpf.scene.attached`、
   `scx_enabled`、`scaling_governor` 是否变化。只读脚本已把“已挂载未触发”和
   “场景已触发”分开输出。
+
+### 5.6 相机场景离线取证：迅驰闪拍/连拍为什么没有 scene（2026-12-10）
+
+真机没有“无影抓拍”，只有“迅驰闪拍”；4K60、普通连拍、迅驰闪拍实测
+`scene.attached=none`、manager_info 0 行、`scx_enabled=0`、governor 仍 walt。
+离线拆 realme 17 整包（`tmp/ota/rmx17`）与真机拉回的
+`oplus-services.jar`、`libcsextimpl.so`、OplusCamera.apk 后，链路如下：
+
+1. **XML 场景**：`/system_ext/etc/sys_hummingbird_scene_config.xml` 只有
+   `id=50 description=video_4k60`（hmbird state=false）与
+   `id=90 description=burstcapture`（state=true）。真实 XML 注释把 90 写成
+   “无影抓拍（照片模式连拍，HAL description=burstcapture）”，并未出现
+   “迅驰闪拍”；全包也找不到 `迅驰`/`xunchi`/`burstcapture` 的相机 HAL 映射表。
+2. **消费端**：system_server `HmbirdSceneRecogManager.handleCameraScene`
+   从 Bundle 取 `sceneId`，调 `HmbirdSceneMgr.getHmbirdSceneByDescription(sceneId)`
+   做**精确** description 匹配；未知 description 只印
+   `handleCameraScene failed, unknown sceneId=`，不会 attach。入口
+   `notifyCameraHmbirdStatusChanged(begin, reason)` 由 `OplusUserAwareManager`
+   的 osense event 9/type 3 调用，`parseCameraSceneIdFromReason` 只认 reason
+   JSON 里的 `sceneId`。
+3. **生产端**：OplusCamera 的 `OplusCameraSceneCollector` 只通过
+   `OsenseResEventClient.requestSceneAction()` 发 `SCENE_CAMERA_REQUEST`，
+   `scene` 字段是 `CameraPhoto` / `CameraVideo` / `CameraZoom`（见
+   `pn/g.java` 的 Bundle 构造）；这是 `CameraRequestScene` 的内存/HANS 策略，
+   不是 hmbird 的 scene。realme 的 `oplus-services.jar` 里
+   `notifyCameraHmbirdStatusChanged` 只有定义和 osense 分发，**没有**
+   `video_4k60`/`burstcapture` 的生产者；`libcsextimpl.so` 的 `CamHmbird`
+   只写 `/proc/sys/hmbird_Camera/cam_thread_set_params`，而这个 proc 节点
+   本仓库模块没有实现（相机 App 初始化时直接
+   `hmbird task params node not found`，HmBirdExecutor 被禁用）。
+4. **结论**：这不是 XML 少映射，也不是“再补一个 scene 90”能解决的；
+   realme 相机侧没有把 `sceneId=burstcapture`（或等价 description）送到
+   `HmbirdSceneRecogManager`。`CameraPhoto`/`CameraVideo` 与 XML 的
+   `video_4k60`/`burstcapture` 之间没有找到转换层；“迅驰闪拍”更没有对应条目。
+   要接通，必须在 vendor CameraService/HAL 或 system_server 侧加桥接，纯内核
+   仓库改 XML/补 sysctl 都无法让相机场景进入 manager。此项需真机重新验证。
+5. **multimedia -13 是否硬阻断**：现有运行期证据只到
+   `hmbird_II load_ret=1`、`CameraScene load_ret=1`、`multimedia load_ret=-6`、
+   `scx_enabled=0`、无 scene；manager 仍注册、未报“BPF manager disabled”。
+   因此只能确认 `multimedia` 自身 skeleton 失败，**不能离线证明**它会阻断
+   hmbird_II 的 attach；更直接的 attach 缺失原因是没有任何有效 scene。
+   要区分，需要先让一个有效 scene（burstcapture 或游戏/云控）进来再看
+   `scx_enabled`；若届时仍为 0，再回到 multimedia/attach 顺序排查。
 
 ## 6. 现有 FLASH.md 验证项的边界
 
