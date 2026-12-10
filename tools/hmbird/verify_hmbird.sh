@@ -191,8 +191,15 @@ elif [ -n "$MPID" ] && [ "$MPID" != "0" ]; then
 else
 	warn "内核没有 manager pid"
 fi
-if ps -A -o NAME 2>/dev/null | grep -qx 'oplusHmbirdBpfManager'; then
-	pass "oplusHmbirdBpfManager 进程在跑"
+RUNNING=0
+for c in /proc/[0-9]*/cmdline; do
+	cmd=$(tr '\000' ' ' <"$c" 2>/dev/null)
+	case "$cmd" in
+	*oplusHmbirdBpfManager*) RUNNING=1; break ;;
+	esac
+done
+if [ "$RUNNING" = "1" ]; then
+	pass "oplusHmbirdBpfManager 进程在跑（按 cmdline 匹配，comm 只有 15 字节）"
 else
 	fail "oplusHmbirdBpfManager 进程不在"
 fi
