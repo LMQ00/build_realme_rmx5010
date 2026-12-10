@@ -386,8 +386,12 @@ hmbird（风驰）不是“开机就一直按 hmbird 调频”的常驻 governor
   当前 XML 里没有可复现的“游戏→hmbird”条目。
 - 所以“是否需要伪造云控”目前没有代码证据：能把 `sys_hummingbird_scene_config.xml`
   下发成带游戏 scene 的版本才可能让游戏触发 hmbird；这份云控是否按
-  `ro.product.model`/SoC（GT7P 是 SM8750，一加15 也是 SM8850/SM8750 代）区分、
-  是否包含 GT7P 的机型白名单，未知，不能把“伪造云控”写进已经验证的步骤。
+  `ro.product.model`/SoC 区分、是否包含 GT7P 的机型白名单，未知。
+  一加15 16.0 的原厂 rc（`oplusHmbirdBpfManager.rc:17`）明确只在
+  `ro.vendor.qti.soc_model=SM8850` 时给 CameraScene 的 soft_freq_min 做 chmod；
+  真机 GT7P 的 `ro.vendor.qti.soc_model` 是 `SM8750`。两者同代但 SoC 字符串不同，
+  云控/rc 按 SoC 区分时 GT7P 不会命中；抄一加15 的 scene XML 不能替代这个门，
+  我们模块的 run.sh 已经自己 chmod 以绕过 rc。
 - 可复现的最小场景验证：进相机 burstcapture（当前 XML 里唯一 hmbird state=true
   的 scene），或在已安装游戏（`sys_game_manager_config.json` 列表）里进入游戏，
   看 `/proc/oplus_hmbird/scene_stat`、`persist.sys.oplus.hmbird.bpf.scene.attached`、
