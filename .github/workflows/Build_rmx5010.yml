@@ -957,8 +957,11 @@ jobs:
           fi
           grep -x "CONFIG_OPLUS_BSP_SCHED_EXT=y" out/.config
           # libhmbird_v2 的 struct_ops 带 cgroup_init；确认它进了内核 BTF。
-          if ! pahole -F btf -C sched_ext_ops out/vmlinux 2>/dev/null | grep -q "cgroup_init"; then
-            echo "::error::vmlinux BTF 的 struct sched_ext_ops 缺少 cgroup_init（EXT_GROUP_SCHED 没开全？）"
+          # 注意不能直接 grep 全量 BTF（有同名全局函数），限定在 struct 内。
+          BTF_OPS=$(pahole -F btf out/vmlinux 2>/dev/null |             awk '/^struct sched_ext_ops \{/{f=1} f{print} f&&/^};/{exit}')
+          if ! printf '%s\n' "$BTF_OPS" | grep -q "cgroup_init"; then
+            echo "::error::vmlinux BTF 的 struct sched_ext_ops 缺少 cgroup_init"
+            printf '%s\n' "$BTF_OPS" | head -30
             exit 1
           fi
           # 让 stock vendor_boot 的首阶段 KO 能过 check_version()；缺了这两项，
