@@ -8,18 +8,62 @@
 python3 tools/flash/build_flash_kit.py \
   --stock-dtbo  /path/dtbo.img \
   --ak3         /path/AK3_<ksuver>_realme_GT7pro_BakaSU.zip \
-  --hmbird-userspace /path/hmbird_userspace_ksu-6.6.118.zip \
+  --hmbird-userspace /path/hmbird_userspace_ksu-6.6.118-17.zip \
   --lz4-ksu     /path/lz4kds-ksu-6.6.118.zip \
-  --out         ./out/flash-kit
+  --out         ./out/rmx5010-hmbird-kit
 ```
 
 要求：
 
 - AK3 必须由本分支 `enable_hmbird_ext=true` 构建，且包内含
-  `hmbird_builtin.txt`（内容 `hmbird_builtin=CONFIG_OPLUS_BSP_SCHED_EXT=y`）；
+  `hmbird_builtin.txt`（`hmbird_builtin=CONFIG_OPLUS_BSP_SCHED_EXT=y`）；
   工具会拒绝旧的 `=m` AK3。
 - `dtbo.img` 用设备当前 ROM 的原厂镜像；工具输出整分区 25,165,824 字节并保留
   `0x703000` 的 AVB0 尾部、更新 AVB 尺寸/摘要。
 - hmbird_II 已编进内核，清单里不再有独立 hmbird_II 模块；只需用户态
-  `hmbird_userspace_ksu-*.zip`。
+  `hmbird_userspace_ksu-*.zip`。17.0 模块用 `-17.zip`，16.0 模块保持原文件名。
 - 生成的 `FLASH.md` 会带本次产物的 sha256 与逐分区步骤；以生成版为准。
+
+## 17.0 manager 与 16.0 回退
+
+这一版把用户态从一加15 **16.0** 的 `libhmbird_v1/v2.so` 切到 **17.0** 的
+`libhmbirdm.so`。原因是 16.0 插件在 RMX5010 上收到场景会确定性 SIGSEGV
+（`HmbirdSceneProcessor::processSceneEnter+352`），而 17.0 插件与 17.0
+HAL/XML 同代。内核侧相应补了 17.0 需要的节点、kfunc 和 tracepoint，
+见 `patch/sched_ext/RUNTIME.md` 的 5.10。
+
+构建两个版本的模块（需要先从对应 OTA 解出文件）：
+
+```bash
+# 17.0（推荐）
+python3 tools/hmbird/build_userspace_module.py \
+  --manager17    /path/plk110-17.0/se/bin/oplusHmbirdBpfManager \
+  --lib-hmbirdm  /path/plk110-17.0/apex_hm/libhmbirdm.so \
+  --out          out/hmbird-userspace-17
+
+# 16.0（回退用，保留旧 zip 即可）
+python3 tools/hmbird/build_userspace_module.py \
+  --manager /path/plk110-16.0/se/bin/oplusHmbirdBpfManager \
+  --lib-v1  /path/plk110-16.0/se/lib64/libhmbird_v1.so \
+  --lib-v2  /path/plk110-16.0/se/lib64/libhmbird_v2.so \
+  --out     out/hmbird-userspace-16
+```
+
+两个模块的 id 都是 `hmbird_userspace`；在 KernelSU 管理器里安装另一个 zip
+即完成切换（会覆盖模块目录）。从 17.0 回 16.0 时，16.0 的
+`post-fs-data.sh` 会重新钉 `force_version(_num)`；从 16.0 升 17.0 时，17.0 会把
+它们清成 false/0，17.0 不读这两个属性。
+
+17.0 stub 只认 `/apex/vendor.oplus.hmbird/lib64/libhmbirdm.so` 与
+`/system_ext/lib64/libhmbirdm.so`，realme 的 `/system_ext` 只读且没有该库；
+模块打包时把第二条路径等长改成 `/data/adb/hm/libhmbirdm.so`，
+`run.sh` 启动前复制插件到那里。这是模块本地副本，不改 vendor 分区。
+
+验证时先看 `/data/adb/modules/hmbird_userspace/run.log` 最后一次 start：
+
+- `0.2-r0` / `17.0 libhmbirdm.so` 开头 = 装的是 17.0 模块；
+- `failed to find kernel BTF type ID of 'hmbird_uclamp_ctrl_update'` 等 =
+  内核缺 17.0 tracepoint；
+- `not found in kernel or module BTFs` / `unknown kfunc` = 缺 17.0 kfunc；
+- `load_ret=1`（`/proc/oplus_hmbird/scene_stat`）与 `scx_enabled=1` 才是
+  BPF 调度器加载/挂载成功；只看到 manager 注册不算生效。

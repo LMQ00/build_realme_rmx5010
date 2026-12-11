@@ -193,6 +193,8 @@ if [ "$GOV" = "hmbird" ]; then
 	info "（hmbird 的调频只由 BPF 调度器的 hb_bpf_cpuperf_set 驱动；见下面“用户态调度器”）"
 fi
 
+MISSING_17KF=""
+MISSING_17NODE=""
 section "用户态调度器（oplusHmbirdBpfManager + libhmbirdm）"
 if [ -x /system_ext/bin/oplusHmbirdBpfManager ]; then
 	pass "manager 可执行文件在位"
@@ -209,16 +211,51 @@ fi
 MODROOT=/data/adb/modules/hmbird_userspace
 LIB_V1=""
 LIB_V2=""
+LIB_HM=""
 for d in /system_ext/lib64 /vendor/lib64 /apex/vendor.oplus.hmbird/lib64 "$MODROOT/lib"; do
 	[ -f "$d/libhmbird_v1.so" ] && LIB_V1="$d/libhmbird_v1.so"
 	[ -f "$d/libhmbird_v2.so" ] && LIB_V2="$d/libhmbird_v2.so"
+	[ -f "$d/libhmbirdm.so" ] && LIB_HM="$d/libhmbirdm.so"
 done
 LIB_SRC=""
-if [ -n "$LIB_V1" ] && [ -n "$LIB_V2" ]; then
-	LIB_SRC="v1=$LIB_V1 v2=$LIB_V2"
-	pass "v1/v2 插件库都在位（manager 的 DT_NEEDED 两个都要）"
+if [ -n "$LIB_HM" ]; then
+	# 17.0: stub + libhmbirdm（APEX 插件）；16.0 的 v1/v2 不需要。
+	LIB_SRC="17.0 libhmbirdm=$LIB_HM"
+	pass "17.0 插件库 libhmbirdm.so 在位（$LIB_HM）"
+	for s in hb_bpf_cfg_camera_sub_scene hb_bpf_cfg_uclamp_ctrl_get \
+		 hb_bpf_consume_wake_boost hb_bpf_disallow_run_rq hb_bpf_get_allow_mask \
+		 hb_bpf_get_hmbird_feature_param hb_bpf_sched_prop_update_masked; do
+		grep -qw "$s" /proc/kallsyms 2>/dev/null || MISSING_17KF="$MISSING_17KF $s"
+	done
+	if [ -n "${MISSING_17KF:-}" ]; then
+		fail "17.0 kfunc 缺失：$MISSING_17KF（内核还是 16.0 的 AK3？）"
+	else
+		pass "17.0 的 7 个 hb_bpf_* kfunc 已在 kallsyms"
+	fi
+	for f in /proc/sys/hmbird_II/uclamp_ctrl \
+		 /proc/sys/hmbird_Camera/camera_sub_scene \
+		 /proc/sys/hmbird_Camera/kswapd0_boost \
+		 /proc/oplus_hmbird/params_backup; do
+		[ -e "$f" ] || MISSING_17NODE="$MISSING_17NODE $f"
+	done
+	if [ -n "${MISSING_17NODE:-}" ]; then
+		fail "17.0 节点缺失：$MISSING_17NODE"
+	else
+		pass "17.0 的 4 个新节点都在位（uclamp_ctrl/camera_sub_scene/kswapd0_boost/params_backup）"
+	fi
+	STUB_HM="$MODROOT/bin/oplusHmbirdBpfManager"
+	if [ -f "$STUB_HM" ]; then
+		if grep -aq "/data/adb/hm/libhmbirdm.so" "$STUB_HM"; then
+			pass "17.0 manager stub 已把插件路径改到 /data/adb/hm/libhmbirdm.so"
+		else
+			fail "17.0 manager stub 还是 /system_ext 固定路径：模块没按 17.0 打包"
+		fi
+	fi
+elif [ -n "$LIB_V1" ] && [ -n "$LIB_V2" ]; then
+	LIB_SRC="16.0 v1=$LIB_V1 v2=$LIB_V2"
+	pass "16.0 v1/v2 插件库都在位（manager 的 DT_NEEDED 两个都要）"
 else
-	fail "插件库不全：v1=${LIB_V1:-缺} v2=${LIB_V2:-缺}"
+	fail "插件库不全：17.0 libhmbirdm=${LIB_HM:-缺} 16.0 v1=${LIB_V1:-缺} v2=${LIB_V2:-缺}"
 fi
 if [ -x "$MODROOT/bin/oplusHmbirdBpfManager" ]; then
 	pass "KSU 模块 manager 在位"

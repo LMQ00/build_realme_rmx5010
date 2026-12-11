@@ -7,7 +7,7 @@
 |---|---|---|
 | `--stock-dtbo` | 设备当前/OTA 的 `dtbo.img` | 用 `tools/dtbo/patch_hmbird_dtbo.py` 注入 `HMBIRD_OGKI` + `HMBIRD_EXT` |
 | `--ak3` | CI `AK3_<ksuver>_realme_GT7pro_BakaSU` artifact 里的 AK3 zip | `enable_hmbird_ext=true` 构建的内核 |
-| `--hmbird-userspace` | `tools/hmbird/build_userspace_module.py` 打出的 `hmbird_userspace_ksu-6.6.118.zip` | manager + libhmbird_v1/v2，不装它 hmbird 不会真正生效 |
+| `--hmbird-userspace` | `tools/hmbird/build_userspace_module.py` 打出的 `hmbird_userspace_ksu-6.6.118[-17].zip` | manager + 插件库；16.0 是 libhmbird_v1/v2，17.0 是 libhmbirdm，不装它 hmbird 不会真正生效 |
 | `--lz4-ksu`（可选） | `LZ4KDS_module_realme_GT7pro` artifact 里的 `lz4kds-ksu-6.6.118.zip` | 基线同款 LZ4KDS 模块 |
 
 注意 GitHub artifact 外面还有一层 zip：`LZ4KDS_module_realme_GT7pro.zip`
@@ -36,7 +36,7 @@ python3 tools/flash/build_flash_kit.py \
 out/flash-kit/
 ├── dtbo_hmbird_ext.img
 ├── AK3_<ksuver>_realme_GT7pro_BakaSU.zip
-├── hmbird_userspace_ksu-6.6.118.zip  # 传了 --hmbird-userspace 才有
+├── hmbird_userspace_ksu-6.6.118-17.zip  # 17.0 模块（或 16.0 的 ...-6.6.118.zip）
 ├── lz4kds-ksu-6.6.118.zip          # 传了 --lz4-ksu 才有
 ├── FLASH.md                        # 逐分区、逐步骤的刷写清单与验证命令
 └── sha256sums.txt
@@ -50,6 +50,7 @@ out/flash-kit/
 2. `fastboot flash dtbo dtbo_hmbird_ext.img`。
 3. 用 BakaSU/KernelSU 管理器刷 AK3 内核包，重启。
 4. 开机确认内核与 DT 节点，再安装 LZ4KDS（可选）和 hmbird 用户态模块，重启。
+   17.0 与 16.0 用户态模块同一个 id，装另一个 zip 即完成版本切换/回退。
 5. 用 `FLASH.md` 第 5 节的命令确认 `config_type=HMBIRD_EXT`、
   `/proc/sys/hmbird_II` 存在（内置 hmbird_II）、
    `scaling_governor=hmbird`。

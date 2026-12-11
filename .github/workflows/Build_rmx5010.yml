@@ -944,7 +944,11 @@ jobs:
           # libbpf 解析 extern 时会报 not found in kernel or module BTFs。
           for s in hmbird_prepare_and_check hb_bpf_cfg_coefficient_get \
                    hb_bpf_task_prio_type hb_bpf_cfg_busy_pct_get \
-                   hb_bpf_boost_soft_min_freq; do
+                   hb_bpf_boost_soft_min_freq \
+                   hb_bpf_cfg_camera_sub_scene hb_bpf_cfg_uclamp_ctrl_get \
+                   hb_bpf_consume_wake_boost hb_bpf_disallow_run_rq \
+                   hb_bpf_get_allow_mask hb_bpf_get_hmbird_feature_param \
+                   hb_bpf_sched_prop_update_masked; do
             if ! grep -q " $s$" out/System.map; then
               echo "::error::System.map 缺少内置 hmbird_II 符号 $s（CONFIG_OPLUS_BSP_SCHED_EXT 不是 y？）"
               exit 1
@@ -968,7 +972,10 @@ jobs:
           # hb_sched_switch 三个 tracepoint 缺一个，hmbird_II skeleton 就 -22。
           # pahole -F btf 的 C 输出去掉了未引用的 typedef，看不到 btf_trace_*；
           # 直接查 vmlinux 的 BTF 字符串表（tracepoint 会让该 typedef 进 BTF）。
-          for tp in hmbird_feature_update hmbird_busy_pct_update hb_sched_switch; do
+          for tp in hmbird_feature_update hmbird_busy_pct_update hb_sched_switch \
+                    hmbird_uclamp_ctrl_update hmbird_feature_params_update \
+                    hmbird_update_camera_sub_scene hmbird_config_cam_task_effect \
+                    hmbird_dispatch_enqueue_locked hmbird_task_can_run_on_rq; do
             if ! grep -a -q "btf_trace_$tp" out/vmlinux; then
               echo "::error::vmlinux BTF 缺少 tracepoint $tp（v2 插件 tp_btf 无法 attach）"
               exit 1

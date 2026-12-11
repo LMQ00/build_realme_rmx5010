@@ -37,6 +37,14 @@ class BuilderTests(unittest.TestCase):
         self.lib_v2 = self.root / "libhmbird_v2.so"
         self.lib_v2.write_bytes(fake_elf([b"hmbird_plugin_main", b"libhmbird_v2.so"]))
         self.out = self.root / "out"
+        self.manager17 = self.root / "oplusHmbirdBpfManager17"
+        self.manager17.write_bytes(fake_elf([
+            b"hmbird_plugin_main",
+            b"/system_ext/lib64/libhmbirdm.so"]))
+        self.lib_hmbirdm = self.root / "libhmbirdm.so"
+        self.lib_hmbirdm.write_bytes(fake_elf([
+            b"hmbird_plugin_main", b"libhmbirdm.so"]) +
+            b"\x7fELF" * 3 + b"fake bpf objects")
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -45,6 +53,12 @@ class BuilderTests(unittest.TestCase):
         argv = ["--manager", str(self.manager),
                 "--lib-v1", str(self.lib_v1),
                 "--lib-v2", str(self.lib_v2),
+                "--out", str(self.out), *extra]
+        return mod.main(argv)
+
+    def run_builder17(self, *extra):
+        argv = ["--manager17", str(self.manager17),
+                "--lib-hmbirdm", str(self.lib_hmbirdm),
                 "--out", str(self.out), *extra]
         return mod.main(argv)
 
@@ -82,6 +96,50 @@ class BuilderTests(unittest.TestCase):
             self.assertIn("lib/libhmbird_v1.so", names)
             self.assertIn("lib/libhmbird_v2.so", names)
             self.assertIn("force_version_num 1", z.read("post-fs-data.sh").decode())
+
+    def test_17_module_layout(self):
+        self.run_builder17()
+        zpath = self.out / "hmbird_userspace_ksu-6.6.118-17.zip"
+        self.assertTrue(zpath.is_file())
+        with zipfile.ZipFile(zpath) as z:
+            names = set(z.namelist())
+            self.assertIn("bin/oplusHmbirdBpfManager", names)
+            self.assertIn("lib/libhmbirdm.so", names)
+            self.assertNotIn("lib/libhmbird_v2.so", names)
+            stub = z.read("bin/oplusHmbirdBpfManager")
+            self.assertIn(b"/data/adb/hm/libhmbirdm.so\x00", stub)
+            self.assertNotIn(b"/system_ext/lib64/libhmbirdm.so", stub)
+            prop = z.read("module.prop").decode()
+            self.assertIn("id=hmbird_userspace", prop)
+            self.assertIn("17.0", prop)
+            custom = z.read("customize.sh").decode()
+            for sym in ("hb_bpf_cfg_camera_sub_scene",
+                        "hb_bpf_get_allow_mask",
+                        "hb_bpf_sched_prop_update_masked"):
+                self.assertIn(sym, custom)
+            for node in ("/proc/sys/hmbird_II/uclamp_ctrl",
+                         "/proc/sys/hmbird_Camera/camera_sub_scene",
+                         "/proc/sys/hmbird_Camera/kswapd0_boost",
+                         "/proc/oplus_hmbird/params_backup"):
+                self.assertIn(node, custom)
+            post = z.read("post-fs-data.sh").decode()
+            self.assertIn("manager.enable", post)
+            self.assertIn("manager.start.time.count 1", post)
+            self.assertIn("/data/adb/hm/libhmbirdm.so", post)
+            run = z.read("run.sh").decode()
+            self.assertIn("17.0 libhmbirdm.so", run)
+            self.assertIn("/data/adb/hm/libhmbirdm.so", run)
+
+    def test_17_rejects_stub_without_fixed_path(self):
+        self.manager17.write_bytes(fake_elf([b"hmbird_plugin_main"]))
+        with self.assertRaises(SystemExit):
+            self.run_builder17()
+
+    def test_17_rejects_lib_without_bpf_objects(self):
+        self.lib_hmbirdm.write_bytes(fake_elf([
+            b"hmbird_plugin_main", b"libhmbirdm.so"]))
+        with self.assertRaises(SystemExit):
+            self.run_builder17()
 
     def test_rejects_wrong_soname(self):
         self.lib_v2.write_bytes(fake_elf([b"hmbird_plugin_main", b"libhmbird_v1.so"]))

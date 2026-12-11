@@ -18,6 +18,7 @@ enum {
 extern raw_spinlock_t pipeline_lock;
 extern pipeline_status_t g_pipeline[];
 extern int boost_enable;
+extern unsigned int hb_camera_sub_scene;
 
 unsigned long check_pipeline_delayed_locked(void);
 int hmbird_CameraScene_sysctl_init(void);

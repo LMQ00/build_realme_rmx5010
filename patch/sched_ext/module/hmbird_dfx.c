@@ -22,6 +22,7 @@
 #include <linux/seq_file.h>
 #include <linux/signal.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/timer.h>
 #include <linux/types.h>
 #include <linux/timekeeping.h>
@@ -985,6 +986,48 @@ static const struct proc_ops gpa_pid_fops = {
 	.proc_write = gpa_pid_write,
 };
 
+/*
+ * 17.0 libhmbirdm 的 HmbirdParamsBackup 把 governor/调频参数以
+ * "key=value;key=value" 文本存到 /proc/oplus_hmbird/params_backup，退出/重启
+ * 后读回恢复。这里只提供持久化文本槽，不做语义解析。
+ */
+static char params_backup_buf[PARAMS_BACKUP_MAX_LEN];
+static DEFINE_MUTEX(params_backup_lock);
+
+static ssize_t params_backup_read(struct file *file, char __user *ubuf,
+				  size_t count, loff_t *ppos)
+{
+	ssize_t ret;
+	size_t len;
+
+	mutex_lock(&params_backup_lock);
+	len = strnlen(params_backup_buf, sizeof(params_backup_buf));
+	ret = simple_read_from_buffer(ubuf, count, ppos, params_backup_buf, len);
+	mutex_unlock(&params_backup_lock);
+	return ret;
+}
+
+static ssize_t params_backup_write(struct file *file, const char __user *ubuf,
+				   size_t count, loff_t *ppos)
+{
+	if (!count || count >= sizeof(params_backup_buf) || *ppos != 0)
+		return -EINVAL;
+
+	mutex_lock(&params_backup_lock);
+	if (copy_from_user(params_backup_buf, ubuf, count)) {
+		mutex_unlock(&params_backup_lock);
+		return -EFAULT;
+	}
+	params_backup_buf[count] = '\0';
+	mutex_unlock(&params_backup_lock);
+	return count;
+}
+
+static const struct proc_ops params_backup_fops = {
+	.proc_read  = params_backup_read,
+	.proc_write = params_backup_write,
+};
+
 static int summary_show(struct seq_file *m, void *v)
 {
 	int ret = 0;
@@ -1102,8 +1145,18 @@ static int create_stats_procs(void) {
 		goto err_gpa_pid;
 	}
 
+	p = proc_create(PARAMS_BACKUP_PROC, S_IRUGO | S_IWUGO,
+			d_oplus_hmbird, &params_backup_fops);
+	if (p == NULL) {
+		hmbird_pr_debug("failed to proc_create %s\n", PARAMS_BACKUP_PROC);
+		goto err_params_backup;
+	}
+
 	return 0;
 
+err_params_backup:
+	hmbird_pr_debug("doing remove_proc_entry %s\n", GPA_PID_PROC);
+	remove_proc_entry(GPA_PID_PROC, d_oplus_hmbird);
 err_gpa_pid:
 	hmbird_pr_debug("doing remove_proc_entry %s\n", MANAGER_PID_PROC);
 	remove_proc_entry(MANAGER_PID_PROC, d_oplus_hmbird);
@@ -1137,6 +1190,9 @@ err:
 
 static void remove_stats_procs(void)
 {
+	hmbird_pr_debug("doing remove_proc_entry %s\n", PARAMS_BACKUP_PROC);
+	remove_proc_entry(PARAMS_BACKUP_PROC, d_oplus_hmbird);
+
 	hmbird_pr_debug("doing remove_proc_entry %s\n", GPA_PID_PROC);
 	remove_proc_entry(GPA_PID_PROC, d_oplus_hmbird);
 

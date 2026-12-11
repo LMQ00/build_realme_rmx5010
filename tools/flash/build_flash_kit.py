@@ -87,11 +87,21 @@ def inspect_userspace_ksu(path):
     prop = z.read("module.prop").decode("utf-8", "replace")
     if "id=hmbird_userspace" not in prop:
         die("%s 的 module.prop id 不是 hmbird_userspace" % path)
-    for name in ("bin/oplusHmbirdBpfManager",
-                 "lib/libhmbird_v1.so", "lib/libhmbird_v2.so"):
-        if name not in names:
-            die("%s 缺少 %s（manager 的 DT_NEEDED 同时要 v1/v2）" % (path, name))
-    return {"path": str(path), "sha256": sha256(path), "bytes": path.stat().st_size}
+    if "bin/oplusHmbirdBpfManager" not in names:
+        die("%s 缺少 bin/oplusHmbirdBpfManager" % path)
+    if "lib/libhmbirdm.so" in names:
+        # 17.0：stub 的 /system_ext 回退路径已被改成 /data/adb/hm。
+        stub = z.read("bin/oplusHmbirdBpfManager")
+        if b"/data/adb/hm/libhmbirdm.so\x00" not in stub:
+            die("%s 的 17.0 manager stub 没改成 /data/adb/hm/libhmbirdm.so" % path)
+        variant = "17.0"
+    else:
+        for name in ("lib/libhmbird_v1.so", "lib/libhmbird_v2.so"):
+            if name not in names:
+                die("%s 缺少 %s（16.0 manager 的 DT_NEEDED 同时要 v1/v2）" % (path, name))
+        variant = "16.0"
+    return {"path": str(path), "sha256": sha256(path),
+            "bytes": path.stat().st_size, "variant": variant}
 
 
 def inspect_lz4_ksu(path):
@@ -252,19 +262,21 @@ def render_manifest(ctx):
                           % (t["entry"], n.get("version_type", "缺失"),
                              n.get("config_type", "缺失")))
     nodes = "\n".join(node_lines)
-    userspace_row = ("| 风驰用户态 | `%s` | manager + `libhmbird_v1/v2.so`，"
-                     "boot_completed 起 manager；不写分区 |" % userspace_name) if userspace_name else ""
+    userspace_variant = ctx["userspace"].get("variant", "16.0") if ctx.get("userspace") else ""
+    userspace_row = ("| 风驰用户态 | `%s` | %s manager + 插件库，"
+                     "boot_completed 起 manager；不写分区 |"
+                     % (userspace_name, userspace_variant)) if userspace_name else ""
     userspace_line = ("userspace %s  %s" % (ctx["userspace"]["sha256"], userspace_name)
                       if userspace_name else "userspace 未纳入")
-    userspace_step = """### 第 3 步：风驰用户态（manager + libhmbird_v1/v2）
+    userspace_step = """### 第 3 步：风驰用户态（%s manager + 插件库）
 
 ```bash
 adb push %s /sdcard/
 ```
 
-在 BakaSU/KernelSU 管理器里安装，重启。它把 `oplusHmbirdBpfManager` 与
-`libhmbird_v1.so`/`libhmbird_v2.so` 放到 `/data/adb/modules/hmbird_userspace/`，
-由模块自己的 initrc 在 `sys.boot_completed=1` 启动 manager。
+在 BakaSU/KernelSU 管理器里安装，重启。模块把 `oplusHmbirdBpfManager` 与插件库
+放到 `/data/adb/modules/hmbird_userspace/`，由模块自己的 initrc 在
+`sys.boot_completed=1` 启动 manager。%s
 
 ```bash
 adb shell 'su -c "tail -n 60 /data/adb/modules/hmbird_userspace/run.log"'
@@ -275,7 +287,15 @@ adb shell 'su -c "cat /proc/sys/hmbird/common/hmbird_manager_register"'
 adb shell 'su -c "cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor"'
 # 期望 hmbird
 ```
-""" % userspace_name if userspace_name else "### 第 3 步：风驰用户态（未纳入本 kit）\n\n本 kit 没带 hmbird_userspace 模块，manager 不会启动。\n"
+""" % (
+        userspace_variant if userspace_name else "（未纳入）",
+        userspace_name,
+        "17.0 manager 的插件路径已改到 `/data/adb/hm/libhmbirdm.so`（stub 只认 APEX/"
+        "system_ext 固定路径，realme 的 /system_ext 只读；这是打包期等长字符串替换，"
+        "不改 vendor 分区）。" if userspace_variant == "17.0" else
+        "16.0 模块同时装 `libhmbird_v1.so`/`libhmbird_v2.so`，由 "
+        "`persist.sys.oplus.hmbird.force_version_num` 选择。",
+    ) if userspace_name else "### 第 3 步：风驰用户态（未纳入本 kit）\n\n本 kit 没带 hmbird_userspace 模块，manager 不会启动。\n"
     return """# RMX5010（realme GT7 Pro）刷写清单
 
 本清单由 `tools/flash/build_flash_kit.py` 生成。文件只在电脑上组装，命令由你

@@ -22,6 +22,12 @@ extern unsigned int hb_hmbird_feat;
 extern unsigned int hb_qos_min_boost_khz;
 extern atomic_t __hb_ops_enabled;
 
+/* 17.0 插件（libhmbirdm.so）的 HmbirdProcConfig 会写
+ * /proc/sys/hmbird_II/uclamp_ctrl；BPF init 用 hb_bpf_cfg_uclamp_ctrl_get()
+ * 读它决定是否走 uclamp 提频路径。值就是 0/1。
+ */
+unsigned int hb_uclamp_ctrl;
+
 static int cfg_debug(struct ctl_table *table,
 				int write, void *buffer, size_t *lenp,
 				loff_t *ppos)
@@ -119,6 +125,39 @@ static int cfg_hmbird_busy_pct(struct ctl_table *table,
 	}
 	hb_busy_pct = val;
 	trace_hmbird_busy_pct_update(val);
+unlock:
+	mutex_unlock(&mutex);
+	return ret;
+}
+
+static int cfg_hmbird_uclamp_ctrl(struct ctl_table *table,
+				int write, void *buffer, size_t *lenp,
+				loff_t *ppos)
+{
+	int ret;
+	unsigned int val;
+	static DEFINE_MUTEX(mutex);
+
+	struct ctl_table tmp = {
+		.data	= &val,
+		.maxlen	= sizeof(val),
+		.mode	= table->mode,
+	};
+
+	mutex_lock(&mutex);
+
+	val = hb_uclamp_ctrl;
+	trace_hmbird_uclamp_ctrl_update(val);
+	ret = proc_dointvec(&tmp, write, buffer, lenp, ppos);
+	if (ret) {
+		HMBIRD_SYSCTL_WARN("get illegal hmbird uclamp_ctrl value\n");
+		goto unlock;
+	}
+	if (!write || (val == hb_uclamp_ctrl)) {
+		goto unlock;
+	}
+	hb_uclamp_ctrl = val;
+	trace_hmbird_uclamp_ctrl_update(val);
 unlock:
 	mutex_unlock(&mutex);
 	return ret;
@@ -799,6 +838,14 @@ struct ctl_table hmbird_table[] = {
 		.maxlen		= sizeof(unsigned int),
 		.mode		= 0644,
 		.proc_handler	= cfg_hmbird_feature,
+	},
+	{
+		/* 17.0 libhmbirdm 的 uclamp 开关；只给 BPF init 读，默认关。 */
+		.procname	= "uclamp_ctrl",
+		.data		= &hb_uclamp_ctrl,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= cfg_hmbird_uclamp_ctrl,
 	},
 	{
 		/* stock 17.0 的 scx_enabled 就是 __hb_ops_enabled（0/1），只读；

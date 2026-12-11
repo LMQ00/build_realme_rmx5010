@@ -116,6 +116,11 @@ Kbuild 以 `CONFIG_OPLUS_BSP_SCHED_EXT=y` 编进 vmlinux：
   `scaling_governor`）；
 - 控制面：`/proc/sys/hmbird_II/*`、`/proc/sys/hmbird_Camera`、CameraScene、
   critical task monitor、shadow tick、minidump/dfx；
+- 17.0 用户态补点（2026-12-11）：`/proc/sys/hmbird_II/uclamp_ctrl`、
+  `/proc/sys/hmbird_Camera/{camera_sub_scene,kswapd0_boost}`、
+  `/proc/oplus_hmbird/params_backup`、`policyN/hmbird/soft_freq_min_ua`，
+  以及 7 个 17.0 `hb_bpf_*` kfunc 与 6 个 tp_btf tracepoint；语义和降级项见
+  [RUNTIME.md](RUNTIME.md#510-17-0-managerlibhmbirdmso切换与内核补点2026-12-11)；
 - DT 判定：`/soc/oplus,hmbird/config_type` 的 `type` 必须为 `HMBIRD_EXT`。
 
 编译适配（都记在 `module/` 源码里）：

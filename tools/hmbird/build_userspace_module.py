@@ -1,20 +1,16 @@
 #!/usr/bin/env python3
-"""把一加 15 16.0 的 hmbird 用户态插件打成 KernelSU 模块。
+"""把一加 15 的 hmbird 用户态插件打成 KernelSU 模块。
 
-输入是已经解出来的两个文件（从 PLK110_16.0.10.502 的 system_ext 分区取）：
+支持两代插件，默认用 16.0（旧路径保持兼容）：
 
-  bin/oplusHmbirdBpfManager        18.7 KB，自带 v1/v2 双版本选择
-  lib64/libhmbird_v2.so            1.47 MB，默认；本仓库模块已补它多用的 8 个 kfunc
-  lib64/libhmbird_v1.so            1.08 MB，仅作退回 v1 时用
+  16.0: system_ext/bin/oplusHmbirdBpfManager + libhmbird_v1.so / libhmbird_v2.so
+  17.0: system_ext/bin/oplusHmbirdBpfManager + vendor.oplus.hmbird.apex 里的
+        libhmbirdm.so（新 manager 只认 APEX 或 /system_ext/lib64 固定路径）
 
-输出 hmbird_userspace_ksu-6.6.118.zip。模块不写分区，开机后由 KernelSU 的
-initrc 在 sys.boot_completed=1 起一个自定义服务：
-
-  - 服务 seclabel 用 u:r:ksu:s0。realme 策略里只有 opluscvt_socket，没有
-    oplusHmbirdBpfManager 域，直接 start 原厂 rc 的服务会被 init 拒绝；
-  - 二进制和 .so 放在模块目录，run.sh 用 LD_LIBRARY_PATH 指过去，避免往只读
-    /system_ext 里 bind mount 新文件；
-  - 服务声明原厂同款 socket，system_server/HIDL 侧的 attach 才连得上。
+17.0 的 manager stub 里写死 dlopen("/apex/vendor.oplus.hmbird/lib64/libhmbirdm.so")
+和 "/system_ext/lib64/libhmbirdm.so"。realme 的 /system_ext 是只读的，模块无法
+往里放文件，所以打包时把第二条路径等长改成 /data/adb/hm/libhmbirdm.so，run.sh
+启动前把插件复制到那里。只改字符串，不改代码/依赖。
 
 只写普通文件，不刷机、不启动手机上的任何进程。运行时是否真的能加载 BPF，
 还要真机验证；失败时看 /data/adb/modules/hmbird_userspace/run.log 和 dmesg。
@@ -22,6 +18,7 @@ initrc 在 sys.boot_completed=1 起一个自定义服务：
 import argparse
 import hashlib
 import pathlib
+import shutil
 import sys
 import zipfile
 
@@ -31,15 +28,19 @@ KSU_ID = "hmbird_userspace"
 PLUGIN_NAMES = {1: "libhmbird_v1.so", 2: "libhmbird_v2.so"}
 ALL_PLUGINS = ("libhmbird_v1.so", "libhmbird_v2.so")
 
+# 17.0 stub 的固定回退路径；替换成模块可写目录（长度不能超过原字符串）。
+MGR17_OLD_PATH = b"/system_ext/lib64/libhmbirdm.so\x00"
+MGR17_NEW_PATH = b"/data/adb/hm/libhmbirdm.so\x00"
+
 MODULE_PROP = """id=__ID__
-name=风驰 hmbird 用户态（一加15 16.0 插件 / RMX5010 6.6）
-version=0.1-r0
-versionCode=1
+name=风驰 hmbird 用户态（一加15 __VARIANT__ 插件 / RMX5010 6.6）
+version=__VERSION__
+versionCode=__VERSION_CODE__
 author=LMQ00
-description=一加15 16.0 的 oplusHmbirdBpfManager + libhmbird_v1/v2.so（强制 v__VERSION__）；开机后启动 manager，配合内核内置 hmbird_II 加载 BPF 调度器。需先刷带内置 hmbird_II 的 AK3 与 HMBIRD_EXT dtbo
+description=__DESCRIPTION__
 """
 
-CUSTOMIZE = """#!/system/bin/sh
+CUSTOMIZE_16 = """#!/system/bin/sh
 # 安装前检查：缺任何一项，模块即使装上也无法让 hmbird 生效。
 ui_print "- 风驰 hmbird 用户态（一加15 16.0 插件）"
 
@@ -58,10 +59,10 @@ done
 
 
 # v2 插件比 v1 多调这 8 个 kfunc；模块没补的话 BPF 调度器会在 verifier 阶段失败。
-for s in hb_bpf_boost_soft_min_freq hb_bpf_cfg_busy_pct_get hb_bpf_cfg_hmbird_feat_get \
-	 hb_bpf_get_topapp_boost_tbl hb_bpf_kick_cpu_if_idle hb_bpf_lpm_disallow_touch \
+for s in hb_bpf_boost_soft_min_freq hb_bpf_cfg_busy_pct_get hb_bpf_cfg_hmbird_feat_get \\
+	 hb_bpf_get_topapp_boost_tbl hb_bpf_kick_cpu_if_idle hb_bpf_lpm_disallow_touch \\
 	 hb_bpf_sched_hook_excuting hb_bpf_task_prio_type; do
-	grep -qw "$s" /proc/kallsyms 2>/dev/null || \
+	grep -qw "$s" /proc/kallsyms 2>/dev/null || \\
 		abort "内核缺少 v2 kfunc $s（内置 hmbird_II 没编进来），先刷新版 AK3"
 done
 [ -f "$MODPATH/bin/oplusHmbirdBpfManager" ] || abort "模块包缺少 manager"
@@ -90,7 +91,54 @@ ui_print "- 重启后由 initrc 在 boot_completed 启动 hmbird_userspace"
 ui_print "- 日志: /data/adb/modules/hmbird_userspace/run.log"
 """
 
-POST_FS_DATA = """#!/system/bin/sh
+CUSTOMIZE_17 = """#!/system/bin/sh
+# 17.0 libhmbirdm 的安装前检查。
+ui_print "- 风驰 hmbird 用户态（一加15 17.0 libhmbirdm.so）"
+
+CFG=/proc/device-tree/soc/oplus,hmbird/config_type/type
+[ -f "$CFG" ] && CONFIG_TYPE=$(tr -d '\\000' <"$CFG") || CONFIG_TYPE=""
+[ "$CONFIG_TYPE" = "HMBIRD_EXT" ] || \\
+	abort "dtbo config_type 不是 HMBIRD_EXT（当前='${CONFIG_TYPE}'），先刷 dtbo_hmbird_ext.img"
+
+grep -q " ext_sched_class$" /proc/kallsyms 2>/dev/null || \\
+	abort "当前内核没有 sched_ext，先刷 enable_hmbird_ext=true 的 AK3"
+
+for s in bpf_iter_bits_new bpf_cpumask_weight; do
+	grep -qw "$s" /proc/kallsyms 2>/dev/null || \\
+		abort "内核缺少核心 kfunc $s，先刷带 bpf_core_kfuncs.patch 的 AK3"
+done
+
+# 17.0 比 16.0 v2 多调这 7 个 hb_bpf_*；缺一个 skeleton 就 -22。
+for s in hb_bpf_cfg_camera_sub_scene hb_bpf_cfg_uclamp_ctrl_get \\
+	 hb_bpf_consume_wake_boost hb_bpf_disallow_run_rq hb_bpf_get_allow_mask \\
+	 hb_bpf_get_hmbird_feature_param hb_bpf_sched_prop_update_masked; do
+	grep -qw "$s" /proc/kallsyms 2>/dev/null || \\
+		abort "内核缺少 17.0 kfunc $s（内置 hmbird_II 没编进来），先刷新版 AK3"
+done
+
+# 17.0 manager 会读写这几个节点；缺了 manager 会打 ENOENT 并可能放弃场景。
+for f in /proc/sys/hmbird_II/uclamp_ctrl \\
+	 /proc/sys/hmbird_Camera/camera_sub_scene \\
+	 /proc/sys/hmbird_Camera/kswapd0_boost \\
+	 /proc/oplus_hmbird/params_backup; do
+	[ -e "$f" ] || abort "内核缺少 $f（先刷带 17.0 节点的 AK3）"
+done
+
+[ -f "$MODPATH/bin/oplusHmbirdBpfManager" ] || abort "模块包缺少 manager"
+[ -f "$MODPATH/lib/libhmbirdm.so" ] || abort "模块包缺少 libhmbirdm.so"
+
+set_perm_recursive "$MODPATH" 0 0 0755 0644
+for f in customize.sh post-fs-data.sh run.sh uninstall.sh; do
+	[ -f "$MODPATH/$f" ] && set_perm "$MODPATH/$f" 0 0 0755
+done
+[ -f "$MODPATH/bin/oplusHmbirdBpfManager" ] && set_perm "$MODPATH/bin/oplusHmbirdBpfManager" 0 0 0755
+[ -f "$MODPATH/lib/libhmbirdm.so" ] && set_perm "$MODPATH/lib/libhmbirdm.so" 0 0 0644
+
+ui_print "- 重启后由 initrc 在 boot_completed 启动 hmbird_userspace"
+ui_print "- 日志: /data/adb/modules/hmbird_userspace/run.log"
+"""
+
+POST_FS_DATA_16 = """#!/system/bin/sh
 # /data 挂载后：把插件权限、强制版本属性准备好；manager 在 boot_completed 才启动。
 MOD=${MODPATH:-/data/adb/modules/hmbird_userspace}
 chmod 0755 "$MOD/run.sh" "$MOD/bin/oplusHmbirdBpfManager" 2>/dev/null
@@ -105,7 +153,27 @@ setprop persist.sys.oplus.hmbird.force_version_num __VERSION__ 2>/dev/null
 exit 0
 """
 
-RUN = """#!/system/bin/sh
+POST_FS_DATA_17 = """#!/system/bin/sh
+# /data 挂载后准备 17.0 manager 的插件副本、属性与启动预算。
+MOD=${MODPATH:-/data/adb/modules/hmbird_userspace}
+chmod 0755 "$MOD/run.sh" "$MOD/bin/oplusHmbirdBpfManager" 2>/dev/null
+chmod 0644 "$MOD/lib/libhmbirdm.so" 2>/dev/null
+
+mkdir -p /data/adb/hm 2>/dev/null
+cp -f "$MOD/lib/libhmbirdm.so" /data/adb/hm/libhmbirdm.so 2>/dev/null
+chmod 0644 /data/adb/hm/libhmbirdm.so 2>/dev/null
+
+# 17.0 manager 读 sys.oplus.hmbird.manager.enable 才启用；原厂 rc 在 6.6 不执行。
+setprop sys.oplus.hmbird.manager.enable 1 2>/dev/null
+# manager 启动次数上限 4，超过后 5s 重启直到 reboot；每次开机重置一次。
+setprop sys.oplus.hmbird.manager.start.time.count 1 2>/dev/null
+# 从 16.0 模块切过来时清掉旧版本选择，17.0 不读这两个 prop。
+setprop persist.sys.oplus.hmbird.force_version false 2>/dev/null
+setprop persist.sys.oplus.hmbird.force_version_num 0 2>/dev/null
+exit 0
+"""
+
+RUN_16 = """#!/system/bin/sh
 # 以 root 跑 manager：LD_LIBRARY_PATH 让 dlopen("libhmbird_v__VERSION__.so") 命中
 # 模块目录里的插件，其余 NEEDED（libbpf_full/libostatslog/libbase...）走系统。
 MODDIR=${0%/*}
@@ -123,13 +191,36 @@ export LD_LIBRARY_PATH="$MODDIR/lib"
 exec "$MODDIR/bin/oplusHmbirdBpfManager"
 """
 
-INITRC = """# hmbird 用户态 manager（一加15 16.0 插件）
+RUN_17 = """#!/system/bin/sh
+# 17.0 manager stub 只认 /apex/... 或 /system_ext/lib64/libhmbirdm.so；打包时已把
+# 回退路径改成 /data/adb/hm/libhmbirdm.so，这里每次启动前刷新一份。
+MODDIR=${0%/*}
+LOG="$MODDIR/run.log"
+exec >>"$LOG" 2>&1
+echo "[$(date)] start hmbird manager (17.0 libhmbirdm.so)"
+setprop sys.oplus.hmbird.manager.enable 1 2>/dev/null
+mkdir -p /data/adb/hm 2>/dev/null
+cp -f "$MODDIR/lib/libhmbirdm.so" /data/adb/hm/libhmbirdm.so 2>/dev/null
+chmod 0644 /data/adb/hm/libhmbirdm.so 2>/dev/null
+# 17.0 会读写 policyN/hmbird/soft_freq_min 与 soft_freq_min_ua；root 可写，
+# 但原厂可能把属性设成 0400/0600，这里统一放宽。
+for p in policy0 policy4 policy6 policy7; do
+	for f in soft_freq_min soft_freq_min_ua; do
+		a=/sys/devices/system/cpu/cpufreq/$p/hmbird/$f
+		[ -e "$a" ] && chmod 0666 "$a" 2>/dev/null
+	done
+done
+export LD_LIBRARY_PATH="$MODDIR/lib"
+exec "$MODDIR/bin/oplusHmbirdBpfManager"
+"""
+
+INITRC = """# hmbird 用户态 manager（一加15 16.0/17.0 插件）
 # 原厂 system_ext 的 rc 只在 ro.kernel.version=6.12/6.18 启动服务，且 realme
 # 策略里没有 oplusHmbirdBpfManager 域；这里用 ksu 域另起一个服务。
 service hmbird_userspace /system/bin/sh /data/adb/modules/hmbird_userspace/run.sh
     user root
     group root system readproc
-    capabilities CHOWN SYS_ADMIN NET_ADMIN SETGID SETUID
+    capabilities CHOWN DAC_OVERRIDE SYS_ADMIN NET_ADMIN SETGID SETUID SYS_NICE
     seclabel u:r:ksu:s0
     disabled
     socket HmbirdBpfManager seqpacket+passcred 0660 system system u:object_r:opluscvt_socket:s0
@@ -140,11 +231,20 @@ on property:sys.boot_completed=1
 on property:persist.sys.oplus.hmbird.bpf.scene.attached=CameraScene
     chmod 0666 /sys/devices/system/cpu/cpufreq/policy0/hmbird/soft_freq_min
     chmod 0666 /sys/devices/system/cpu/cpufreq/policy6/hmbird/soft_freq_min
+    chmod 0666 /sys/devices/system/cpu/cpufreq/policy0/hmbird/soft_freq_min_ua
+    chmod 0666 /sys/devices/system/cpu/cpufreq/policy6/hmbird/soft_freq_min_ua
 """
 
-UNINSTALL = """#!/system/bin/sh
+UNINSTALL_16 = """#!/system/bin/sh
 setprop persist.sys.oplus.hmbird.force_version false 2>/dev/null
 setprop persist.sys.oplus.hmbird.force_version_num 0 2>/dev/null
+exit 0
+"""
+
+UNINSTALL_17 = """#!/system/bin/sh
+setprop sys.oplus.hmbird.manager.enable 0 2>/dev/null
+setprop sys.oplus.hmbird.manager.start.time.count 0 2>/dev/null
+rm -f /data/adb/hm/libhmbirdm.so 2>/dev/null
 exit 0
 """
 
@@ -178,11 +278,35 @@ def check_marker(path, marker, what):
         die("%s 里找不到 %r，可能拿错文件：%s" % (what, marker, path))
 
 
-def build(manager, libs, version, out):
+def patch_manager17(data):
+    """把 17.0 stub 的 system_ext 回退路径改到模块可写目录。
+
+    stub 通过 access()+dlopen() 打开这个绝对路径；realme 的 /system_ext 是
+    只读 EROFS，模块无法把 libhmbirdm.so 放进去。两条路径都在 .rodata，
+    等长覆盖后 NUL 补齐即可，不动代码和依赖。
+    """
+    if data.count(MGR17_OLD_PATH) != 1:
+        die("17.0 manager 里没有唯一的 %r，无法改插件路径"
+            % MGR17_OLD_PATH.rstrip(b"\x00").decode())
+    if len(MGR17_NEW_PATH) > len(MGR17_OLD_PATH):
+        die("替换路径 %r 比原路径长" % MGR17_NEW_PATH.rstrip(b"\x00").decode())
+    new = MGR17_NEW_PATH + b"\x00" * (len(MGR17_OLD_PATH) - len(MGR17_NEW_PATH))
+    out = data.replace(MGR17_OLD_PATH, new)
+    if out.count(MGR17_NEW_PATH) != 1:
+        die("17.0 manager 路径替换后校验失败")
+    return out
+
+
+def render(prop, version=None):
+    if version is not None:
+        prop = prop.replace("__VERSION__", str(version))
+    return prop
+
+
+def build16(manager, libs, version, out):
     plugin = PLUGIN_NAMES[version]
     stage = out / KSU_ID
     if stage.exists():
-        import shutil
         shutil.rmtree(stage)
     for d in ("bin", "lib", "initrc"):
         (stage / d).mkdir(parents=True)
@@ -190,22 +314,69 @@ def build(manager, libs, version, out):
     for name in ALL_PLUGINS:
         (stage / "lib" / name).write_bytes(libs[name].read_bytes())
     (stage / "module.prop").write_text(
-        MODULE_PROP.replace("__ID__", KSU_ID).replace("__VERSION__", str(version)),
+        MODULE_PROP
+        .replace("__ID__", KSU_ID)
+        .replace("__VARIANT__", "16.0")
+        .replace("__VERSION__", "0.1-r0")
+        .replace("__VERSION_CODE__", "1")
+        .replace("__DESCRIPTION__",
+                 "一加15 16.0 的 oplusHmbirdBpfManager + libhmbird_v1/v2.so（强制 v%d）；"
+                 "开机后启动 manager，配合内核内置 hmbird_II 加载 BPF 调度器。"
+                 "需先刷带内置 hmbird_II 的 AK3 与 HMBIRD_EXT dtbo" % version),
         encoding="utf-8")
-    (stage / "customize.sh").write_text(CUSTOMIZE, encoding="utf-8")
+    (stage / "customize.sh").write_text(CUSTOMIZE_16, encoding="utf-8")
     (stage / "post-fs-data.sh").write_text(
-        POST_FS_DATA.replace("__VERSION__", str(version)),
-        encoding="utf-8")
-    (stage / "run.sh").write_text(RUN.replace("__VERSION__", str(version)), encoding="utf-8")
+        render(POST_FS_DATA_16.replace("__VERSION__", str(version))), encoding="utf-8")
+    (stage / "run.sh").write_text(
+        RUN_16.replace("__VERSION__", str(version)), encoding="utf-8")
     (stage / "initrc" / "hmbird_userspace.rc").write_text(INITRC, encoding="utf-8")
-    (stage / "uninstall.sh").write_text(UNINSTALL, encoding="utf-8")
+    (stage / "uninstall.sh").write_text(UNINSTALL_16, encoding="utf-8")
     for f in ("customize.sh", "post-fs-data.sh", "run.sh", "uninstall.sh"):
         (stage / f).chmod(0o755)
     (stage / "bin" / "oplusHmbirdBpfManager").chmod(0o755)
     for name in ALL_PLUGINS:
         (stage / "lib" / name).chmod(0o644)
 
-    zip_path = out / ("hmbird_userspace_ksu-6.6.118.zip")
+    zip_path = out / "hmbird_userspace_ksu-6.6.118.zip"
+    return _zip_stage(stage, zip_path, manager, libs, version, "16.0")
+
+
+def build17(manager17, libhmbirdm, out):
+    stage = out / KSU_ID
+    if stage.exists():
+        shutil.rmtree(stage)
+    for d in ("bin", "lib", "initrc"):
+        (stage / d).mkdir(parents=True)
+    patched = patch_manager17(manager17.read_bytes())
+    (stage / "bin" / "oplusHmbirdBpfManager").write_bytes(patched)
+    (stage / "lib" / "libhmbirdm.so").write_bytes(libhmbirdm.read_bytes())
+    (stage / "module.prop").write_text(
+        MODULE_PROP
+        .replace("__ID__", KSU_ID)
+        .replace("__VARIANT__", "17.0")
+        .replace("__VERSION__", "0.2-r0")
+        .replace("__VERSION_CODE__", "2")
+        .replace("__DESCRIPTION__",
+                 "一加15 17.0 的 oplusHmbirdBpfManager stub + libhmbirdm.so（APEX 插件，"
+                 "路径改为 /data/adb/hm）；开机后启动 manager，配合内核内置 hmbird_II。"
+                 "需先刷带 17.0 kfunc/节点的 AK3 与 HMBIRD_EXT dtbo"),
+        encoding="utf-8")
+    (stage / "customize.sh").write_text(CUSTOMIZE_17, encoding="utf-8")
+    (stage / "post-fs-data.sh").write_text(POST_FS_DATA_17, encoding="utf-8")
+    (stage / "run.sh").write_text(RUN_17, encoding="utf-8")
+    (stage / "initrc" / "hmbird_userspace.rc").write_text(INITRC, encoding="utf-8")
+    (stage / "uninstall.sh").write_text(UNINSTALL_17, encoding="utf-8")
+    for f in ("customize.sh", "post-fs-data.sh", "run.sh", "uninstall.sh"):
+        (stage / f).chmod(0o755)
+    (stage / "bin" / "oplusHmbirdBpfManager").chmod(0o755)
+    (stage / "lib" / "libhmbirdm.so").chmod(0o644)
+
+    zip_path = out / "hmbird_userspace_ksu-6.6.118-17.zip"
+    return _zip_stage(stage, zip_path, manager17, {"libhmbirdm.so": libhmbirdm},
+                      17, "17.0")
+
+
+def _zip_stage(stage, zip_path, manager, libs, version, variant):
     if zip_path.exists():
         zip_path.unlink()
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
@@ -214,9 +385,10 @@ def build(manager, libs, version, out):
                 z.write(p, p.relative_to(stage).as_posix())
 
     print("已打包：%s (%d bytes)" % (zip_path, zip_path.stat().st_size))
+    print("  variant %s" % variant)
     print("  manager sha256 %s" % sha256(manager))
-    for name in ALL_PLUGINS:
-        print("  %s sha256 %s" % (name, sha256(libs[name])))
+    for name, path in libs.items():
+        print("  %s sha256 %s" % (name, sha256(path)))
     with zipfile.ZipFile(zip_path) as z:
         for name in z.namelist():
             print("  " + name)
@@ -224,18 +396,47 @@ def build(manager, libs, version, out):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="打包一加15 16.0 hmbird 用户态 KernelSU 模块")
-    ap.add_argument("--manager", required=True, type=pathlib.Path,
-                    help="oplusHmbirdBpfManager（16.0 system_ext/bin）")
-    ap.add_argument("--lib-v1", required=True, type=pathlib.Path,
-                    help="libhmbird_v1.so（manager 的 DT_NEEDED）")
-    ap.add_argument("--lib-v2", required=True, type=pathlib.Path,
-                    help="libhmbird_v2.so（manager 的 DT_NEEDED；默认强制 v2）")
+    ap = argparse.ArgumentParser(description="打包一加15 hmbird 用户态 KernelSU 模块")
+    ap.add_argument("--manager", type=pathlib.Path,
+                    help="16.0 oplusHmbirdBpfManager（system_ext/bin）")
+    ap.add_argument("--lib-v1", type=pathlib.Path,
+                    help="libhmbird_v1.so（16.0 manager 的 DT_NEEDED）")
+    ap.add_argument("--lib-v2", type=pathlib.Path,
+                    help="libhmbird_v2.so（16.0 manager 的 DT_NEEDED；默认强制 v2）")
     ap.add_argument("--version", type=int, choices=(1, 2), default=2,
-                    help="force_version 选哪个插件；v2 需要模块补的 8 个 hb_bpf_* kfunc")
+                    help="16.0 force_version 选哪个插件；v2 需要模块补的 8 个 hb_bpf_* kfunc")
+    ap.add_argument("--manager17", type=pathlib.Path,
+                    help="17.0 oplusHmbirdBpfManager（14KB stub，从 PLK110 17.0 system_ext/bin）")
+    ap.add_argument("--lib-hmbirdm", type=pathlib.Path,
+                    help="17.0 libhmbirdm.so（vendor.oplus.hmbird.apex/lib64）")
     ap.add_argument("--out", type=pathlib.Path, default=REPO / "out" / "hmbird-userspace")
     args = ap.parse_args(argv)
 
+    use17 = args.manager17 is not None or args.lib_hmbirdm is not None
+    if use17:
+        if args.manager17 is None or args.lib_hmbirdm is None:
+            die("17.0 需要同时给 --manager17 与 --lib-hmbirdm")
+        if args.manager or args.lib_v1 or args.lib_v2:
+            die("16.0 与 17.0 参数不能混用")
+        manager17 = args.manager17.resolve()
+        libhmbirdm = args.lib_hmbirdm.resolve()
+        if not manager17.is_file():
+            die("找不到 17.0 manager：%s" % manager17)
+        if not libhmbirdm.is_file():
+            die("找不到 libhmbirdm.so：%s" % libhmbirdm)
+        check_aarch64(manager17, "17.0 manager")
+        check_aarch64(libhmbirdm, "libhmbirdm.so")
+        check_marker(manager17, "hmbird_plugin_main", "17.0 manager")
+        check_marker(libhmbirdm, "hmbird_plugin_main", "libhmbirdm.so")
+        check_marker(libhmbirdm, "libhmbirdm.so", "libhmbirdm.so")
+        if libhmbirdm.read_bytes().count(b"\x7fELF") < 3:
+            die("libhmbirdm.so 里没有内嵌的 BPF 对象，可能拿错文件：%s" % libhmbirdm)
+        args.out.mkdir(parents=True, exist_ok=True)
+        build17(manager17, libhmbirdm, args.out)
+        return 0
+
+    if not (args.manager and args.lib_v1 and args.lib_v2):
+        die("16.0 需要 --manager/--lib-v1/--lib-v2，或改用 --manager17/--lib-hmbirdm")
     manager = args.manager.resolve()
     libs = {"libhmbird_v1.so": args.lib_v1.resolve(),
             "libhmbird_v2.so": args.lib_v2.resolve()}
@@ -254,7 +455,7 @@ def main(argv=None):
             die("manager 的 DT_NEEDED 里没有 %s" % name)
 
     args.out.mkdir(parents=True, exist_ok=True)
-    build(manager, libs, args.version, args.out)
+    build16(manager, libs, args.version, args.out)
     return 0
 
 

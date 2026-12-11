@@ -517,6 +517,13 @@ static struct governor_attr soft_freq_max =
 static struct governor_attr soft_freq_min =
 	__ATTR(soft_freq_min, 0664, soft_freq_min_show, soft_freq_min_store);
 
+/* 17.0 libhmbirdm 的 HmbirdCpuManager::enableSoftFreqMinUaBoost() 会读写
+ * policyN/hmbird/soft_freq_min_ua（值是 kHz）。它与 soft_freq_min 是同一个
+ * 软下限，这里做成别名，保证 17.0 的保存/恢复/boost 都能落到 governor。
+ */
+static struct governor_attr soft_freq_min_ua =
+	__ATTR(soft_freq_min_ua, 0664, soft_freq_min_show, soft_freq_min_store);
+
 static struct governor_attr soft_freq_cur =
 	__ATTR(soft_freq_cur, 0664, soft_freq_cur_show, soft_freq_cur_store);
 
@@ -530,6 +537,7 @@ static struct attribute *hmbird_gov_attrs[] = {
 	&target_loads.attr,
 	&soft_freq_max.attr,
 	&soft_freq_min.attr,
+	&soft_freq_min_ua.attr,
 	&soft_freq_cur.attr,
 	&apply_freq_immediately.attr,
 	&mul_tl.attr,

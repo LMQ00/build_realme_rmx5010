@@ -551,6 +551,107 @@ hmbird（风驰）不是“开机就一直按 hmbird 调频”的常驻 governor
 5. 如果后续 RUS 出现 `sys_hummingbird_scene_config`，云 XML 会覆盖本地；
    当前实测没有，所以本地游戏 scene 是可行的回退，不是已生效结论。
 
+### 5.10 17.0 manager（libhmbirdm.so）切换与内核补点（2026-12-11）
+
+背景：16.0 的 `libhmbird_v2.so` 在 RMX5010 上只要收到可解析的 scene 就在
+`HmbirdSceneProcessor::processSceneEnter+352` SIGSEGV（栈破坏，x20–x26 被踩），
+XML/bpf/state/governor 都无关。因此本轮不再修 16.0 用户态，改用一加15
+17.0 的 manager（14KB `oplusHmbirdBpfManager` stub + `libhmbirdm.so`），并把
+它访问而 6.6 回移版缺失的内核面补齐。
+
+#### 17.0 用户态行为（反汇编 + 字符串，PLK110 17.0.1.201）
+
+- stub 只 `access()` + `dlopen()` 两个固定路径：
+  `/apex/vendor.oplus.hmbird/lib64/libhmbirdm.so`、
+  `/system_ext/lib64/libhmbirdm.so`；realme 两个都不存在且 `/system_ext` 只读，
+  所以模块打包时把第二条字符串等长改成 `/data/adb/hm/libhmbirdm.so`，启动前
+  复制插件到该路径（只改 .rodata，不改代码/依赖）。
+- 启动 gate：`sys.oplus.hmbird.manager.enable` 必须是 1；失败/退出时 manager
+  自己把它写回 0。启动次数记在 `sys.oplus.hmbird.manager.start.time.count`，
+  上限 4，超过后每 5s 重启直到 reboot；模块在 `post-fs-data.sh` 每次开机动一次
+  重置为 1。17.0 不读 16.0 的 `force_version(_num)`。
+- 场景识别：`isNewSceneRecogEnabled()` 用
+  `ro.build.version.oplus.api > 0x25` 或 `sys.oplus.hmbird.scene_recog.test`
+  决定新旧模式；`ro.board.platform` 以 `mt` 开头时禁用（RMX5010 是 `sun`，
+  通过）。这两项不是需要改的内核节点。
+
+#### 新增的五个节点（语义按 17.0 反汇编对齐）
+
+| 节点 | 类型/读写 | 17.0 用法 | 本轮实现 |
+|---|---|---|---|
+| `/proc/sys/hmbird_II/uclamp_ctrl` | u32，0644 | `HmbirdProcConfig::updateHmbirdIIProcConfig` 写 0/1；BPF init 调 `hb_bpf_cfg_uclamp_ctrl_get()` | 存全局 `hb_uclamp_ctrl`；写入触发 `hmbird_uclamp_ctrl_update` tracepoint |
+| `/proc/sys/hmbird_Camera/camera_sub_scene` | u32，0644 | `HmbirdCameraSubScene::syncToKernel(id,type=3)` 把相机 id 映射成位（50–89→bit4，90–99→bit2，100→bit1，>100→bit8）后写 int | 存 `hb_camera_sub_scene`；写入触发 `hmbird_update_camera_sub_scene(u64)`；kfunc 读回 |
+| `/proc/sys/hmbird_Camera/kswapd0_boost` | 字符串，0644 | 从 XML 属性 `kswapd0Boost` 取字符串后写；日志 `Hmbird kswapd0Boost: %s` | 64B 文本槽，`proc_dostring`，不做消费 |
+| `/proc/oplus_hmbird/params_backup` | 文本，0666 | `HmbirdParamsBackup::saveToProc()` 写 `key=value;key=value`；启动/恢复时读回 | 4KB 文本槽，读返回上次写入内容，不做语义解析 |
+| `/sys/devices/system/cpu/cpufreq/policyN/hmbird/soft_freq_min_ua` | int kHz，0664 | `HmbirdCpuManager::enableSoftFreqMinUaBoost()` 先逐 policy 读旧值保存，再写 3200000，退出时恢复；`read/writeSoftFreqMinUaForPolicy` 按十进制整数解析 | 与 `soft_freq_min` 同一个 `hmbird_gov_tunables.soft_freq_min` 别名，boost/恢复都会真正落到 governor |
+
+#### 新增的 7 个 kfunc（原型按 17.0 内嵌 BPF 对象的 BTF）
+
+17.0 的三套 BPF 对象比 16.0 v2 多调：
+
+```text
+hb_bpf_cfg_camera_sub_scene()                          -> unsigned long
+hb_bpf_cfg_uclamp_ctrl_get()                           -> u32
+hb_bpf_get_hmbird_feature_param(u32)                   -> u32
+hb_bpf_get_allow_mask(task, struct cpumask *, bool)    -> u32
+hb_bpf_disallow_run_rq(task)                           -> void
+hb_bpf_consume_wake_boost(task)                        -> u8
+hb_bpf_sched_prop_update_masked(task, u64, u64)        -> void
+```
+
+实现是“能过 verifier/attach 的最小版”：camera/uclamp 读真实 sysctl 全局；
+get_allow_mask 把 `p->cpus_ptr` 拷给 BPF；feature_param 返回 0；
+disallow_run_rq/consume_wake_boost 为空实现；sched_prop_update_masked 按
+`(old & ~mask) | (value & mask)` 更新 `scx->sched_prop`。**不是 17.0 完整语义**。
+
+#### 新增的 6 个 tracepoint
+
+17.0 的 tp_btf 程序按名字找内核 BTF，缺一个就 `failed to find kernel BTF
+type ID`：
+
+```text
+hmbird_uclamp_ctrl_update        (u32 enable)       sysctl 写入时触发
+hmbird_feature_params_update     (u32 index,u32 val) 只提供 event，无调用点
+hmbird_dispatch_enqueue_locked   (task, task)      只提供 event，无调用点
+hmbird_task_can_run_on_rq        (task, task)      只提供 event，无调用点
+hmbird_update_camera_sub_scene   (u64 bit)          sysctl 写入时触发
+hmbird_config_cam_task_effect    (task, u32 effect) 只提供 event，无调用点
+```
+
+后四个没有内核调用点，只保证 attach 能过；17.0 BPF 里对应的状态跟踪会停在
+默认值。这是“先让 manager 起来/场景不崩”的取舍，不是完整移植。
+
+#### 刷入后的只读验证顺序
+
+1. 内核与 dtbo：`uname -r`、`/proc/device-tree/soc/oplus,hmbird/config_type/type`
+   仍为 `HMBIRD_EXT`；`ls /proc/sys/hmbird_II` 应包含 `uclamp_ctrl`，
+   `ls /proc/sys/hmbird_Camera` 应包含 `camera_sub_scene`/`kswapd0_boost`，
+   `ls /proc/oplus_hmbird` 应包含 `params_backup`。
+2. 用户态模块：`cat /data/adb/modules/hmbird_userspace/module.prop` 应为
+   `version=0.2-r0`；`run.log` 最后一次 start 应为 17.0 且没有
+   `failed to find kernel BTF type ID` / `unknown kfunc` / `not found in
+   kernel or module BTFs`。
+3. manager 注册：`cat /proc/sys/hmbird/common/hmbird_manager_register` 非 none；
+   `cat /proc/oplus_hmbird/scene_stat` 看 `hmbird_II` 的 `load_ret`；再
+   `cat /proc/sys/hmbird_II/scx_enabled`，1 才表示 struct_ops 挂上。
+4. 场景（需用户确认写入/重启后进行）：用原来的 binder 投喂方式发
+   `hmbird_game` XML，观察 manager 是否还 SIGSEGV、`attach_ret` 是否变 1、
+   `scx_enabled` 是否变 1；`/proc/oplus_hmbird/manager_info` 应有记录。
+   若仍崩，`/data/tombstones` 的 pc 会落到 libhmbirdm.so，不再是
+   `libhmbird_v2.so+0x137830`。
+
+#### 已知风险
+
+- 17.0 BPF 对象按 6.12/Android 17 编译，虽然 CO-RE 字段引用（`task_struct`/
+  `rq`/`scx_*`/`cgroup`）在本仓库 6.6 回移头文件里都能对上，但 6.6 verifier
+  对 17.0 更复杂的标量/子程序语义没有实测过；CI 只验证编译与 BTF/符号，
+  必须刷入后看 `load_ret`。
+- 17.0 manager 的 7 个 kfunc 是降级实现，`feature_params`、wake boost、
+  dispatch/task_can_run 钩子都没有真实内核调用点；只能先验证“起来 + 场景不崩”，
+  不能写成“17.0 完整生效”。
+- 换回 16.0：安装 `hmbird_userspace_ksu-6.6.118.zip` 覆盖同 id 模块，卸载时
+  会停服务并清 `/data/adb/hm/libhmbirdm.so`。
+
 ## 6. 现有 FLASH.md 验证项的边界
 
 `FLASH.md` 第 3 节的检查只能证明“内置 hmbird_II 初始化 + 控制面出现 +

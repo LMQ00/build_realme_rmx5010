@@ -450,6 +450,74 @@ __bpf_kfunc void hb_bpf_boost_soft_min_freq(int order)
 	 */
 }
 
+/*
+ * 17.0 libhmbirdm 的内嵌 BPF 比 16.0 v2 多调下面 7 个 hb_bpf_*。
+ * 原型严格按 17.0 BPF 对象 BTF 对齐；语义按名字 + 17.0 调用点做最小实现，
+ * 保证 verifier/attach 能过，尚未搬完整的 17.0 调度行为。
+ */
+extern unsigned int hb_uclamp_ctrl;
+
+/* /proc/sys/hmbird_Camera/camera_sub_scene 的当前位图（由 sysctl 写）。 */
+__bpf_kfunc unsigned long hb_bpf_cfg_camera_sub_scene(void)
+{
+	return READ_ONCE(hb_camera_sub_scene);
+}
+
+/* /proc/sys/hmbird_II/uclamp_ctrl 的当前 0/1 开关。 */
+__bpf_kfunc u32 hb_bpf_cfg_uclamp_ctrl_get(void)
+{
+	return READ_ONCE(hb_uclamp_ctrl);
+}
+
+/* 17.0 feature 参数表尚未搬；返回 0 保持 feature 关闭。 */
+__bpf_kfunc u32 hb_bpf_get_hmbird_feature_param(u32 index)
+{
+	return 0;
+}
+
+/*
+ * 把任务当前允许的 CPU 掩码拷给 BPF。返回值在 17.0 调用点里 0 表示
+ * “按掩码继续”，这里只做拷贝，不实现额外的 rq/CPU 限制。
+ */
+__bpf_kfunc u32 hb_bpf_get_allow_mask(struct task_struct *p,
+				       struct cpumask *mask, bool check)
+{
+	if (!p || !mask || !p->cpus_ptr)
+		return 0;
+
+	cpumask_copy(mask, p->cpus_ptr);
+	return 0;
+}
+
+/* 17.0 用来阻止任务在某个 rq 上运行；当前没有消费方，保持空实现。 */
+__bpf_kfunc void hb_bpf_disallow_run_rq(struct task_struct *p)
+{
+	(void)p;
+}
+
+/* 17.0 wake boost 的消费标记；当前没有实现 wake boost 来源，返回 0。 */
+__bpf_kfunc u8 hb_bpf_consume_wake_boost(struct task_struct *p)
+{
+	(void)p;
+	return 0;
+}
+
+/* masked 更新 task 的 sched_prop，语义与 17.0 同名 kfunc 一致。 */
+__bpf_kfunc void hb_bpf_sched_prop_update_masked(struct task_struct *p,
+						 u64 mask, u64 value)
+{
+	struct scx_entity *scx;
+
+	if (!p)
+		return;
+
+	scx = get_oplus_ext_entity(p);
+	if (!scx)
+		return;
+
+	scx->sched_prop = (scx->sched_prop & ~mask) | (value & mask);
+}
+
 __bpf_kfunc_end_defs();
 
 
@@ -478,6 +546,13 @@ BTF_ID_FLAGS(func, hb_bpf_kick_cpu_if_idle);
 BTF_ID_FLAGS(func, hb_bpf_lpm_disallow_touch);
 BTF_ID_FLAGS(func, hb_bpf_sched_hook_excuting);
 BTF_ID_FLAGS(func, hb_bpf_boost_soft_min_freq);
+BTF_ID_FLAGS(func, hb_bpf_cfg_camera_sub_scene);
+BTF_ID_FLAGS(func, hb_bpf_cfg_uclamp_ctrl_get);
+BTF_ID_FLAGS(func, hb_bpf_get_hmbird_feature_param);
+BTF_ID_FLAGS(func, hb_bpf_get_allow_mask);
+BTF_ID_FLAGS(func, hb_bpf_disallow_run_rq);
+BTF_ID_FLAGS(func, hb_bpf_consume_wake_boost);
+BTF_ID_FLAGS(func, hb_bpf_sched_prop_update_masked);
 
 /* hmbird II bpf kfunc interface */
 BTF_ID_FLAGS(func, hb_bpf_find_user_dsq);

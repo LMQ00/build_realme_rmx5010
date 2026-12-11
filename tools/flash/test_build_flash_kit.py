@@ -41,6 +41,15 @@ def make_userspace(path):
     return path
 
 
+def make_userspace17(path):
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("module.prop", "id=hmbird_userspace\nname=test\nversion=0.2-r0\n")
+        z.writestr("bin/oplusHmbirdBpfManager",
+                   fake_elf() + b"/data/adb/hm/libhmbirdm.so\x00")
+        z.writestr("lib/libhmbirdm.so", fake_elf())
+    return path
+
+
 def make_lz4(path):
     with zipfile.ZipFile(path, "w") as z:
         z.writestr("module.prop", "id=lz4kds\nname=test\n")
@@ -123,6 +132,18 @@ class FlashKitTests(unittest.TestCase):
         sums = (out / "sha256sums.txt").read_text(encoding="utf-8")
         self.assertIn(self.userspace.name, sums)
         self.assertIn("dtbo_hmbird_ext.img", sums)
+
+    def test_inspect_userspace17(self):
+        p17 = make_userspace17(self.root / "hmbird_userspace_ksu-6.6.118-17.zip")
+        info = kit.inspect_userspace_ksu(p17)
+        self.assertEqual(info["variant"], "17.0")
+        bad = self.root / "bad17.zip"
+        with zipfile.ZipFile(bad, "w") as z:
+            z.writestr("module.prop", "id=hmbird_userspace\n")
+            z.writestr("bin/oplusHmbirdBpfManager", fake_elf())
+            z.writestr("lib/libhmbirdm.so", fake_elf())
+        with self.assertRaises(SystemExit):
+            kit.inspect_userspace_ksu(bad)
 
     def test_build_refuses_nonempty_out(self):
         out = self.root / "kit"

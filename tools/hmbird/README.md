@@ -1,4 +1,4 @@
-# tools/hmbird：风驰运行期判定
+# tools/hmbird：风驰运行期判定与用户态模块
 
 ## verify_hmbird.sh
 
@@ -28,10 +28,12 @@ cgroup_init 之前的旧 AK3；`not found in kernel or module BTFs` 则说明还
 
 ## build_userspace_module.py
 
-把一加 15 **16.0** 固件里的 hmbird 用户态插件打成 KernelSU 模块，用来补上
-realme 原厂缺失的 `libhmbirdm.so`/插件。16.0 没有 APEX，插件在
-`system_ext/lib64/libhmbird_v1.so`（以及 `libhmbird_v2.so`）；17.0 才改成
-`vendor.oplus.hmbird.apex` 里的 `libhmbirdm.so`。
+把一加 15 固件里的 hmbird 用户态插件打成 KernelSU 模块。支持两代：
+
+| 版本 | 需要的文件 | 模块里的插件 | 选择方式 |
+|---|---|---|---|
+| 16.0 | `system_ext/bin/oplusHmbirdBpfManager`、`libhmbird_v1.so`、`libhmbird_v2.so` | `lib/libhmbird_v1.so` + `lib/libhmbird_v2.so` | `persist.sys.oplus.hmbird.force_version_num` |
+| 17.0 | 17.0 的 `system_ext/bin/oplusHmbirdBpfManager`（14KB stub）、`vendor.oplus.hmbird.apex/lib64/libhmbirdm.so` | `lib/libhmbirdm.so` | 无版本切换，固定 APEX 插件 |
 
 取文件（需要 payload 解包工具 + erofs-utils）：
 
@@ -41,38 +43,63 @@ payload-dumper-go -p system_ext -o ota payload.bin       # 或任意 payload dum
 fsck.erofs --extract=ota/se ota/system_ext.img
 ```
 
-打包：
+16.0：
 
 ```bash
 python3 tools/hmbird/build_userspace_module.py \
   --manager ota/se/bin/oplusHmbirdBpfManager \
   --lib-v1  ota/se/lib64/libhmbird_v1.so \
   --lib-v2  ota/se/lib64/libhmbird_v2.so \
-  --out     out/hmbird-userspace
+  --out     out/hmbird-userspace-16
 ```
 
-manager 的 DT_NEEDED 同时要 `libhmbird_v1.so` 和 `libhmbird_v2.so`，所以两个
-库都必须传、都会打进模块；`--version`（默认 2）只决定 `force_version_num`
-选哪个插件。v2 需要内置 hmbird_II 的 8 个 `hb_bpf_*`，`customize.sh` 会逐个检查
-它们是否在 `/proc/kallsyms` 里。
+17.0：
+
+```bash
+python3 tools/hmbird/build_userspace_module.py \
+  --manager17    ota17/se/bin/oplusHmbirdBpfManager \
+  --lib-hmbirdm  ota17/apex_hm/libhmbirdm.so \
+  --out          out/hmbird-userspace-17
+```
+
+### 17.0 的路径问题
+
+17.0 stub 里写死两条路径：
+
+```text
+/apex/vendor.oplus.hmbird/lib64/libhmbirdm.so
+/system_ext/lib64/libhmbirdm.so
+```
+
+realme 两个都没有，且 `/system_ext` 是只读 EROFS，模块无法往里面放
+`libhmbirdm.so`。打包器把第二条字符串**等长**改成
+`/data/adb/hm/libhmbirdm.so`（只改 .rodata 字符串，不动代码/依赖），
+`post-fs-data.sh`/`run.sh` 启动前把插件复制到该路径。APEX 路径保持原样，
+设备上不存在时会自动回退。
 
 模块做的事：
 
-- `bin/oplusHmbirdBpfManager` + `lib/libhmbird_v1.so` + `lib/libhmbird_v2.so`
-  放模块目录，不写分区；
+- 16.0：`bin/oplusHmbirdBpfManager` + `lib/libhmbird_v1.so` + `lib/libhmbird_v2.so`；
+  17.0：`bin/oplusHmbirdBpfManager`（路径已改）+ `lib/libhmbirdm.so`；
 - `initrc/hmbird_userspace.rc` 在 `sys.boot_completed=1` 起一个
   `seclabel u:r:ksu:s0` 的服务（realme 策略没有 `oplusHmbirdBpfManager` 域，
   不能直接 start 原厂服务），并声明原厂同款 `HmbirdBpfManager` socket；
-- `run.sh` 用 `LD_LIBRARY_PATH` 指向模块 lib 目录后 exec manager；
-- `post-fs-data.sh` 钉 `persist.sys.oplus.hmbird.force_version(_num)`；
+- 16.0 `run.sh` 用 `LD_LIBRARY_PATH` 指向模块 lib 目录后 exec manager；
+  17.0 `run.sh` 先把 `libhmbirdm.so` 复制到 `/data/adb/hm/`，再 exec 改过路径的 stub；
+- 16.0 `post-fs-data.sh` 钉 `persist.sys.oplus.hmbird.force_version(_num)`；
+  17.0 `post-fs-data.sh` 钉 `sys.oplus.hmbird.manager.enable=1` 与
+  `sys.oplus.hmbird.manager.start.time.count=1`（17.0 manager 启动 4 次后会
+  自锁到重启）；
 - `customize.sh` 检查 dtbo `HMBIRD_EXT`、`ext_sched_class`、
-  `bpf_iter_bits_new`/`bpf_cpumask_weight`，以及 v2 的 8 个
-  `hb_bpf_*`（缺了说明内核还是旧版，hmbird_II 没编进来）。
+  `bpf_iter_bits_new`/`bpf_cpumask_weight`，以及对应版本的 `hb_bpf_*`；
+  17.0 还检查 `uclamp_ctrl`/`camera_sub_scene`/`kswapd0_boost`/`params_backup`
+  四个新节点。
 
-**未在真机验证**：服务能不能在 `u:r:ksu:s0` 下 exec `/data` 里的 manager、
-libbpf 加载 struct_ops 是否被策略拦截，都要刷入后看
-`/data/adb/modules/hmbird_userspace/run.log` 与 `dmesg`。失败时先删模块重启，
-不要把它当“已验证可用”。
+**回退**：16.0 与 17.0 用同一个模块 id `hmbird_userspace`，在 KernelSU 管理器里
+直接安装另一个版本的 zip 覆盖即可；卸载模块会停服务并清 `/data/adb/hm/libhmbirdm.so`。
+两个 zip 建议都留在 kit 目录里。**未在真机验证**：17.0 manager 在
+`u:r:ksu:s0` 下能否加载 BPF、仓库补的 7 个 kfunc/6 个 tracepoint 是否足够，
+都要刷入后看 `/data/adb/modules/hmbird_userspace/run.log` 与 `dmesg`。
 
 ## 测试
 
