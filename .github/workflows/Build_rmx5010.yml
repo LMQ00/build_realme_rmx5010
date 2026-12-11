@@ -8,6 +8,7 @@ on:
   push:
     branches:
       - 'sl-port-hmbird-sched-**'
+      - 'sl-hmbird-17-manager-**'
   workflow_dispatch:
     inputs:
       enable_release:
@@ -108,6 +109,8 @@ jobs:
           bash -n patch/sched_ext/apply_sched_ext.sh
           python3 -m py_compile tools/dtbo/patch_hmbird_dtbo.py
           python3 -m py_compile tools/flash/build_flash_kit.py
+          python3 -m py_compile tools/hmbird/build_userspace_module.py
+          python3 -m py_compile tools/hmbird/check_btf_tracepoints.py
           python3 -m unittest discover -s tools/dtbo -p 'test_*.py' 
           python3 -m unittest discover -s tools/flash -p 'test_*.py'
           python3 -m py_compile tools/hmbird/build_userspace_module.py
@@ -982,6 +985,11 @@ jobs:
             fi
             echo "tracepoint $tp in vmlinux BTF"
           done
+          # 只看 btf_trace_* 名字不够：17.0 真机曾因 dispatch/task_can 的
+          # TP_PROTO 参数类型猜错而 -22。直接解析 out/vmlinux 的 .BTF，
+          # 校验 btf_trace_* 的 typedef 原型（含隐藏 void* __data）。
+          python3 "${GITHUB_WORKSPACE}/tools/hmbird/check_btf_tracepoints.py" \
+            out/vmlinux
           # v2 的 multimedia_select_cpu / hmbird_II 子程序需要 6.12 的
           # BTF 指针参数与子程序返回时不再强制 RCU unlock 的语义。
           grep -q '静态子程序接收指针参数' kernel/bpf/btf.c || {
