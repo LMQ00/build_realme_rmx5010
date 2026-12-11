@@ -385,6 +385,7 @@ adb shell cat /proc/device-tree/soc/oplus,hmbird/version_type/type   # HMBIRD_OG
 adb shell cat /proc/device-tree/soc/oplus,hmbird/config_type/type    # HMBIRD_EXT
 adb shell uname -r
 adb shell su -c 'ls /proc/sys/hmbird_II; cat /proc/sys/hmbird_II/busy_pct; cat /proc/sys/hmbird_II/scx_enabled'
+adb shell su -c 'cat /proc/sys/hmbird_II/uclamp_ctrl; ls /proc/sys/hmbird_Camera/camera_sub_scene /proc/sys/hmbird_Camera/kswapd0_boost /proc/oplus_hmbird/params_backup'
 adb shell su -c 'cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor'  # hmbird
 adb shell su -c 'cat /proc/sys/hmbird/common/hmbird_manager_register'           # 非 none
 adb shell su -c 'cat /data/adb/modules/hmbird_userspace/run.log'
@@ -392,6 +393,9 @@ adb shell su -c 'dmesg | grep -Ei "hmbird|sched_ext|scx" | tail -50'
 ```
 
 - `/proc/sys/hmbird_II` 与 `busy_pct` 存在 = 内置 hmbird_II 已初始化；
+  17.0 还要有 `hmbird_II/uclamp_ctrl`、`hmbird_Camera/camera_sub_scene`、
+  `hmbird_Camera/kswapd0_boost`、`oplus_hmbird/params_backup`，缺一个说明
+  AK3 还是 16.0 节点集；
 - `scaling_governor=hmbird`、`manager_register` 非 none 只说明 manager 注册；
   还要 `cat /proc/sys/hmbird_II/scx_enabled` 为 1，且
   `/proc/oplus_hmbird/scene_stat` 里 hmbird_II 的 load_ret=1，才算 BPF
@@ -402,7 +406,10 @@ adb shell su -c 'dmesg | grep -Ei "hmbird|sched_ext|scx" | tail -50'
   `failed to load BPF skeleton ...: -95` 说明内核还是旧 AK3（`struct sched_ext_ops`
   的 cgroup 字段没进 BTF），换本清单的 AK3 重刷；这不是用户态/SELinux 问题。
 - run.log 出现 `failed to find kernel BTF type ID of 'hmbird_feature_update'` /
-  `'hmbird_busy_pct_update'` = 内核缺 v2 的 tp_btf tracepoint；
+  `'hmbird_busy_pct_update'` / `'hmbird_uclamp_ctrl_update'` /
+  `'hmbird_update_camera_sub_scene'` = 内核缺对应 tp_btf tracepoint；
+  17.0 还需要 `hmbird_task_can_run_on_rq`/`hmbird_dispatch_enqueue_locked`/
+  `hmbird_feature_params_update`/`hmbird_config_cam_task_effect` 四个 event；
   `reg type unsupported for arg#...` 或 `bpf_rcu_read_unlock is missing` =
   6.6 verifier 子程序语义未回移。两者都会让 skeleton -22，需要带修复的新 AK3。
 - run.log 出现 `R? unbounded memory access` / `failed to load ...: -13` =
