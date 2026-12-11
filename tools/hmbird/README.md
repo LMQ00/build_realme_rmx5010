@@ -17,7 +17,11 @@ adb shell su -c 'sh -s' < tools/hmbird/verify_hmbird.sh
 
 输出按链路分组：内核 → DTBO → 内置 hmbird_II → 内核代际 → 调速器 → 用户态调度器 →
 sched_ext/场景 → 结论。每项 `[PASS]/[FAIL]/[WARN]`，退出码 0 表示内核侧与用户态
-调度器都在位，1 表示至少一环缺失。
+调度器都在位，1 表示至少一环缺失。17.0 模块还会检查 4 个新节点、7 个新 kfunc
+与 stub 的 `/data/adb/hm` 路径；governor 不是 hmbird 时
+`policyN/hmbird/soft_freq_min_ua` 未实例化，只报 WARN 不判失败。脚本内所有会
+读 stdin 的子命令（如 `content query`）都显式 `< /dev/null`，避免通过
+`adb shell su -c 'sh -s'` 喂脚本时吃掉剩余脚本。
 
 “内核代际”读 run.log 里最后一次 `start hmbird manager` 之后的内容：出现
 `Cannot find member cgroup_init in kernel BTF` / `-95` 就说明设备跑的还是修
@@ -82,18 +86,30 @@ realme 两个都没有，且 `/system_ext` 是只读 EROFS，模块无法往里�
 - 16.0：`bin/oplusHmbirdBpfManager` + `lib/libhmbird_v1.so` + `lib/libhmbird_v2.so`；
   17.0：`bin/oplusHmbirdBpfManager`（路径已改）+ `lib/libhmbirdm.so`；
 - `initrc/hmbird_userspace.rc` 在 `sys.boot_completed=1` 起一个
-  `seclabel u:r:ksu:s0` 的服务（realme 策略没有 `oplusHmbirdBpfManager` 域，
-  不能直接 start 原厂服务），并声明原厂同款 `HmbirdBpfManager` socket；
+  `seclabel u:r:ksu:s0` 的 `oneshot` 服务（realme 策略没有
+  `oplusHmbirdBpfManager` 域，不能直接 start 原厂服务），并声明原厂同款
+  `HmbirdBpfManager` socket；`oneshot` 保证 manager 失败时只退出一次，
+  不会被 init 每 5s 拉起刷日志；
 - 16.0 `run.sh` 用 `LD_LIBRARY_PATH` 指向模块 lib 目录后 exec manager；
   17.0 `run.sh` 先把 `libhmbirdm.so` 复制到 `/data/adb/hm/`，再 exec 改过路径的 stub；
 - 16.0 `post-fs-data.sh` 钉 `persist.sys.oplus.hmbird.force_version(_num)`；
   17.0 `post-fs-data.sh` 钉 `sys.oplus.hmbird.manager.enable=1` 与
   `sys.oplus.hmbird.manager.start.time.count=1`（17.0 manager 启动 4 次后会
-  自锁到重启）；
+  自锁到重启）；`run.sh` 在 run.log >4MB 时滚到 `run.log.1`；
 - `customize.sh` 检查 dtbo `HMBIRD_EXT`、`ext_sched_class`、
   `bpf_iter_bits_new`/`bpf_cpumask_weight`，以及对应版本的 `hb_bpf_*`；
   17.0 还检查 `uclamp_ctrl`/`camera_sub_scene`/`kswapd0_boost`/`params_backup`
   四个新节点。
+
+### 17.0 multimedia BPF 的 6.6 verifier 补丁
+
+17.0 的 `initializeSceneHandlers()` 要求三个 handler 全部 initialize 成功，
+multimedia 的 `multimedia_tick` 在 6.6 上会报 `R3 unbounded memory access`
+（-13），manager 因此退出。原因是 clang 把 `min(index, 999)` 编成“先 spill
+无界 r1 → 分支 → 再 spill 999”，6.6 verifier 把第一个栈槽记成 STACK_MISC。
+打包器会把 libhmbirdm.so 内嵌 BPF 的 4 处同款 clamp 改成“分支之后再 spill”
+（指令数/语义/BTF.ext 行号不变），匹配不到就拒绝打包。**换 OTA 的
+libhmbirdm.so 必须重新核对这 4 个 32B 序列**，不能用旧补丁硬套。
 
 **回退**：16.0 与 17.0 用同一个模块 id `hmbird_userspace`，在 KernelSU 管理器里
 直接安装另一个版本的 zip 覆盖即可；卸载模块会停服务并清 `/data/adb/hm/libhmbirdm.so`。

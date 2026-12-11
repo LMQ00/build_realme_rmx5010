@@ -44,7 +44,8 @@ class BuilderTests(unittest.TestCase):
         self.lib_hmbirdm = self.root / "libhmbirdm.so"
         self.lib_hmbirdm.write_bytes(fake_elf([
             b"hmbird_plugin_main", b"libhmbirdm.so"]) +
-            b"\x7fELF" * 3 + b"fake bpf objects")
+            b"\x7fELF" * 3 + b"fake bpf objects" +
+            b"".join(old for old, _ in mod._MULTIMEDIA_CLAMP_PATCHES))
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -109,6 +110,10 @@ class BuilderTests(unittest.TestCase):
             stub = z.read("bin/oplusHmbirdBpfManager")
             self.assertIn(b"/data/adb/hm/libhmbirdm.so\x00", stub)
             self.assertNotIn(b"/system_ext/lib64/libhmbirdm.so", stub)
+            lib = z.read("lib/libhmbirdm.so")
+            for old, new in mod._MULTIMEDIA_CLAMP_PATCHES:
+                self.assertNotIn(old, lib)
+                self.assertIn(new, lib)
             prop = z.read("module.prop").decode()
             self.assertIn("id=hmbird_userspace", prop)
             self.assertIn("17.0", prop)

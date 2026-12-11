@@ -5,6 +5,7 @@
 #include <linux/slab.h>
 #include <linux/sysctl.h>
 #include <linux/kmemleak.h>
+#include <kernel/sched/sched.h>
 #include "hmbird_II.h"
 #include "hmbird_II_shadow_tick.h"
 #include "hmbird_II_freqgov.h"

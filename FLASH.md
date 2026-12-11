@@ -59,6 +59,22 @@ python3 tools/hmbird/build_userspace_module.py \
 模块打包时把第二条路径等长改成 `/data/adb/hm/libhmbirdm.so`，
 `run.sh` 启动前复制插件到那里。这是模块本地副本，不改 vendor 分区。
 
+### 本轮修复（2026-12-11 真机刷入后）
+
+- `hmbird_dispatch_enqueue_locked` / `hmbird_task_can_run_on_rq` 的 tracepoint
+  原型按 17.0 内嵌源码改成 `(struct scx_dispatch_q *, struct task_struct *)`
+  与 `(struct task_struct *, struct rq *)`；`hb_sched_switch` 收敛成
+  `(u32, task *, task *)`。上一版猜成 `(task, task)`，verifier 报
+  `hb_bpf_dsq_first_task args#0 expected ... scx_dispatch_q but R1 has ... task_struct`。
+- 模块服务改为 `oneshot`，manager 失败只安静退出一次；run.log >4MB 自动滚到
+  `run.log.1`，不再每 5s 刷 2MB。
+- 17.0 multimedia 的 `curr_table[new_index]` 在 6.6 verifier 报 unbounded
+  （-13）；打包器把内嵌 BPF 4 处 clamp 改成“分支之后再 spill”，让
+  multimedia skeleton 也能过。换 OTA 的 libhmbirdm.so 需重新核对这 4 个
+  32B 序列（打包器会 fail-loud）。
+- verify_hmbird.sh：`content query` 显式 `< /dev/null`，避免 stdin 执行被
+  截断；governor=hmbird 时补 `policyN/hmbird/soft_freq_min_ua` 检查。
+
 验证时先看 `/data/adb/modules/hmbird_userspace/run.log` 最后一次 start：
 
 - `0.2-r0` / `17.0 libhmbirdm.so` 开头 = 装的是 17.0 模块；

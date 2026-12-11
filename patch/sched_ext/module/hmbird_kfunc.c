@@ -464,13 +464,13 @@ __bpf_kfunc unsigned long hb_bpf_cfg_camera_sub_scene(void)
 }
 
 /* /proc/sys/hmbird_II/uclamp_ctrl 的当前 0/1 开关。 */
-__bpf_kfunc u32 hb_bpf_cfg_uclamp_ctrl_get(void)
+__bpf_kfunc unsigned int hb_bpf_cfg_uclamp_ctrl_get(void)
 {
 	return READ_ONCE(hb_uclamp_ctrl);
 }
 
 /* 17.0 feature 参数表尚未搬；返回 0 保持 feature 关闭。 */
-__bpf_kfunc u32 hb_bpf_get_hmbird_feature_param(u32 index)
+__bpf_kfunc unsigned int hb_bpf_get_hmbird_feature_param(unsigned int index)
 {
 	return 0;
 }
@@ -479,7 +479,7 @@ __bpf_kfunc u32 hb_bpf_get_hmbird_feature_param(u32 index)
  * 把任务当前允许的 CPU 掩码拷给 BPF。返回值在 17.0 调用点里 0 表示
  * “按掩码继续”，这里只做拷贝，不实现额外的 rq/CPU 限制。
  */
-__bpf_kfunc u32 hb_bpf_get_allow_mask(struct task_struct *p,
+__bpf_kfunc unsigned int hb_bpf_get_allow_mask(struct task_struct *p,
 				       struct cpumask *mask, bool check)
 {
 	if (!p || !mask || !p->cpus_ptr)

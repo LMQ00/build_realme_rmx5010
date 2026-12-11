@@ -38,7 +38,8 @@ static void sched_switch_handler(void *data, bool preempt, struct task_struct *p
 {
 	int i, cpu = smp_processor_id();
 
-	trace_hb_sched_switch(preempt, prev, next, prev_state);
+	(void)prev_state;
+	trace_hb_sched_switch((u32)preempt, prev, next);
 
 	if (highres_tick_ctrl && (cpu_rq(cpu)->idle == prev)) {
 		this_cpu_write(trigger_event, STOP_IDLE_TRIGGER);

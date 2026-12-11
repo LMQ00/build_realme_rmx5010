@@ -78,68 +78,77 @@ DEFINE_EVENT(hmbird_feature_param, hmbird_feature_params_update,
 	TP_PROTO(unsigned int index, unsigned int value),
 	TP_ARGS(index, value));
 
-/* 17.0 新增的两个调度钩子 tracepoint。内核侧当前没有对应调用点，
- * 只提供 tracepoint 让 tp_btf 程序能 attach；BPF 侧的状态跟踪会保持默认值。
+/* 17.0 内嵌源码的原型（必须逐字对上，否则 verifier 按 tracepoint BTF
+ * 检查 kfunc 参数时会 -22）：
+ *   int BPF_PROG(btf_hmbird_dispatch_enqueue_locked,
+ *                struct scx_dispatch_q *dsq, struct task_struct *p)
+ *   int BPF_PROG(btf_hmbird_task_can_run_on_rq,
+ *                struct task_struct *p, struct rq *rq)
+ * 两个事件当前都没有内核调用点，只用于生成 btf_trace_* 让 tp_btf attach。
  */
+struct scx_dispatch_q;
+struct rq;
+
 TRACE_EVENT(hmbird_dispatch_enqueue_locked,
 
-	TP_PROTO(struct task_struct *p, struct task_struct *next),
+	TP_PROTO(struct scx_dispatch_q *dsq, struct task_struct *p),
 
-	TP_ARGS(p, next),
+	TP_ARGS(dsq, p),
 
 	TP_STRUCT__entry(
-		__field(pid_t, pid)
-		__field(pid_t, next_pid)),
+		__field(unsigned long, dsq)
+		__field(pid_t, pid)),
 
 	TP_fast_assign(
-		__entry->pid = p ? p->pid : 0;
-		__entry->next_pid = next ? next->pid : 0;),
+		__entry->dsq = (unsigned long)dsq;
+		__entry->pid = p ? p->pid : 0;),
 
-	TP_printk("pid=%d next=%d", __entry->pid, __entry->next_pid)
+	TP_printk("dsq=%lx pid=%d", __entry->dsq, __entry->pid)
 );
 
 TRACE_EVENT(hmbird_task_can_run_on_rq,
 
-	TP_PROTO(struct task_struct *p, struct task_struct *rq_task),
+	TP_PROTO(struct task_struct *p, struct rq *rq),
 
-	TP_ARGS(p, rq_task),
+	TP_ARGS(p, rq),
 
 	TP_STRUCT__entry(
 		__field(pid_t, pid)
-		__field(pid_t, rq_pid)),
+		__field(unsigned long, rq)),
 
 	TP_fast_assign(
 		__entry->pid = p ? p->pid : 0;
-		__entry->rq_pid = rq_task ? rq_task->pid : 0;),
+		__entry->rq = (unsigned long)rq;),
 
-	TP_printk("pid=%d rq_task=%d", __entry->pid, __entry->rq_pid)
+	TP_printk("pid=%d rq=%lx", __entry->pid, __entry->rq)
 );
 
-/* v2 的 tp_btf/hb_sched_switch 盯这个事件（读第 3 个参数 next）；
- * 参数顺序与 sched_switch 对齐，由 shadow tick 的 sched_switch hook 触发。
+/* 16.0 v2 与 17.0 的内嵌源码都是
+ *   int BPF_PROG(btf_hb_sched_switch, u32 sched_mode,
+ *                struct task_struct *prev, struct task_struct *next)
+ * 6.6 原实现多了 prev_state 且首参是 bool，按插件原型收敛成 3 参；
+ * 插件只读第 3 个参数 next，sched_mode 只做类型占位。
  */
 TRACE_EVENT(hb_sched_switch,
 
-	TP_PROTO(bool preempt, struct task_struct *prev,
-		 struct task_struct *next, unsigned int prev_state),
+	TP_PROTO(u32 sched_mode, struct task_struct *prev,
+		 struct task_struct *next),
 
-	TP_ARGS(preempt, prev, next, prev_state),
+	TP_ARGS(sched_mode, prev, next),
 
 	TP_STRUCT__entry(
-		__field(bool, preempt)
+		__field(u32, sched_mode)
 		__field(pid_t, prev_pid)
-		__field(pid_t, next_pid)
-		__field(unsigned int, prev_state)),
+		__field(pid_t, next_pid)),
 
 	TP_fast_assign(
-		__entry->preempt = preempt;
+		__entry->sched_mode = sched_mode;
 		__entry->prev_pid = prev->pid;
-		__entry->next_pid = next->pid;
-		__entry->prev_state = prev_state;),
+		__entry->next_pid = next->pid;),
 
-	TP_printk("preempt=%d prev=%d next=%d state=%u",
-		__entry->preempt, __entry->prev_pid,
-		__entry->next_pid, __entry->prev_state)
+	TP_printk("mode=%u prev=%d next=%d",
+		__entry->sched_mode, __entry->prev_pid,
+		__entry->next_pid)
 );
 
 TRACE_EVENT(hmbird_cfg_coefficient,

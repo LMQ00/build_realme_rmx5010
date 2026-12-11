@@ -609,17 +609,34 @@ disallow_run_rq/consume_wake_boost 为空实现；sched_prop_update_masked 按
 17.0 的 tp_btf 程序按名字找内核 BTF，缺一个就 `failed to find kernel BTF
 type ID`：
 
+原型必须逐字对上 17.0 内嵌源码里的 `BPF_PROG(...)`；2026-12-11 刷入后真机
+证明猜错会直接 -22：
+
 ```text
-hmbird_uclamp_ctrl_update        (u32 enable)       sysctl 写入时触发
-hmbird_feature_params_update     (u32 index,u32 val) 只提供 event，无调用点
-hmbird_dispatch_enqueue_locked   (task, task)      只提供 event，无调用点
-hmbird_task_can_run_on_rq        (task, task)      只提供 event，无调用点
-hmbird_update_camera_sub_scene   (u64 bit)          sysctl 写入时触发
-hmbird_config_cam_task_effect    (task, u32 effect) 只提供 event，无调用点
+int BPF_PROG(btf_hmbird_uclamp_ctrl_update, unsigned int enable)
+int BPF_PROG(btf_hmbird_feature_params_update, unsigned int param_idx, unsigned int val)
+int BPF_PROG(btf_hmbird_dispatch_enqueue_locked,
+             struct scx_dispatch_q *dsq, struct task_struct *p)
+int BPF_PROG(btf_hmbird_task_can_run_on_rq, struct task_struct *p, struct rq *rq)
+int BPF_PROG(btf_hmbird_update_camera_sub_scene, u64 sub_scene_bit)
+int BPF_PROG(btf_hmbird_config_cam_task_effect,
+             struct task_struct *p, unsigned int effect_type)
+int BPF_PROG(btf_hb_sched_switch, u32 sched_mode,
+             struct task_struct *prev, struct task_struct *next)
 ```
 
-后四个没有内核调用点，只保证 attach 能过；17.0 BPF 里对应的状态跟踪会停在
-默认值。这是“先让 manager 起来/场景不崩”的取舍，不是完整移植。
+`hmbird_dispatch_enqueue_locked` / `hmbird_task_can_run_on_rq` 第一版被写成
+`(task, task)`，真机 verifier 报
+`kernel function hb_bpf_dsq_first_task args#0 expected pointer to STRUCT
+scx_dispatch_q but R1 has a pointer to STRUCT task_struct`，hmbird_II 与
+CameraScene 共用该 prog，双双 -22。现已按源码改成 `(scx_dispatch_q*, task*)`
+和 `(task*, rq*)`，并在 trace 头里引入完整 `struct rq`/`scx_dispatch_q`
+定义（只在头文件前向声明会让 BTF 变成 FWD，同样对不上）。
+`hb_sched_switch` 也从 6.6 原实现的 4 参 `(bool, task*, task*, u32)` 收敛成
+插件原型 `(u32, task*, task*)`，调用点传 `(u32)preempt`。
+
+四个无调用点的事件只保证 attach；17.0 BPF 里对应状态跟踪会停在默认值，
+这是“先让 manager 起来/场景不崩”的取舍，不是完整移植。
 
 #### 刷入后的只读验证顺序
 
@@ -639,6 +656,27 @@ hmbird_config_cam_task_effect    (task, u32 effect) 只提供 event，无调用�
    `scx_enabled` 是否变 1；`/proc/oplus_hmbird/manager_info` 应有记录。
    若仍崩，`/data/tombstones` 的 pc 会落到 libhmbirdm.so，不再是
    `libhmbird_v2.so+0x137830`。
+
+#### manager 启动循环止血与 multimedia -13
+
+2026-12-11 真机刷入后，manager 每 5s exit 1，`stop_count=82/start_count=0`，
+`start.time.count=135`，`init.svc=restarting`，run.log 11 分钟 21MB。模块服务
+改为 `oneshot`：manager 启动失败只安静退出一次，不由 init 无限拉起；run.sh
+启动时若 run.log >4MB 滚到 run.log.1。`start.time.count` 仍由
+`post-fs-data.sh` 每次开机重置为 1。
+
+修完 tracepoint 后还有 multimedia `-13`。17.0 的 `initializeSceneHandlers()`
+对三个 handler 的 initialize 结果做 AND，任一失败就整体返回 false，manager
+会退出；所以不能只修 hmbird_II/CameraScene。multimedia 的 verifier 原文是
+`multimedia_tick` 的 `curr_table[new_index]` `R3 unbounded memory access`：
+clang 把 `min(index, 999)` 编成“先 spill r1 → if (999>r1) 跳过 → r1=999 →
+再 spill”，6.6 verifier 在第一个 spill（r1 仍无界）把栈槽记成 STACK_MISC，
+后面读它就没有边界。6.12 能过。修法不是改 verifier，而是在打包时把内嵌
+BPF 的 4 处同款 clamp 指令顺序改成“分支之后再 spill”
+（`[if 999>r1 +1][r1=999][spill r1][ja +0]`），指令数/语义/BTF.ext 行号不变。
+`build_userspace_module.py` 对这 4 个 32B 序列做 fail-loud 匹配；匹配不到就
+拒绝打包，避免把未修的 libhmbirdm 当成可加载版本。**这是本插件版本专属的
+二进制补丁，换 OTA 的 libhmbirdm.so 必须重新核对**。
 
 #### 已知风险
 

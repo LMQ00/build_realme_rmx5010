@@ -32,6 +32,29 @@ ALL_PLUGINS = ("libhmbird_v1.so", "libhmbird_v2.so")
 MGR17_OLD_PATH = b"/system_ext/lib64/libhmbirdm.so\x00"
 MGR17_NEW_PATH = b"/data/adb/hm/libhmbirdm.so\x00"
 
+# 17.0 multimedia BPF 在 6.6 verifier 下的 -13 修复。
+#
+# 插件源码 multimedia_tick 里是
+#   return min(index, (u32)(NUM_LOAD_INDICES - 1));
+# clang 把它编成“先 spill r1，再 if (999 > r1) 跳过去，否则 r1=999，再 spill”。
+# 6.6 verifier 在第一个 spill 时 r1 还是无界标量，于是把栈槽记成 STACK_MISC；
+# 后面 `curr_table[new_index]` 读这个槽就报 R3 unbounded memory access。
+# 6.12 能过是因为它不会在分支细化前把无界标量当成可 spill 的 bounded scalar？
+# 实际上除此之外代码等价；把 spill 挪到分支之后即可让两条路径都存有界标量。
+# 下面的 32 字节序列是 multimedia 对象里 4 处同款 clamp（multimedia_tick 1 处、
+# sched_switch 3 处）；顺序：[spill r1][if 999>r1 +2][r1=999][spill r1]。
+# 改成：[if 999>r1 +1][r1=999][spill r1][ja +0]，指令数不变，BTF/reloc 不受影响。
+_MULTIMEDIA_CLAMP_PATCHES = (
+    (bytes.fromhex("7b1a48ff000000002d12020000000000b7010000e70300007b1a48ff00000000"),
+     bytes.fromhex("2d12010000000000b7010000e70300007b1a48ff000000000500000000000000")),
+    (bytes.fromhex("7b1a60ff000000002d12020000000000b7010000e70300007b1a60ff00000000"),
+     bytes.fromhex("2d12010000000000b7010000e70300007b1a60ff000000000500000000000000")),
+    (bytes.fromhex("7b1a70ff000000002d19020000000000b7010000e70300007b1a70ff00000000"),
+     bytes.fromhex("2d19010000000000b7010000e70300007b1a70ff000000000500000000000000")),
+    (bytes.fromhex("7b1a58ff000000002d19020000000000b7010000e70300007b1a58ff00000000"),
+     bytes.fromhex("2d19010000000000b7010000e70300007b1a58ff000000000500000000000000")),
+)
+
 MODULE_PROP = """id=__ID__
 name=风驰 hmbird 用户态（一加15 __VARIANT__ 插件 / RMX5010 6.6）
 version=__VERSION__
@@ -196,6 +219,10 @@ RUN_17 = """#!/system/bin/sh
 # 回退路径改成 /data/adb/hm/libhmbirdm.so，这里每次启动前刷新一份。
 MODDIR=${0%/*}
 LOG="$MODDIR/run.log"
+# 失败/重启时 verifier dump 很大；保留最近一次完整日志，旧日志滚到 run.log.1。
+if [ -f "$LOG" ] && [ "$(wc -c <"$LOG")" -gt 4194304 ]; then
+	mv -f "$LOG" "$LOG.1" 2>/dev/null
+fi
 exec >>"$LOG" 2>&1
 echo "[$(date)] start hmbird manager (17.0 libhmbirdm.so)"
 setprop sys.oplus.hmbird.manager.enable 1 2>/dev/null
@@ -223,6 +250,7 @@ service hmbird_userspace /system/bin/sh /data/adb/modules/hmbird_userspace/run.s
     capabilities CHOWN DAC_OVERRIDE SYS_ADMIN NET_ADMIN SETGID SETUID SYS_NICE
     seclabel u:r:ksu:s0
     disabled
+    oneshot
     socket HmbirdBpfManager seqpacket+passcred 0660 system system u:object_r:opluscvt_socket:s0
 
 on property:sys.boot_completed=1
@@ -276,6 +304,34 @@ def check_aarch64(path, what):
 def check_marker(path, marker, what):
     if marker.encode() not in path.read_bytes():
         die("%s 里找不到 %r，可能拿错文件：%s" % (what, marker, path))
+
+
+def patch_multimedia_clamp(data):
+    """修 17.0 multimedia BPF 在 6.6 verifier 下的 unbounded 栈访问。
+
+    只改内嵌 BPF 的 4 处 clamp 指令顺序（spill 移到分支之后），不改变程序
+    语义、指令数、BTF.ext 行号或重定位。找不到就 fail-loud，避免把未修的
+    libhmbirdm 当成可加载版本打进去。
+    """
+    out = data
+    patched = 0
+    for old, new in _MULTIMEDIA_CLAMP_PATCHES:
+        n_old = out.count(old)
+        n_new = out.count(new)
+        if n_old == 1:
+            out = out.replace(old, new)
+            patched += 1
+        elif n_new == 1:
+            # 已经是修好的版本（例如未来 OTA 自带该顺序）。
+            patched += 1
+        else:
+            die("libhmbirdm.so 的 multimedia clamp 序列不匹配"
+                "（old=%d new=%d）；不是预期的 17.0 插件，或已被别的修改"
+                % (n_old, n_new))
+    if patched != len(_MULTIMEDIA_CLAMP_PATCHES):
+        die("libhmbirdm.so 只匹配到 %d/%d 处 multimedia clamp"
+            % (patched, len(_MULTIMEDIA_CLAMP_PATCHES)))
+    return out
 
 
 def patch_manager17(data):
@@ -348,8 +404,9 @@ def build17(manager17, libhmbirdm, out):
     for d in ("bin", "lib", "initrc"):
         (stage / d).mkdir(parents=True)
     patched = patch_manager17(manager17.read_bytes())
+    lib_patched = patch_multimedia_clamp(libhmbirdm.read_bytes())
     (stage / "bin" / "oplusHmbirdBpfManager").write_bytes(patched)
-    (stage / "lib" / "libhmbirdm.so").write_bytes(libhmbirdm.read_bytes())
+    (stage / "lib" / "libhmbirdm.so").write_bytes(lib_patched)
     (stage / "module.prop").write_text(
         MODULE_PROP
         .replace("__ID__", KSU_ID)
@@ -386,9 +443,9 @@ def _zip_stage(stage, zip_path, manager, libs, version, variant):
 
     print("已打包：%s (%d bytes)" % (zip_path, zip_path.stat().st_size))
     print("  variant %s" % variant)
-    print("  manager sha256 %s" % sha256(manager))
-    for name, path in libs.items():
-        print("  %s sha256 %s" % (name, sha256(path)))
+    print("  manager sha256 %s" % sha256(stage / "bin" / "oplusHmbirdBpfManager"))
+    for name in libs:
+        print("  %s sha256 %s" % (name, sha256(stage / "lib" / name)))
     with zipfile.ZipFile(zip_path) as z:
         for name in z.namelist():
             print("  " + name)

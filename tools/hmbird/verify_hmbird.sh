@@ -182,8 +182,25 @@ else
 fi
 if [ -d /sys/devices/system/cpu/cpufreq/policy0/hmbird ]; then
 	pass "policy0/hmbird sysfs 已建立（governor->init 跑过）"
+	# 17.0 libhmbirdm 会读写 policyN/hmbird/soft_freq_min_ua；它随 governor
+	# start 才实例化，governor 不是 hmbird 时不能据此判失败。
+	UA_MISS=""
+	UA_VALS=""
+	for d in /sys/devices/system/cpu/cpufreq/policy*/hmbird; do
+		[ -d "$d" ] || continue
+		[ -e "$d/soft_freq_min_ua" ] || UA_MISS="$UA_MISS $d"
+		UA_VALS="$UA_VALS ${d%/hmbird}=$(rd "$d/soft_freq_min_ua" 2>/dev/null)"
+	done
+	if [ -n "$UA_MISS" ]; then
+		fail "policyN/hmbird 缺少 soft_freq_min_ua：$UA_MISS"
+	else
+		pass "policyN/hmbird/soft_freq_min_ua 已在位"
+		[ -n "$UA_VALS" ] && info "soft_freq_min_ua:${UA_VALS}"
+	fi
+elif [ "$GOV" = "hmbird" ]; then
+	fail "governor=hmbird 但 policy0/hmbird sysfs 不存在：governor 没有 start，tunables 未生效"
 else
-	fail "policy0/hmbird sysfs 不存在：governor 没有 start，tunables 未生效"
+	warn "governor 不是 hmbird，policyN/hmbird 未实例化；soft_freq_min_ua 要等 governor 切到 hmbird 后再核对（不能据此判失败）"
 fi
 
 F1=$(rd /sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq)
@@ -347,7 +364,8 @@ fi
 SCENE=/system_ext/etc/sys_hummingbird_scene_config.xml
 SCENE_ATTACHED=$(getprop persist.sys.oplus.hmbird.bpf.scene.attached)
 info "persist.sys.oplus.hmbird.bpf.scene.attached=${SCENE_ATTACHED:-<无>}"
-RUS_ROWS=$(content query --uri content://com.oplus.romupdate.provider.db/update_list 	--where "filterName='sys_hummingbird_scene_config'" 2>/dev/null | grep -c '^Row')
+# 脚本可能通过 stdin 喂给 sh，content 会继承并吃掉剩余脚本；必须 < /dev/null。
+RUS_ROWS=$(content query --uri content://com.oplus.romupdate.provider.db/update_list 	--where "filterName='sys_hummingbird_scene_config'" </dev/null 2>/dev/null | grep -c '^Row')
 if [ "${RUS_ROWS:-0}" -gt 0 ]; then
 	warn "RUS 有 ${RUS_ROWS} 条 sys_hummingbird_scene_config，云 XML 会覆盖本地 XML"
 else
