@@ -203,6 +203,14 @@ docker run --rm -v <tree>:/work -w /work rmx-kbuild:clang18 bash -lc '
   hmbird 的选择保护，此路径不使用 in-tree hmbird）；
 - `false`：保持原来的 Ace 6 路径不变。
 
+本分支以 `main` 为基线。`main` 上 `hmbird_II` 仍是独立模块流程，也没有
+17.0 manager 需要的 proc/tracepoint；要生成 `out/rmx5010-hmbird-kit-17`
+那种“hmbird_II 编进 vmlinux + 17.0 userspace”的刷机包，必须先合并
+`sl-hmbird-17-manager-5202ef0d6594` 再跑 CI。实测
+`walt_scx_guards.patch` 能直接应用到该分支的 patched tree，`core/ext.c`
+两边没有改同一段，合并无冲突；本分支单独跑 CI 的 AK3 只用于验证 WALT
+修复的编译与符号断言，不是 17.0 设备的最终刷机包。
+
 ## 可刷组合（vendor KO 强制加载 + hmbird_II 侧载）
 
 `tools/flash/build_flash_kit.py` 把下面三件产物组装成一个目录并生成
