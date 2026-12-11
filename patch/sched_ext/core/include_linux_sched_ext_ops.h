@@ -154,10 +154,8 @@ struct scx_init_task_args {
 	 * to the scheduler transition path.
 	 */
 	bool			fork;
-#ifdef CONFIG_EXT_GROUP_SCHED
 	/* the cgroup the task is joining */
 	struct cgroup		*cgroup;
-#endif
 };
 
 /* argument container for ops.exit_task() */
@@ -536,7 +534,6 @@ struct sched_ext_ops {
 	 */
 	void (*dump_task)(struct scx_dump_ctx *ctx, struct task_struct *p);
 
-#ifdef CONFIG_EXT_GROUP_SCHED
 	/**
 	 * cgroup_init - Initialize a cgroup
 	 * @cgrp: cgroup being initialized
@@ -607,7 +604,6 @@ struct sched_ext_ops {
 	 * Update @tg's weight to @weight.
 	 */
 	void (*cgroup_set_weight)(struct cgroup *cgrp, u32 weight);
-#endif	/* CONFIG_CGROUPS */
 
 	/*
 	 * All online ops must come before ops.cpu_online().

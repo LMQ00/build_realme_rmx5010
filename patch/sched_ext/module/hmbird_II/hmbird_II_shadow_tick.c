@@ -3,6 +3,7 @@
 #include <trace/hooks/sched.h>
 #include <kernel/sched/sched.h>
 #include "hmbird_II.h"
+#include "trace_hmbird_II.h"
 
 #define HIGHRES_WATCH_CPU       0
 unsigned int highres_tick_ctrl;
@@ -36,6 +37,9 @@ static void sched_switch_handler(void *data, bool preempt, struct task_struct *p
 		struct task_struct *next, unsigned int prev_state)
 {
 	int i, cpu = smp_processor_id();
+
+	(void)prev_state;
+	trace_hb_sched_switch((u32)preempt, prev, next);
 
 	if (highres_tick_ctrl && (cpu_rq(cpu)->idle == prev)) {
 		this_cpu_write(trigger_event, STOP_IDLE_TRIGGER);

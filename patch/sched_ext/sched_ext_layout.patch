@@ -10,21 +10,20 @@
  	const struct sched_class	*sched_class;
  
  #ifdef CONFIG_SCHED_CORE
-@@ -1555,6 +1552,14 @@
+@@ -1564,6 +1561,13 @@
+ 	 *
+ 	 * Do not put anything below here!
  	 */
- 	randomized_struct_fields_end
- 
 +#ifdef CONFIG_SCHED_CLASS_EXT
 +	/*
-+	 * sched_ext 状态放在 task_struct 末尾：只增加大小，不移动任何既有字段，
-+	 * 让 stock vendor_boot 里的 KO 到 task_struct 的偏移保持不变。
++	 * RMX5010 只构建 arm64：thread_struct 为定长，scx 追加在整个
++	 * task_struct 最后，既有字段（含 thread）偏移全部保持不变。
 +	 */
 +	struct sched_ext_entity		scx;
 +#endif
-+
- 	/* CPU-specific state of this task: */
- 	struct thread_struct		thread;
+ };
  
+ static inline struct pid *task_pid(struct task_struct *task)
 --- a/kernel/sched/sched.h
 +++ b/kernel/sched/sched.h
 @@ -1079,9 +1079,6 @@

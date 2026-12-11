@@ -1,0 +1,51 @@
+--- a/kernel/bpf/verifier.c
++++ b/kernel/bpf/verifier.c
+@@ -14103,6 +14103,28 @@
+ 	return -1;
+ }
+ 
++/* 6.12 在“比较 != 常量”时会把等于当前边界的 min/max 推开一格；
++ * 6.6 只把“相等”的那条分支标成常量本值。v2 插件依赖
++ * `if (top_app_boost == 0) return;` 之后的 umin=1 去索引 boost 表，
++ * 缺少这一步 verifier 会把索引当成无界。
++ */
++static void reg_refine_neq_const(struct bpf_reg_state *reg, u64 val, u32 val32,
++				 bool is_jmp32)
++{
++	if (is_jmp32) {
++		if (reg->u32_min_value == val32)
++			reg->u32_min_value++;
++		if (reg->u32_max_value == val32)
++			reg->u32_max_value--;
++	} else {
++		if (reg->umin_value == val)
++			reg->umin_value++;
++		if (reg->umax_value == val)
++			reg->umax_value--;
++	}
++	reg_bounds_sync(reg);
++}
++
+ /* Adjusts the register min/max values in the case that the dst_reg is the
+  * variable register that we are working on, and src_reg is a constant or we're
+  * simply doing a BPF_K check.
+@@ -14156,6 +14178,8 @@
+ 			___mark_reg_known(false_reg, val);
+ 			false_64off = false_reg->var_off;
+ 		}
++		/* true_reg 是“不等于常量”的那条分支 */
++		reg_refine_neq_const(true_reg, val, val32, is_jmp32);
+ 		break;
+ 	case BPF_JSET:
+ 		if (is_jmp32) {
+@@ -14681,6 +14705,10 @@
+ 		reg_set_min_max(&other_branch_regs[insn->dst_reg],
+ 					dst_reg, insn->imm, (u32)insn->imm,
+ 					opcode, is_jmp32);
++		/* JEQ 的 fallthrough 是“不等于常量”；6.6 之前没更新这一支。 */
++		if (opcode == BPF_JEQ)
++			reg_refine_neq_const(dst_reg, insn->imm, (u32)insn->imm,
++					     is_jmp32);
+ 	}
+ 
+ 	if (dst_reg->type == SCALAR_VALUE && dst_reg->id &&

@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# oplus_bsp_sched_ext - OPLUS hmbird_II sched_ext helpers (out-of-tree DDK
-# module upstream) built against the in-tree sched_ext core.
+# oplus_bsp_sched_ext - OPLUS hmbird_II sched_ext helpers (DDK upstream),
+# built into vmlinux (CONFIG_OPLUS_BSP_SCHED_EXT=y) against the backported
+# sched_ext core.
 
 obj-$(CONFIG_OPLUS_BSP_SCHED_EXT) += oplus_bsp_sched_ext.o
 

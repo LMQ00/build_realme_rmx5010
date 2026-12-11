@@ -30,6 +30,14 @@ static unsigned long key_info[2];
 static unsigned int boost_threshold = (30 * NSEC_PER_MSEC);
 static unsigned int jiffies_delay = 8;
 int boost_enable = 0;
+
+/* 17.0 libhmbirdm 的 HmbirdCameraSubScene::syncToKernel() 会按相机 id
+ * 算出子场景位并写到 camera_sub_scene；BPF 侧用 kfunc 读回该位图。
+ * kswapd0_boost 是字符串节点，manager 只写不读。
+ */
+unsigned int hb_camera_sub_scene;
+static char hb_kswapd0_boost[64] = "0";
+
 raw_spinlock_t pipeline_lock;
 pipeline_status_t g_pipeline[MAX_NR_PIPELINE];
 
@@ -373,6 +381,41 @@ unlock:
 	return ret;
 }
 
+static int cfg_camera_sub_scene_handler(struct ctl_table *table,
+					int write, void *buffer, size_t *lenp,
+					loff_t *ppos)
+{
+	int ret;
+	unsigned int val;
+	static DEFINE_MUTEX(mutex);
+
+	struct ctl_table tmp = {
+		.data = &val,
+		.maxlen = sizeof(val),
+		.mode = table->mode,
+	};
+
+	mutex_lock(&mutex);
+	val = hb_camera_sub_scene;
+	ret = proc_dointvec(&tmp, write, buffer, lenp, ppos);
+	if (ret)
+		goto unlock;
+	if (write && val != hb_camera_sub_scene) {
+		hb_camera_sub_scene = val;
+		trace_hmbird_update_camera_sub_scene((u64)val);
+	}
+unlock:
+	mutex_unlock(&mutex);
+	return ret;
+}
+
+static int cfg_kswapd0_boost_handler(struct ctl_table *table,
+					int write, void *buffer, size_t *lenp,
+					loff_t *ppos)
+{
+	return proc_dostring(table, write, buffer, lenp, ppos);
+}
+
 static struct ctl_table hmbird_Camera_table[] = {
 	{
 		.procname	= "key_info",
@@ -429,6 +472,20 @@ static struct ctl_table hmbird_Camera_table[] = {
 		.maxlen		= sizeof(int),
 		.mode		= 0644,
 		.proc_handler	= cfg_boost_enable_handler,
+	},
+	{
+		.procname	= "camera_sub_scene",
+		.data		= &hb_camera_sub_scene,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= cfg_camera_sub_scene_handler,
+	},
+	{
+		.procname	= "kswapd0_boost",
+		.data		= hb_kswapd0_boost,
+		.maxlen		= sizeof(hb_kswapd0_boost),
+		.mode		= 0644,
+		.proc_handler	= cfg_kswapd0_boost_handler,
 	},
 };
 

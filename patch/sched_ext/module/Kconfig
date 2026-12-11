@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: GPL-2.0-only
 config OPLUS_BSP_SCHED_EXT
-	tristate "OPLUS hmbird_II sched_ext module"
+	tristate "OPLUS hmbird_II sched_ext (built into vmlinux)"
 	depends on SCHED_CLASS_EXT && BPF_SYSCALL
 	help
 	  OPLUS hmbird_II scheduler helpers layered on top of the in-tree
 	  sched_ext core. Provides the hb_bpf_* kfuncs, the frequency
 	  governor and the hmbird_II sysctl interface used by the user
-	  space BPF scheduler.
+	  space BPF scheduler. Build it as =y: libbpf cannot resolve
+	  module kfuncs when a vendor module's split BTF is incompatible
+	  with this kernel's BTF.

@@ -64,6 +64,7 @@ static void __exit hmbird_common_exit(void)
 	hmbird_minidump_exit();
 }
 
-module_init(hmbird_common_init);
+/* 编进 vmlinux：late_initcall 保证 cpufreq/topology 已就绪。 */
+late_initcall(hmbird_common_init);
 module_exit(hmbird_common_exit);
 MODULE_LICENSE("GPL v2");

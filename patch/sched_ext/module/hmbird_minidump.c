@@ -11,14 +11,14 @@
 #include "trace_hmbird_common.h"
 
 #ifdef CONFIG_ARCH_QCOM
-#if IS_ENABLED(CONFIG_QCOM_MINIDUMP)
+#if IS_BUILTIN(CONFIG_QCOM_MINIDUMP)
 #include <soc/qcom/minidump.h>
 #endif
 #endif /* CONFIG_ARCH_QCOM */
 
 #if 0
 #ifdef CONFIG_ARCH_MEDIATEK
-#if IS_ENABLED(CONFIG_MTK_AEE_IPANIC)
+#if IS_BUILTIN(CONFIG_MTK_AEE_IPANIC)
 #include "drivers/misc/mediatek/aee/mrdump/mrdump_mini.h"
 #endif
 #endif /* CONFIG_ARCH_MEDIATEK */
@@ -425,11 +425,11 @@ void hmbird_minidump_init(void)
 	if (ret)
 		goto err;
 
-#if defined(CONFIG_ARCH_QCOM) && IS_ENABLED(CONFIG_QCOM_MINIDUMP)
+#if defined(CONFIG_ARCH_QCOM) && IS_BUILTIN(CONFIG_QCOM_MINIDUMP)
 	ret = hmbird_md_register_qcom();
 	if (ret)
 		goto err;
-#elif defined(CONFIG_ARCH_MEDIATEK) && IS_ENABLED(CONFIG_MTK_AEE_IPANIC)
+#elif defined(CONFIG_ARCH_MEDIATEK) && IS_BUILTIN(CONFIG_MTK_AEE_IPANIC)
 	ret = hmbird_md_register_mtk();
 	if (ret)
 		goto err;

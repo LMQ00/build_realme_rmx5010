@@ -324,6 +324,200 @@ __bpf_kfunc int hb_bpf_snap_dsq_update(u64 easy_dsq_id, u64 runnable_at, u64 dsq
 }
 
 
+
+/*
+ * 16.0 v2 插件（libhmbird_v2.so）比 v1 多用的 8 个 kfunc。
+ * 原型/参数按 v2 BPF 对象的 BTF 对齐，语义参考一加15 17.0 stock
+ * oplus_bsp_sched_ext.ko（6.12）的反汇编；6.6 上缺少的实现用安全值兜底，
+ * 具体降级项见 patch/sched_ext/RUNTIME.md。
+ */
+struct topapp_boost_ctl {
+	u16 demand;
+	int cpu;
+	struct cpumask cpus;
+};
+
+unsigned int hb_busy_pct = 100;
+unsigned int hb_hmbird_feat;
+unsigned int hb_qos_min_boost_khz;
+
+static DEFINE_PER_CPU(unsigned long, hb_lpm_disallow_jiffies);
+static DEFINE_PER_CPU(u8, hb_sched_hook_excuting);
+
+#define HMBIRD_TOPAPP_BOOST_TBL_SIZE 2
+static DEFINE_SPINLOCK(hb_topapp_lock);
+static struct topapp_boost_ctl hb_topapp_tbl[HMBIRD_TOPAPP_BOOST_TBL_SIZE];
+static int hb_topapp_cnt;
+
+__bpf_kfunc unsigned int hb_bpf_cfg_busy_pct_get(void)
+{
+	return READ_ONCE(hb_busy_pct);
+}
+
+__bpf_kfunc unsigned int hb_bpf_cfg_hmbird_feat_get(void)
+{
+	return READ_ONCE(hb_hmbird_feat);
+}
+
+__bpf_kfunc void hb_bpf_get_topapp_boost_tbl(int *nr_tbl,
+					     struct topapp_boost_ctl *tbl)
+{
+	unsigned long flags;
+	int nr;
+
+	if (!nr_tbl || !tbl)
+		return;
+
+	spin_lock_irqsave(&hb_topapp_lock, flags);
+	nr = hb_topapp_cnt;
+	if (nr > HMBIRD_TOPAPP_BOOST_TBL_SIZE)
+		nr = HMBIRD_TOPAPP_BOOST_TBL_SIZE;
+	if (nr > 0)
+		tbl[0] = hb_topapp_tbl[0];
+	if (nr > 1)
+		tbl[1] = hb_topapp_tbl[1];
+	*nr_tbl = nr;
+	spin_unlock_irqrestore(&hb_topapp_lock, flags);
+}
+
+__bpf_kfunc int hb_bpf_task_prio_type(struct task_struct *p)
+{
+	if (!p)
+		return 0;
+
+	if (addr_ext_sched_class && p->sched_class == addr_ext_sched_class) {
+		if (p->prio < MAX_RT_PRIO) {
+			return 8;
+		} else if (hb_bpf_is_ux(p)) {
+			return 9;
+		} else if (hb_bpf_is_vip_mvp(p)) {
+			return 10;
+		}
+		return 7;
+	}
+	if (addr_stop_sched_class && p->sched_class == addr_stop_sched_class)
+		return 1;
+	if (addr_dl_sched_class && p->sched_class == addr_dl_sched_class)
+		return 2;
+	if (addr_rt_sched_class && p->sched_class == addr_rt_sched_class)
+		return 3;
+	if (addr_fair_sched_class && p->sched_class == addr_fair_sched_class) {
+		if (p->prio < MAX_RT_PRIO)
+			return 0;
+		if (hb_bpf_is_ux(p))
+			return 5;
+		if (hb_bpf_is_vip_mvp(p))
+			return 6;
+		return 4;
+	}
+	if (is_idle_task(p))
+		return 11;
+	return 0;
+}
+
+__bpf_kfunc void hb_bpf_kick_cpu_if_idle(int cpu)
+{
+	/*
+	 * 降级项：6.6 没有导出 smp_send_reschedule；wake_up_if_idle 会取目标
+	 * rq->lock，而 v2 在 enqueue_task（已持本地 rq->lock）里调用它，会形成
+	 * 跨 rq 锁的 ABBA 风险。这里不做 IPI，只保留 kfunc 以满足 verifier；
+	 * 17.0 的 per-CPU 唤醒位图实现没有搬到 6.6。
+	 */
+}
+
+__bpf_kfunc void hb_bpf_lpm_disallow_touch(int cpu)
+{
+	if (!ops_cpu_valid(cpu))
+		return;
+
+	per_cpu(hb_lpm_disallow_jiffies, cpu) = jiffies;
+}
+
+__bpf_kfunc void hb_bpf_sched_hook_excuting(int cpu)
+{
+	/* 与 17.0 实现一致：标记当前 CPU 正在执行 sched hook，期间不允许抢占。 */
+	preempt_disable_notrace();
+	__this_cpu_write(hb_sched_hook_excuting, 1);
+	preempt_enable_notrace();
+}
+
+__bpf_kfunc void hb_bpf_boost_soft_min_freq(int order)
+{
+	/*
+	 * 17.0 的实现按相机 boost ORDER/CANCLE 调整各 cluster 的软最低频。
+	 * 6.6 的 hmbird governor 只有 BPF 调度器通过 hb_bpf_cpuperf_set 驱动，
+	 * 这里先不复制那套 per-policy 软限逻辑；相机提频仍走 cpuperf_set。
+	 */
+}
+
+/*
+ * 17.0 libhmbirdm 的内嵌 BPF 比 16.0 v2 多调下面 7 个 hb_bpf_*。
+ * 原型严格按 17.0 BPF 对象 BTF 对齐；语义按名字 + 17.0 调用点做最小实现，
+ * 保证 verifier/attach 能过，尚未搬完整的 17.0 调度行为。
+ */
+extern unsigned int hb_uclamp_ctrl;
+
+/* /proc/sys/hmbird_Camera/camera_sub_scene 的当前位图（由 sysctl 写）。 */
+__bpf_kfunc unsigned long hb_bpf_cfg_camera_sub_scene(void)
+{
+	return READ_ONCE(hb_camera_sub_scene);
+}
+
+/* /proc/sys/hmbird_II/uclamp_ctrl 的当前 0/1 开关。 */
+__bpf_kfunc unsigned int hb_bpf_cfg_uclamp_ctrl_get(void)
+{
+	return READ_ONCE(hb_uclamp_ctrl);
+}
+
+/* 17.0 feature 参数表尚未搬；返回 0 保持 feature 关闭。 */
+__bpf_kfunc unsigned int hb_bpf_get_hmbird_feature_param(unsigned int index)
+{
+	return 0;
+}
+
+/*
+ * 把任务当前允许的 CPU 掩码拷给 BPF。返回值在 17.0 调用点里 0 表示
+ * “按掩码继续”，这里只做拷贝，不实现额外的 rq/CPU 限制。
+ */
+__bpf_kfunc unsigned int hb_bpf_get_allow_mask(struct task_struct *p,
+				       struct cpumask *mask, bool check)
+{
+	if (!p || !mask || !p->cpus_ptr)
+		return 0;
+
+	cpumask_copy(mask, p->cpus_ptr);
+	return 0;
+}
+
+/* 17.0 用来阻止任务在某个 rq 上运行；当前没有消费方，保持空实现。 */
+__bpf_kfunc void hb_bpf_disallow_run_rq(struct task_struct *p)
+{
+	(void)p;
+}
+
+/* 17.0 wake boost 的消费标记；当前没有实现 wake boost 来源，返回 0。 */
+__bpf_kfunc u8 hb_bpf_consume_wake_boost(struct task_struct *p)
+{
+	(void)p;
+	return 0;
+}
+
+/* masked 更新 task 的 sched_prop，语义与 17.0 同名 kfunc 一致。 */
+__bpf_kfunc void hb_bpf_sched_prop_update_masked(struct task_struct *p,
+						 u64 mask, u64 value)
+{
+	struct scx_entity *scx;
+
+	if (!p)
+		return;
+
+	scx = get_oplus_ext_entity(p);
+	if (!scx)
+		return;
+
+	scx->sched_prop = (scx->sched_prop & ~mask) | (value & mask);
+}
+
 __bpf_kfunc_end_defs();
 
 
@@ -344,6 +538,21 @@ BTF_ID_FLAGS(func, hb_bpf_snap_dsq_update);
 BTF_ID_FLAGS(func, hb_bpf_cpuperf_set);
 BTF_ID_FLAGS(func, hb_bpf_task_sched_class);
 BTF_ID_FLAGS(func, hb_bpf_scx_enabled);
+BTF_ID_FLAGS(func, hb_bpf_cfg_busy_pct_get);
+BTF_ID_FLAGS(func, hb_bpf_cfg_hmbird_feat_get);
+BTF_ID_FLAGS(func, hb_bpf_get_topapp_boost_tbl);
+BTF_ID_FLAGS(func, hb_bpf_task_prio_type);
+BTF_ID_FLAGS(func, hb_bpf_kick_cpu_if_idle);
+BTF_ID_FLAGS(func, hb_bpf_lpm_disallow_touch);
+BTF_ID_FLAGS(func, hb_bpf_sched_hook_excuting);
+BTF_ID_FLAGS(func, hb_bpf_boost_soft_min_freq);
+BTF_ID_FLAGS(func, hb_bpf_cfg_camera_sub_scene);
+BTF_ID_FLAGS(func, hb_bpf_cfg_uclamp_ctrl_get);
+BTF_ID_FLAGS(func, hb_bpf_get_hmbird_feature_param);
+BTF_ID_FLAGS(func, hb_bpf_get_allow_mask);
+BTF_ID_FLAGS(func, hb_bpf_disallow_run_rq);
+BTF_ID_FLAGS(func, hb_bpf_consume_wake_boost);
+BTF_ID_FLAGS(func, hb_bpf_sched_prop_update_masked);
 
 /* hmbird II bpf kfunc interface */
 BTF_ID_FLAGS(func, hb_bpf_find_user_dsq);
