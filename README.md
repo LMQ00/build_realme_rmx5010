@@ -77,8 +77,14 @@ tools/flash/build_flash_kit.py          # 组装 dtbo + AK3 + 模块，生成 FL
 6.6.118，并安装 `drivers/oplus/sched_ext`（编出 `oplus_bsp_sched_ext.ko`）。
 CI 里用 `enable_hmbird_ext=true` 走这条路径（同时跳过 Ace 6）。
 
-为了让这条路径能开机，脚本额外做了三件事：
+为了让这条路径能开机，脚本额外做了四件事：
 
+- `walt_scx_guards.patch` 在 vendor hook 调用点复刻 6.12 WALT 的
+  `task_on_scx()` 早退：本机 `scaling_governor=walt` 和 `[sched_walt]`
+  都来自厂商预编译 `sched-walt.ko`，它没有 6.12 的 ext 检查，attach 后会把
+  ext 任务记进自己的 `prev_on_rq`/CFS 账本并 panic；同时
+  `core/ext.c` 的 `put_prev_task_scx()` 补回 6.12 的 `SCX_ENQ_LAST` 分支。
+  详见 `patch/sched_ext/README.md` 的“与 6.6 预编译 WALT 的集成”；
 - `sched_ext_layout.patch` 把 `task_struct.scx` / `struct rq.scx` 放到结构体
   末尾，原厂 vendor KO 读到的既有字段偏移不变；
 - `vendor_ko_force_load.patch` + `CONFIG_MODULE_FORCE_LOAD=y` 让原厂

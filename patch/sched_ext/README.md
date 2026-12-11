@@ -13,6 +13,8 @@ patch/sched_ext/
 ├── sched_ext_hmbird_off.patch      # 让 sched_fork/scheduler_tick 在 CONFIG_HMBIRD_SCHED=n 下可用
 ├── sched_ext_layout.patch          # 把 scx 字段挪到 task_struct/rq 末尾（保 vendor KO 偏移）
 ├── vendor_ko_force_load.patch      # check_version() 的 CRC mismatch 改为强制加载（taint）
+├── walt_scx_guards.patch           # 复刻 6.12 WALT 的 task_on_scx() 早退（厂商 KO 用）
+├── WALT_VERIFY.md                  # WALT × sched_ext 只读取证/回退清单
 ├── module_ksu/                     # hmbird_II 的 KernelSU 模块模板（early-init 加载）
 ├── package_ksu_module.sh           # 把 KO + 模板打成可刷入的 KernelSU 模块 zip
 ├── core/                           # 新增的 6.12 文件
@@ -40,13 +42,17 @@ patch/sched_ext/
 6. 用 `vendor_ko_force_load.patch` 把 `check_version()` 的 CRC mismatch 从
    `-ENOEXEC` 改成 `try_to_force_load()`（taint，要求
    `CONFIG_MODULE_FORCE_LOAD=y`）；
-7. 把 `module/` 拷到 `drivers/oplus/sched_ext/`，并在 `gki_defconfig` 打开
+7. 用 `walt_scx_guards.patch` 在 vendor hook 调用点复刻 6.12 WALT 的
+   `task_on_scx()` 早退（8 处 `WALT_SCX_GUARD`），见下文“与 6.6 预编译
+   WALT 的集成”；
+8. 把 `module/` 拷到 `drivers/oplus/sched_ext/`，并在 `gki_defconfig` 打开
    `CONFIG_SCHED_CLASS_EXT=y`、`CONFIG_OPLUS_BSP_SCHED_EXT=m`、
    `CONFIG_MODULE_FORCE_LOAD=y`，关闭 `CONFIG_HMBIRD_SCHED`
    （hmbird_II 自己注册 `hmbird` governor，in-tree 再注册会 `-EEXIST`）。
 
 第二次运行时靠 `sched_cancel_fork` / `pre_forked __maybe_unused` /
-结构体末尾位置 / `RMX5010 sched_ext path` 注释判断已应用，不会重复打补丁。
+结构体末尾位置 / `RMX5010 sched_ext path` / `WALT_SCX_GUARD` 注释判断
+已应用，不会重复打补丁。
 
 ## 回移的 sched_ext 核心
 
@@ -87,8 +93,11 @@ patch/sched_ext/
   强制进 ext class，因此不走独立的 policy 号。
 - 6.6 没有 per-rq deadline server（`rq->fair_server`），
   `replenish_fair_dl_server()` 置空。
-- 6.6 的 `put_prev_task()` 没有 next 参数，`put_prev_task_scx()` 不做
-  `SCX_ENQ_LAST` 判定，统一按普通入队处理。
+- 6.6 的 `put_prev_task()` 没有 next 参数，`put_prev_task_scx()` 用
+  “local DSQ 为空”代替 6.12 的 `sched_class_above(&ext_sched_class,
+  next->sched_class)` 判定，为空时向 `ops.enqueue()` 传 `SCX_ENQ_LAST`；
+  这也是 OPLUS 6.6.118 自带 sched_ext 回移的做法。`switch_class()` 的
+  `cpu_release` 通知同样依赖 next，6.6 路径不发。
 - 6.6 的 `check_class_changed()` 不是全局符号，本次提升为全局并在
   `switching_to` 回调里补 `scx_ops_enable_task()`。
 
@@ -233,6 +242,122 @@ KernelSU 在 early-init 执行；`post-fs-data.sh` 只在 early-init 失败时�
 `vendor_ko_force_load.patch` + `CONFIG_MODULE_FORCE_LOAD=y` 是开机必需项，
 且开机后 `/proc/sys/kernel/tainted` 非 0 是预期现象。
 
+## 与 6.6 预编译 WALT 的集成（walt_scx_guards.patch）
+
+### 本机 WALT 是谁
+
+RMX5010 上的 `scaling_governor=walt` 和 panic 栈里的 `[sched_walt]` 是**同一个
+厂商预编译模块** `sched-walt.ko`（vendor_boot ramdisk 的
+`lib/modules/sched-walt.ko`，module name `sched_walt`）。它包含
+`kernel/sched/walt/` 的 WALT 调度器与 `cpufreq_walt.c` 的 `walt` governor；
+本仓库的 6.6.118 源码树（cctv18 `android_kernel_common_oneplus_sm8750`）里
+没有 `kernel/sched/walt/`，所以 panic 栈里的 WALT 不能靠改本树源码修。它靠
+`register_trace_android_rvh_*()` 挂进调度热路径，并由
+`CONFIG_MODULE_FORCE_LOAD=y` 强制加载（CRC 不匹配，taint 是预期）。
+
+参考源（6.12/一加15）：`OnePlusOSS/android_kernel_oneplus_sm8850`
+`oneplus/sm8850_b_16.0.0_oneplus_15`，sha
+`d56830f69fa7cdda22716d65c8a7c89848938cf2`。6.6.118 的同代参考是
+`OnePlusOSS/android_kernel_oneplus_sm8750`
+`oneplus/sm8750_b_16.0.0_oneplus_13`（`kernel/sched/ext.c` 的
+`put_prev_task_scx()` 已按 6.6 的 put-before-pick 顺序适配）。
+
+### 6.12 WALT 的 task_on_scx() 早退与移植口径
+
+6.12 的 `kernel/sched/walt/walt.c` 在 21 处用
+`#if IS_ENABLED(CONFIG_OPLUS_FEATURE_SCHED_EXT) if (task_on_scx(p)) return;`
+（或 `if (!task_on_scx(p))`）把 ext 任务从 WALT 的账本里排除，覆盖
+enqueue/dequeue、schedule、tick、try_to_wake_up、set_task_cpu、
+new_task_stats、account_irq、WALT related-thread-group 等路径。6.12 的
+sched_assist 也在 enqueue 路径用 `CONFIG_HMBIRD_SCHED_BPF` +
+`task_on_scx()` 早退。
+
+本机的 `sched-walt.ko` 是 6.6 预编译产物，没有这些检查（模块 undefined
+symbol 里没有 `ext_sched_class`/`scx_enabled`/任何 scx 符号）。不能改二进制，
+也不能整目录搬运 6.12 的 `kernel/sched/walt/`：6.12 目录有 37 个文件，强依赖
+本树没有的 sched_assist/frame_boost/task_overload/pipeline 源码，搬进来会
+把整个 OPLUS vendor sched 栈拖进内核。因此 `walt_scx_guards.patch` 在
+**vendor hook 调用点**实现同一语义（`WALT_SCX_GUARD`，8 处）：
+
+| 调用点 | 6.12 WALT 对应行为 | 本机为什么必须跳过 |
+|---|---|---|
+| `android_rvh_enqueue_task` | `android_rvh_enqueue_task()` 开头 `task_on_scx(p)` 早退 | 本机唯一消费者是 sched-walt；否则 ext 任务进 `prev_on_rq`/CFS 账本 |
+| `android_rvh_after_enqueue_task` | 6.12 sched_assist 在 `enqueue_ux_thread()` 里 `task_on_scx()` 早退 | 本机 sched_assist 的 `test_task_is_fair()` 只看 prio，会把 ext 任务当 fair 插进 ux rbtree |
+| `android_rvh_dequeue_task` | 同上，dequeue 开头早退 | panic #1 的直接触发点；见下 |
+| `android_rvh_schedule` | 只有 prev/next 都在 ext 才整体早退，否则逐任务跳过 | 6.6 hook 没有逐回调过滤，任一侧 ext 就跳过整个事件 |
+| `android_rvh_set_task_cpu` | `android_rvh_set_task_cpu()` 早退 | WALT 的 busy-time 迁移账本 |
+| `android_rvh_try_to_wake_up` | `android_rvh_try_to_wake_up()` 早退 | WALT related-thread-group 账本 |
+| `android_rvh_new_task_stats` | `android_rvh_new_task_stats()` 早退 | fork 后 WALT 统计 |
+| `android_rvh_tick_entry` | 只对 `rq->curr` 跳过 `walt_update_task_ravg()` | 本机 tick_entry 的唯一消费者是 sched-walt |
+
+`android_vh_scheduler_tick` 不跳过：它同时被 memlat/close_loop/sched_assist/
+schedinfo 使用，无法只跳过 WALT；6.12 WALT 在该 handler 里也只跳过 ravg
+子路径。`android_rvh_account_irq` 的早退暂未加（`cputime.c` 不在
+`sched.h` 的包含上下文里，直接 include 会破坏 `sched_clock_cpu()`/
+`acct_account_cputime()` 的声明），列入后续。
+
+### 三条 panic 栈的静态走查
+
+1. **`android_rvh_dequeue_task+0x50c/0x524 [sched_walt]`**
+   （`walt_sched_newidle_balance → walt_newidle_balance →
+   walt_lb_pull_tasks → deactivate_task → dequeue_task →
+   __traceiter_android_rvh_dequeue_task → android_rvh_dequeue_task`）。
+   `android_rvh_dequeue_task` 是 WALT 注册的 callback（6.6 源码
+   `walt.c:5439`）。反汇编本机 `sched-walt.ko` 可见 `+0x50c` 是
+   `walt_dump(); in_sched_bug = 1; brk #0x800`，即 `WALT_BUG` 的
+   `WALT_PANIC` 路径，不是随机野指针：WALT 的 `prev_on_rq` 账本把 ext 任务
+   的 dequeue 记成 `prev_on_rq == 2`（double dequeue），触发 BUG。
+   `walt_lb_pull_tasks` 在 newidle balance 里 `deactivate_task()` 一个
+   已经被 ext class 换过账的任务时就会命中。打上 guard 后 ext 任务的
+   enqueue/dequeue 不再进入 WALT callback，`prev_on_rq` 只记 fair 任务，
+   不会再出现 double dequeue；fair 任务的 LB pull 仍走原来的账本。
+2. **`update_blocked_averages+0x604/0x67c` ←
+   `pm_qos_update_request` ← `hmbird_qos_update_handler`（CPU0），
+   同时 CPU5 在 `__list_add_valid_or_report`。**
+   `update_blocked_averages()` 遍历 CFS 的 `leaf_cfs_rq_list`/阻塞负载。
+   WALT 的 `walt_fair_task(p)` 只看 `p->prio >= MAX_RT_PRIO` 且非 idle，
+   所以 ext 任务也被当成 fair；`android_rvh_enqueue_task`/`dequeue_task`
+   回调会对 ext 任务调 `walt_cfs_enqueue_task()`/`walt_cfs_dequeue_task()`
+   （MVP list、exec time、CFS 账本），把 ext 任务塞进/拔出 CFS 侧的状态。
+   一旦 hmbird_II attach 后 ext task 大量换类，CFS blocked load 链表被
+   WALT 以错误的 `cfs_rq` 上下文修改，`update_blocked_averages()` 就命中
+   链表损坏。guard 让这两个 callback 对 ext 任务不再执行，WALT 不再改
+   ext 任务的 CFS 账本；CFS 链表只由 fair class 自己的 enqueue/dequeue
+   维护。
+3. **`__list_add_valid_or_report+0x88/0xdc` ← `put_prev_task_scx+0x160` ←
+   `__schedule`。**
+   6.12 的 `put_prev_task_scx(rq, p, next)` 在 `next` 的 class 低于 ext 时用
+   `SCX_ENQ_LAST`，让 BPF `ops.enqueue()` 把“最后一个任务”放到 local DSQ；
+   本回移此前砍成 `(rq, p)` 且无条件 `do_enqueue_task(..., 0, -1)`，
+   `SCX_ENQ_LAST` 定义了却没有使用点，BPF 侧可能把已经在 local DSQ 上的
+   prev 再投递一次，`dispatch_enqueue()` 的 `list_add` 命中已链接节点。
+   现在 `core/ext.c` 按 6.12 / OPLUS 6.6.118 回移的写法，在 local DSQ
+   为空时传 `SCX_ENQ_LAST`（6.6 没有 next，这是 `next` 低于 ext 的等价
+   判据），非空时保持普通 enqueue；`dispatch_enqueue()` 的
+   `WARN_ON_ONCE(p->scx.dsq || !list_empty(&p->scx.dsq_list.node))`
+   前置条件不再被打破。
+
+### 没有采纳的路线
+
+- 不伪装 `oplusboot.prjname`/整机身份：会连带换掉相机/充电/热/OTA 云控，
+  而且本机用手动 scene 投喂已验证可行。
+- 不移植一加15 的用户态 HAL：`libhmbirdm.so` 已是 17.0 同源
+  （sha256 `4e2c63bd…`），HAL 不解决节点/verifier 问题。
+- 不为凑 `/proc/hmbird_sched` 重开 `CONFIG_HMBIRD_SCHED`：会和 hmbird_II
+  抢 `hmbird` governor 与 `/proc/sys/hmbird_II`。
+- 不重建/整目录搬运 WALT：见上，预编译 KO 的完整源码（含 sched_assist/
+  frame_boost/pipeline 依赖）不在本树，重建会改 OPLUS vendor 调度栈的
+  ABI，超出“只做 walt 重写必需改动”的范围。
+
+### 回退
+
+`walt_scx_guards.patch` 与 `core/ext.c` 的 `SCX_ENQ_LAST` 改动都不改
+`task_struct`/`struct rq` 布局，也不新增/删除导出符号；回退只需重新刷入
+上一版 AK3（`out/rmx5010-hmbird-kit-17` 的 AK3，或 16.0 的上一版内核），
+dtbo/vendor_boot 不用动。若只想关掉 WALT 集成而保留新内核，可把
+`walt_scx_guards.patch` 从 `apply_sched_ext.sh` 摘掉重编；不推荐，因为
+panic 会回来。
+
 ## 风险（必读）
 
 1. **KMI/ABI：强制加载不是“ABI 没变”**：genksyms 的符号 CRC 会递归包含
@@ -272,3 +397,10 @@ KernelSU 在 early-init 执行；`post-fs-data.sh` 只在 early-init 失败时�
    `tools/dtbo/README.md`），否则模块 `hmbird_common_init()` 直接返回
    `-1`，不会注册 kfunc。
 6. **用户态**：`libhmbirdm.so`/APEX 的管理器与云控不在本目录范围内。
+7. **WALT guard 的行为差异**：`after_enqueue_task`/`try_to_wake_up` 被整体
+   跳过时，close_loop/schedtune/frame_boost 这些 6.12 里仍会处理 ext 任务的
+   模块在本机也看不到 ext 任务；`schedule` 在任一侧是 ext 时整事件跳过，
+   fair 那一侧的 WALT ravg 会少记一次；`android_vh_scheduler_tick` 没有
+   过滤，WALT 的 tick 路径仍会看到 ext `rq->curr`。这些是 hook 层无法按
+   回调粒度过滤造成的，静态上不再触碰 CFS list/`prev_on_rq`，但真机上
+   jank/提频行为需要按 FLASH.md 的只读取证清单复核。

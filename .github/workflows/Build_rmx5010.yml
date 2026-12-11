@@ -942,6 +942,20 @@ jobs:
           fi
           awk '/randomized_struct_fields_end/{seen=1} /struct sched_ext_entity/ && /scx;/{if (seen) ok=1} END{exit ok?0:1}' \
             include/linux/sched.h || { echo "::error::task_struct.scx 不在结构体末尾"; exit 1; }
+          # 6.12 的 WALT 在 enqueue/dequeue/schedule 等钩子开头用 task_on_scx()
+          # 早退；本机 WALT 是厂商预编译 sched-walt.ko，没有这些检查。
+          # walt_scx_guards.patch 在 vendor hook 调用点补齐同样的语义，缺了它
+          # ext 任务会继续进 WALT 的 prev_on_rq/CFS 账本并 panic。
+          GUARD_COUNT=$(grep -c 'WALT_SCX_GUARD' kernel/sched/core.c || true)
+          if [ "${GUARD_COUNT:-0}" -lt 8 ]; then
+            echo "::error::walt_scx_guards.patch 未完整应用（找到 ${GUARD_COUNT:-0} 处，期望 8 处）"
+            exit 1
+          fi
+          grep -n 'WALT_SCX_GUARD' kernel/sched/core.c
+          if ! grep -q 'do_enqueue_task(rq, p, SCX_ENQ_LAST, -1)' kernel/sched/ext.c; then
+            echo "::error::put_prev_task_scx 缺少 6.12 的 SCX_ENQ_LAST 分支"
+            exit 1
+          fi
 
       - name: 🧪 ABI precheck (刷机前 ABI 预检)
         if: ${{ env.ENABLE_HMBIRD_EXT != 'true' }}

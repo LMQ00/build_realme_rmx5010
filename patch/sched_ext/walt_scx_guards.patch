@@ -1,0 +1,88 @@
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -2200,9 +2200,15 @@
+ 	}
+ 
+ 	uclamp_rq_inc(rq, p);
+-	trace_android_rvh_enqueue_task(rq, p, flags);
++	/* WALT_SCX_GUARD: 6.12 WALT returns early for task_on_scx(p); the
++	 * prebuilt OPLUS sched-walt.ko lacks that check, so skip it here. */
++	if (!task_on_scx(p))
++		trace_android_rvh_enqueue_task(rq, p, flags);
+ 	p->sched_class->enqueue_task(rq, p, flags);
+-	trace_android_rvh_after_enqueue_task(rq, p, flags);
++	/* WALT_SCX_GUARD: keep ext tasks out of the legacy OPLUS vendors'
++	 * per-task bookkeeping (sched_assist ux tree etc.). */
++	if (!task_on_scx(p))
++		trace_android_rvh_after_enqueue_task(rq, p, flags);
+ 
+ 	if (sched_core_enabled(rq))
+ 		sched_core_enqueue(rq, p);
+@@ -2222,7 +2228,10 @@
+ 	}
+ 
+ 	uclamp_rq_dec(rq, p);
+-	trace_android_rvh_dequeue_task(rq, p, flags);
++	/* WALT_SCX_GUARD: see enqueue_task(); a double dequeue of an ext task
++	 * in sched-walt.ko's prev_on_rq ledger triggers WALT_BUG/panic. */
++	if (!task_on_scx(p))
++		trace_android_rvh_dequeue_task(rq, p, flags);
+ 	p->sched_class->dequeue_task(rq, p, flags);
+ 	trace_android_rvh_after_dequeue_task(rq, p, flags);
+ }
+@@ -3565,7 +3574,9 @@
+ 		rseq_migrate(p);
+ 		sched_mm_cid_migrate_from(p);
+ 		perf_event_task_migrate(p);
+-		trace_android_rvh_set_task_cpu(p, new_cpu);
++		/* WALT_SCX_GUARD: 6.12 WALT ignores ext tasks here. */
++		if (!task_on_scx(p))
++			trace_android_rvh_set_task_cpu(p, new_cpu);
+ 	}
+ 
+ 	__set_task_cpu(p, new_cpu);
+@@ -4555,7 +4566,9 @@
+ 		 */
+ 		smp_cond_load_acquire(&p->on_cpu, !VAL);
+ 
+-		trace_android_rvh_try_to_wake_up(p);
++		/* WALT_SCX_GUARD: 6.12 WALT ignores ext tasks here. */
++		if (!task_on_scx(p))
++			trace_android_rvh_try_to_wake_up(p);
+ 
+ 		cpu = select_task_rq(p, p->wake_cpu, wake_flags | WF_TTWU);
+ 		if (task_cpu(p) != cpu) {
+@@ -5213,7 +5226,9 @@
+ 	rq = __task_rq_lock(p, &rf);
+ 	update_rq_clock(rq);
+ 	post_init_entity_util_avg(p);
+-	trace_android_rvh_new_task_stats(p);
++	/* WALT_SCX_GUARD: 6.12 WALT ignores ext tasks here. */
++	if (!task_on_scx(p))
++		trace_android_rvh_new_task_stats(p);
+ 
+ 	activate_task(rq, p, ENQUEUE_NOCLOCK);
+ 	trace_sched_wakeup_new(p);
+@@ -6011,7 +6026,9 @@
+ 	psi_account_irqtime(rq, curr, NULL);
+ 
+ 	update_rq_clock(rq);
+-	trace_android_rvh_tick_entry(rq);
++	/* WALT_SCX_GUARD: 6.12 WALT skips ravg updates for an ext curr. */
++	if (!task_on_scx(rq->curr))
++		trace_android_rvh_tick_entry(rq);
+ 
+ 	thermal_pressure = arch_scale_thermal_pressure(cpu_of(rq));
+ 	update_thermal_load_avg(rq_clock_thermal(rq), rq, thermal_pressure);
+@@ -7078,7 +7095,10 @@
+ 	rq->last_seen_need_resched_ns = 0;
+ #endif
+ 
+-	trace_android_rvh_schedule(prev, next, rq);
++	/* WALT_SCX_GUARD: 6.12 WALT only accounts switches where the task is
++	 * not on ext; skip the whole event when either side is on ext. */
++	if (!task_on_scx(prev) && !task_on_scx(next))
++		trace_android_rvh_schedule(prev, next, rq);
+ 	if (likely(prev != next)) {
+ 		rq->nr_switches++;
+ 		/*

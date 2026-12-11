@@ -2404,12 +2404,16 @@ static void put_prev_task_scx(struct rq *rq, struct task_struct *p)
 		 * sched_class, %SCX_OPS_ENQ_LAST must be set. Tell
 		 * ops.enqueue() that @p is the only one available for this cpu,
 		 * which should trigger an explicit follow-up scheduling event.
+		 *
+		 * 6.6 calls put_prev_task() before pick_next_task(), so @next is
+		 * not available yet. Use an empty local DSQ as the 6.6
+		 * equivalent of "next will be below SCX"; this is the same
+		 * adaptation used by the OPLUS 6.6.118 sched_ext backport.
 		 */
-		/*
-		 * 6.6 calls put_prev_task() without the next task. Always ask
-		 * the BPF scheduler to re-enqueue and let core pick again.
-		 */
-		do_enqueue_task(rq, p, 0, -1);
+		if (list_empty(&rq->scx.local_dsq.list))
+			do_enqueue_task(rq, p, SCX_ENQ_LAST, -1);
+		else
+			do_enqueue_task(rq, p, 0, -1);
 	}
 }
 

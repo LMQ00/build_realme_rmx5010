@@ -79,6 +79,16 @@ else
 	die "vendor_ko_force_load.patch 无法应用（源码树不匹配）"
 fi
 
+echo "==> 对齐 6.12 WALT 的 task_on_scx() 早退（厂商 sched-walt.ko 无此检查）"
+if grep -q 'WALT_SCX_GUARD' "$KDIR/kernel/sched/core.c"; then
+	echo "    walt_scx_guards.patch 已存在，跳过"
+elif patch -d "$KDIR" -p1 --dry-run --forward -s < "$HERE/walt_scx_guards.patch" 2>/dev/null; then
+	patch -d "$KDIR" -p1 --forward -s < "$HERE/walt_scx_guards.patch"
+	echo "    walt_scx_guards.patch 已应用"
+else
+	die "walt_scx_guards.patch 无法应用（core patch 未应用或源码树不匹配）"
+fi
+
 echo "==> 安装 hmbird_II 模块源码"
 install -d "$KDIR/drivers/oplus/sched_ext"
 cp -a "$HERE/module/." "$KDIR/drivers/oplus/sched_ext/"
