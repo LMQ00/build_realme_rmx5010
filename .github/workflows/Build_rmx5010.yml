@@ -947,8 +947,8 @@ jobs:
           # walt_scx_guards.patch 在 vendor hook 调用点补齐同样的语义，缺了它
           # ext 任务会继续进 WALT 的 prev_on_rq/CFS 账本并 panic。
           GUARD_COUNT=$(grep -c 'WALT_SCX_GUARD' kernel/sched/core.c || true)
-          if [ "${GUARD_COUNT:-0}" -lt 8 ]; then
-            echo "::error::walt_scx_guards.patch 未完整应用（找到 ${GUARD_COUNT:-0} 处，期望 8 处）"
+          if [ "${GUARD_COUNT:-0}" -lt 9 ]; then
+            echo "::error::walt_scx_guards.patch 未完整应用（找到 ${GUARD_COUNT:-0} 处，期望 9 处）"
             exit 1
           fi
           grep -n 'WALT_SCX_GUARD' kernel/sched/core.c

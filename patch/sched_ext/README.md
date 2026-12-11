@@ -43,7 +43,7 @@ patch/sched_ext/
    `-ENOEXEC` 改成 `try_to_force_load()`（taint，要求
    `CONFIG_MODULE_FORCE_LOAD=y`）；
 7. 用 `walt_scx_guards.patch` 在 vendor hook 调用点复刻 6.12 WALT 的
-   `task_on_scx()` 早退（8 处 `WALT_SCX_GUARD`），见下文“与 6.6 预编译
+   `task_on_scx()` 早退（9 处 `WALT_SCX_GUARD`），见下文“与 6.6 预编译
    WALT 的集成”；
 8. 把 `module/` 拷到 `drivers/oplus/sched_ext/`，并在 `gki_defconfig` 打开
    `CONFIG_SCHED_CLASS_EXT=y`、`CONFIG_OPLUS_BSP_SCHED_EXT=m`、
@@ -285,13 +285,14 @@ symbol 里没有 `ext_sched_class`/`scx_enabled`/任何 scx 符号）。不能�
 也不能整目录搬运 6.12 的 `kernel/sched/walt/`：6.12 目录有 37 个文件，强依赖
 本树没有的 sched_assist/frame_boost/task_overload/pipeline 源码，搬进来会
 把整个 OPLUS vendor sched 栈拖进内核。因此 `walt_scx_guards.patch` 在
-**vendor hook 调用点**实现同一语义（`WALT_SCX_GUARD`，8 处）：
+**vendor hook 调用点**实现同一语义（`WALT_SCX_GUARD`，9 处）：
 
 | 调用点 | 6.12 WALT 对应行为 | 本机为什么必须跳过 |
 |---|---|---|
 | `android_rvh_enqueue_task` | `android_rvh_enqueue_task()` 开头 `task_on_scx(p)` 早退 | 本机唯一消费者是 sched-walt；否则 ext 任务进 `prev_on_rq`/CFS 账本 |
 | `android_rvh_after_enqueue_task` | 6.12 sched_assist 在 `enqueue_ux_thread()` 里 `task_on_scx()` 早退 | 本机 sched_assist 的 `test_task_is_fair()` 只看 prio，会把 ext 任务当 fair 插进 ux rbtree |
 | `android_rvh_dequeue_task` | 同上，dequeue 开头早退 | panic #1 的直接触发点；见下 |
+| `android_rvh_after_dequeue_task` | 6.12 sched_assist 在 dequeue 清理 ux 树；本机 schedtune 靠 after_enqueue/after_dequeue 成对 ±1 | 与 `after_enqueue_task` 对称跳过；fair→ext 的清理发生在 class 切换前的 fair dequeue，不会漏 |
 | `android_rvh_schedule` | 只有 prev/next 都在 ext 才整体早退，否则逐任务跳过 | 6.6 hook 没有逐回调过滤，任一侧 ext 就跳过整个事件 |
 | `android_rvh_set_task_cpu` | `android_rvh_set_task_cpu()` 早退 | WALT 的 busy-time 迁移账本 |
 | `android_rvh_try_to_wake_up` | `android_rvh_try_to_wake_up()` 早退 | WALT related-thread-group 账本 |
@@ -405,10 +406,12 @@ panic 会回来。
    `tools/dtbo/README.md`），否则模块 `hmbird_common_init()` 直接返回
    `-1`，不会注册 kfunc。
 6. **用户态**：`libhmbirdm.so`/APEX 的管理器与云控不在本目录范围内。
-7. **WALT guard 的行为差异**：`after_enqueue_task`/`try_to_wake_up` 被整体
-   跳过时，close_loop/schedtune/frame_boost 这些 6.12 里仍会处理 ext 任务的
-   模块在本机也看不到 ext 任务；`schedule` 在任一侧是 ext 时整事件跳过，
-   fair 那一侧的 WALT ravg 会少记一次；`android_vh_scheduler_tick` 没有
-   过滤，WALT 的 tick 路径仍会看到 ext `rq->curr`。这些是 hook 层无法按
-   回调粒度过滤造成的，静态上不再触碰 CFS list/`prev_on_rq`，但真机上
-   jank/提频行为需要按 FLASH.md 的只读取证清单复核。
+7. **WALT guard 的行为差异**：`after_enqueue_task`/`after_dequeue_task`/
+   `try_to_wake_up` 被整体跳过时，close_loop/schedtune/frame_boost 这些
+   6.12 里仍会处理 ext 任务的模块在本机也看不到 ext 任务；schedtune 的
+   每 CPU 计数靠这对 hook 成对 ±1，所以两边必须一起跳过，否则会单边
+   压低 boost 计数。`schedule` 在任一侧是 ext 时整事件跳过，fair 那一侧的
+   WALT ravg 会少记一次；`android_vh_scheduler_tick` 没有过滤，WALT 的
+   tick 路径仍会看到 ext `rq->curr`。这些是 hook 层无法按回调粒度过滤
+   造成的，静态上不再触碰 CFS list/`prev_on_rq`，但真机上 jank/提频行为
+   需要按 `WALT_VERIFY.md` 的只读取证清单复核。

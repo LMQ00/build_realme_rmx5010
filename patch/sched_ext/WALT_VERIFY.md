@@ -85,8 +85,9 @@ adb shell 'su -c "cat /proc/sys/kernel/tainted"'
 
 - `android_vh_scheduler_tick` 没有做 ext 过滤（它同时被 memlat/close_loop/
   sched_assist/schedinfo 使用），WALT 的 tick 路径仍会看到 ext `rq->curr`；
-- `after_enqueue_task`/`try_to_wake_up` 跳过时，close_loop/schedtune/
-  frame_boost 也看不到 ext 任务；
+- `after_enqueue_task`/`after_dequeue_task`/`try_to_wake_up` 跳过时，
+  close_loop/schedtune/frame_boost 也看不到 ext 任务；schedtune 的每 CPU
+  计数靠 after_enqueue/after_dequeue 成对 ±1，两边必须一起跳过；
 - `schedule` 在任一侧是 ext 时整事件不投给 vendor hook，fair 任务那一侧的
   WALT ravg 会少记一次；
 - `android_rvh_account_irq` 的早退暂未加。
