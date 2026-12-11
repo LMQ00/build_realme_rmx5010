@@ -678,6 +678,28 @@ BPF 的 4 处同款 clamp 指令顺序改成“分支之后再 spill”
 拒绝打包，避免把未修的 libhmbirdm 当成可加载版本。**这是本插件版本专属的
 二进制补丁，换 OTA 的 libhmbirdm.so 必须重新核对**。
 
+#### 2026-12-11 CI 复核（push 触发，run 48744907899）
+
+任务分支推 `7a00096` 触发 `Build_rmx5010`（`enable_hmbird_ext=true`、
+`enable_bbg=false`），构建成功。新增的
+`tools/hmbird/check_btf_tracepoints.py` 直接解析 `out/vmlinux` 的 `.BTF`，
+7 个 tp_btf 原型全部 PASS：
+
+```text
+PASS btf_trace_hmbird_dispatch_enqueue_locked:
+     ['PTR(STRUCT(scx_dispatch_q))', 'PTR(STRUCT(task_struct))']
+PASS btf_trace_hmbird_task_can_run_on_rq:
+     ['PTR(STRUCT(task_struct))', 'PTR(STRUCT(rq))']
+PASS btf_trace_hb_sched_switch:
+     ['INT(unsigned int)', 'PTR(STRUCT(task_struct))', 'PTR(STRUCT(task_struct))']
+PASS btf_trace_hmbird_uclamp_ctrl_update / feature_params_update /
+     update_camera_sub_scene / config_cam_task_effect
+```
+
+在旧内核 BTF 上跑同一脚本会准确报出上一版的三处错误（dispatch/task_can 都是
+task*、hb_sched_switch 是 bool+4 参），说明该检查不是只查名字。
+本次 AK3 在 kit 里的 sha256 为 `9ae729a9…`。
+
 #### 已知风险
 
 - 17.0 BPF 对象按 6.12/Android 17 编译，虽然 CO-RE 字段引用（`task_struct`/
