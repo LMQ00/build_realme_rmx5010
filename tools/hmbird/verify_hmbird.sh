@@ -310,6 +310,12 @@ fi
 SCENE=/system_ext/etc/sys_hummingbird_scene_config.xml
 SCENE_ATTACHED=$(getprop persist.sys.oplus.hmbird.bpf.scene.attached)
 info "persist.sys.oplus.hmbird.bpf.scene.attached=${SCENE_ATTACHED:-<无>}"
+RUS_ROWS=$(content query --uri content://com.oplus.romupdate.provider.db/update_list 	--where "filterName='sys_hummingbird_scene_config'" 2>/dev/null | grep -c '^Row')
+if [ "${RUS_ROWS:-0}" -gt 0 ]; then
+	warn "RUS 有 ${RUS_ROWS} 条 sys_hummingbird_scene_config，云 XML 会覆盖本地 XML"
+else
+	pass "RUS 没有 sys_hummingbird_scene_config，本地 XML 是实际来源"
+fi
 if [ -r "$SCENE" ]; then
 	pass "场景配置在位：$SCENE"
 	info "场景数：$(grep -c '<scene ' "$SCENE" 2>/dev/null)，hmbird state=true 的 sched 配置数：$(grep -c '<hmbird state="true"' "$SCENE" 2>/dev/null)"
@@ -326,8 +332,12 @@ fi
 # sys_game_manager_config.json 也没有 hmbird 字段。游戏只能靠 RUS 云 XML
 # 或本地合并 XML（固定 id=10/20/30/40，需 packagename+activity+delay），
 # 且 RUS 非空时本地 XML 会被忽略。
-if [ -r /my_product/etc/extension/sys_hummingbird_scene_config.xml ]; then
-	info "另有 my_product 扩展场景：$(grep -c '<scene ' /my_product/etc/extension/sys_hummingbird_scene_config.xml 2>/dev/null) 个"
+EXT_SCENE=/my_product/etc/extension/sys_hummingbird_scene_config.xml
+if [ -r "$EXT_SCENE" ]; then
+	info "my_product 扩展场景：$(grep -c '<scene ' "$EXT_SCENE" 2>/dev/null) 个，hmbird state=true 的 sched 数：$(grep -c '<hmbird state="true"' "$EXT_SCENE" 2>/dev/null)"
+	grep -oE '<scene id="[0-9]+" description="[^"]+"' "$EXT_SCENE" 2>/dev/null | sed 's/^/         /'
+else
+	warn "没有 $EXT_SCENE：游戏 scene 无法从本地扩展加载（system_ext 只有相机 50/90）"
 fi
 if [ -r /proc/oplus_hmbird/manager_info ]; then
 	info "manager_info 场景行：$(grep -c -E '^[0-9]{4}-' /proc/oplus_hmbird/manager_info 2>/dev/null)"

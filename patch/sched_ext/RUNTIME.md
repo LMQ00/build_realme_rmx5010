@@ -522,6 +522,35 @@ hmbird（风驰）不是“开机就一直按 hmbird 调频”的常驻 governor
    云 XML 即使拿到，也要看游戏 scene 是否复用 10/20/30/40 槽位、activity
    是否匹配，否则 `checkHmbirdScene()` 仍不会命中。
 
+### 5.9 真机 RUS provider / 本地 XML 实测（RMX5010 17.0.1.200，2026-12-11）
+
+手机重新接上后只读确认：
+
+1. `com.oplus.romupdate` **已安装并在跑**（pid 8646），provider authority
+   `com.oplus.romupdate.provider.db` 可查；`update_list` 共 102 条 filter，
+   但 **没有 `sys_hummingbird_scene_config`**，`filterName`/`filtername` 精确
+   查询都返回 `No result found`。因此当前 hmbird 的场景来源只有本地 XML，
+   不是云 XML。
+2. 本地 scene：
+   - `/system_ext/etc/sys_hummingbird_scene_config.xml` 只有
+     `id=50 video_4k60`（state=false）与 `id=90 burstcapture`（state=true）；
+   - `/my_product/etc/extension/sys_hummingbird_scene_config.xml` **不存在**，
+     所以 realme 没有微信/抖音多媒体 scene，也没有游戏 scene。
+   本地回退路径可用，但 `/my_product` 是 EROFS（`ro`），不能直接写入。
+3. 游戏实测：`com.tencent.tmgp.sgame` 已安装，
+   `cmd package resolve-activity -brief` 返回
+   `com.tencent.tmgp.sgame/.SGameActivity`；按 `game_scene_sample.xml`
+   生成了 `tools/hmbird/game_scene_sgame.xml`（id=20、全屏、
+   `delay=0`、`packagename=com.tencent.tmgp.sgame`、
+   `activity=com.tencent.tmgp.sgame.SGameActivity`、`hmbird state=true`）。
+4. 落地条件：`HmbirdRusParser` 只在 system_server init / RUS 更新时解析；
+   把文件放进 `/my_product/etc/extension` 后需要重启（或等 RUS 更新）才会
+   被读取。由于 `/my_product` 只读，实际落地要走 KernelSU/Magisk 的
+   `my_product` overlay（是否支持需真机验证）或临时 remount（本轮禁止写，
+   未执行）。**本轮没有写设备，也没有验证游戏 attach。**
+5. 如果后续 RUS 出现 `sys_hummingbird_scene_config`，云 XML 会覆盖本地；
+   当前实测没有，所以本地游戏 scene 是可行的回退，不是已生效结论。
+
 ## 6. 现有 FLASH.md 验证项的边界
 
 `FLASH.md` 第 3 节的检查只能证明“内置 hmbird_II 初始化 + 控制面出现 +
