@@ -86,6 +86,14 @@ static int walt_cpufreq_cycle_cntr_driver_probe(struct platform_device *pdev)
 	int ret = -ENODEV, index, cpu;
 	struct walt_sched_cluster *cluster;
 
+	/*
+	 * built-in WALT 的驱动注册早于 cluster topology 时，cluster_head 还是
+	 * 空的：此时 probe 会把 cpufreq_data 全零的查表函数装成回调。让
+	 * platform bus 延期重试，等 walt_update_cluster_topology() 之后再绑。
+	 */
+	if (!num_sched_clusters)
+		return -EPROBE_DEFER;
+
 	for_each_sched_cluster(cluster) {
 		cpu = cluster_first_cpu(cluster);
 		cpu_np = of_cpu_device_node_get(cpu);

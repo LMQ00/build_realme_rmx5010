@@ -73,6 +73,13 @@ static int walt_gclk_cycle_counter_driver_probe(struct platform_device *pdev)
 	int ret = -ENODEV, index;
 	struct walt_sched_cluster *cluster;
 
+	/*
+	 * 同 walt_cpufreq_cycle_cntr_driver：cluster topology 没建立时 probe
+	 * 会在空 cluster_head 上遍历并装出全零的回调，交给 deferred probe 重试。
+	 */
+	if (!num_sched_clusters)
+		return -EPROBE_DEFER;
+
 	for_each_sched_cluster(cluster) {
 		index = topology_cluster_id(cpumask_first(&cluster->cpus));
 		res = platform_get_resource(pdev, IORESOURCE_MEM, index);

@@ -76,11 +76,29 @@ if [ -f "$DEFCONFIG" ]; then
 		sed -i '/^# CONFIG_SCHED_WALT is not set$/d' "$DEFCONFIG"
 		echo "    - # CONFIG_SCHED_WALT is not set"
 	fi
+	# 对照变体（CI: walt_init_mode=init-only）：WALT 仍编进 vmlinux、仍导出
+	# 符号，仍做早期初始化（cluster/topology/walt_rq/sysctl/cycle counter），
+	# 但不注册任何调度 hook、不起 drain 线程、不注册 walt governor。
+	# 默认（0/未设置）是完整初始化。
+	if [ "${WALT_INIT_ONLY:-0}" = "1" ]; then
+		if ! grep -qx 'CONFIG_WALT_INIT_ONLY=y' "$DEFCONFIG"; then
+			printf '%s\n' 'CONFIG_WALT_INIT_ONLY=y' >> "$DEFCONFIG"
+			echo "    + CONFIG_WALT_INIT_ONLY=y（对照变体：只做早期初始化、不接管调度）"
+		fi
+	else
+		sed -i '/^CONFIG_WALT_INIT_ONLY=y$/d' "$DEFCONFIG"
+		echo "    WALT 初始化：完整（早期初始化 + 注册调度 hook/governor）"
+	fi
 else
 	echo "    警告: 缺少 $DEFCONFIG，跳过 defconfig（CI 全量源码树中会写入）"
 fi
 
 echo "==> 完成"
 echo "    内核内 WALT: kernel/sched/walt（CONFIG_SCHED_WALT=y，task_on_scx 过滤已开）"
+if [ "${WALT_INIT_ONLY:-0}" = "1" ]; then
+	echo "    WALT 初始化: 对照变体 CONFIG_WALT_INIT_ONLY=y（只做早期初始化、不接管调度）"
+else
+	echo "    WALT 初始化: 完整（built-in 用 late_initcall_sync 注册 hook，walt_init 由 topology hook 调度）"
+fi
 echo "    厂商 sched_walt.ko: insmod 成功但 init/导出被清空（libmodprobe 硬依赖不断）"
 echo "    构建: make ARCH=arm64 LLVM=1 O=out gki_defconfig && make ... Image"

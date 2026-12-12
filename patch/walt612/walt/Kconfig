@@ -13,6 +13,23 @@ config SCHED_WALT
 	used to guide task placement as well as task frequency requirements
 	for cpufreq governors.
 
+config WALT_INIT_ONLY
+	bool "WALT bring-up control: early init only, do not take over scheduling"
+	depends on SCHED_WALT
+	default n
+	help
+	  Bring-up control variant for the in-tree WALT. walt_init() still builds
+	  the cluster topology, per-cpu walt_rq, /proc/sys/walt and the cycle
+	  counters, but it does not register any scheduling hook (tick, enqueue,
+	  placement, load balance, halt, binder), does not start the drain
+	  thread, does not run the stop_machine task-load pass and does not
+	  register the walt cpufreq governor. WALT therefore keeps its exported
+	  symbols for the vendor KO consumers but never takes over scheduling.
+
+	  This is only for telling "built-in WALT early init hangs the boot"
+	  apart from "WALT hangs the boot once it takes over scheduling".
+	  Normal builds must leave it off.
+
 config SCHED_WALT_DEBUG
 	tristate "WALT debug module"
 	depends on SCHED_WALT
