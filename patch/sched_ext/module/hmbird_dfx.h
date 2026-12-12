@@ -29,6 +29,8 @@
 #define MANAGER_HB_FEED_PROC "manager_hb_feed"
 #define MANAGER_PID_PROC "manager_pid"
 #define GPA_PID_PROC "gpa_pid"
+#define PARAMS_BACKUP_PROC "params_backup"
+#define PARAMS_BACKUP_MAX_LEN 4096
 #define NOTIFY_SIGNAL SIGUSR1
 
 enum SCENE_TYPES {

@@ -1,166 +1,108 @@
-# RMX5010 刷写清单（sched_ext + hmbird_II）
+# RMX5010 刷写清单
 
-本清单对应 `enable_hmbird_ext=true` 构建路径。工具会把它连同产物哈希一起
-重新生成为 `FLASH.md`：
+本文件是 `tools/flash/build_flash_kit.py` 生成产物的示例/占位；仓库不再保存带
+固定 AK3 哈希的清单，避免把旧内核包误当成当前构建。实际刷机时用 CI 的
+`enable_hmbird_ext=true` AK3、原厂 `dtbo.img` 和用户态模块重新生成：
 
 ```bash
 python3 tools/flash/build_flash_kit.py \
   --stock-dtbo  /path/dtbo.img \
   --ak3         /path/AK3_<ksuver>_realme_GT7pro_BakaSU.zip \
-  --hmbird-ksu  /path/hmbird_II_ksu-6.6.118.zip \
+  --hmbird-userspace /path/hmbird_userspace_ksu-6.6.118-17.zip \
   --lz4-ksu     /path/lz4kds-ksu-6.6.118.zip \
-  --out         ./out/flash-kit
+  --out         ./out/rmx5010-hmbird-kit
 ```
 
-要求 `dtc >= 1.7.1`；本仓库不执行刷机，下面的命令由用户自己执行。
+要求：
 
-## 0. 组合与落点
+- AK3 必须由本分支 `enable_hmbird_ext=true` 构建，且包内含
+  `hmbird_builtin.txt`（`hmbird_builtin=CONFIG_OPLUS_BSP_SCHED_EXT=y`）；
+  工具会拒绝旧的 `=m` AK3。
+- `dtbo.img` 用设备当前 ROM 的原厂镜像；工具输出整分区 25,165,824 字节并保留
+  `0x703000` 的 AVB0 尾部、更新 AVB 尺寸/摘要。
+- hmbird_II 已编进内核，清单里不再有独立 hmbird_II 模块；只需用户态
+  `hmbird_userspace_ksu-*.zip`。17.0 模块用 `-17.zip`，16.0 模块保持原文件名。
+- 生成的 `FLASH.md` 会带本次产物的 sha256 与逐分区步骤；以生成版为准。
 
-| 顺序 | 文件 | 写到哪个分区 | 关键要求 |
-|---|---|---|---|
-| 1 | `dtbo_hmbird_ext.img` | `dtbo`（A/B：`dtbo_a` / `dtbo_b`） | 必须注入 `version_type=HMBIRD_OGKI` + `config_type=HMBIRD_EXT` |
-| 2 | `AK3_<ksuver>_realme_GT7pro_BakaSU.zip` | `boot` / `init_boot`（AK3 自己判断） | 必须含 `ext_sched_class`、`CONFIG_MODULE_FORCE_LOAD=y`、关闭 `CONFIG_HMBIRD_SCHED` |
-| 3 | `lz4kds-ksu-6.6.118.zip` | 不写分区（KernelSU 模块，early-init） | 可选；基线同款 zram 接管 |
-| 4 | `hmbird_II_ksu-6.6.118.zip` | 不写分区（KernelSU 模块，early-init） | 必须在内核启动后安装；模块会检查 dtbo 的 `config_type` |
+## WALT：内核内实现，厂商 KO 不再加载
 
-GitHub artifact 外面还有一层 zip：`LZ4KDS_module_realme_GT7pro.zip` 里是
-`lz4kds-ksu-6.6.118.zip`，`hmbird_II_ksu_realme_GT7pro.zip` 里是
-`hmbird_II_ksu-6.6.118.zip`。KernelSU 管理器要装内层模块 zip。
-
-## 1. 刷前准备
-
-- bootloader 已解锁，AVB 验证已关闭（改 dtbo 会让原 AVB footer 失效）。
-- 至少保留 `boot` / `init_boot` / `dtbo` / `vendor_boot` / `vendor_dlkm` 的
-  原厂镜像。
+`enable_hmbird_ext=true` 的 AK3 里 WALT 已换成 6.12 源码进树
+（`CONFIG_SCHED_WALT=y`，见 `patch/walt612/README.md`）。开机后应满足：
 
 ```bash
-adb shell 'su -c "mkdir -p /sdcard/rmx5010-backup"'
-for p in boot init_boot dtbo vendor_boot vendor_dlkm; do
-  adb shell "su -c \"dd if=/dev/block/by-name/${p}\$(getprop ro.boot.slot_suffix) of=/sdcard/rmx5010-backup/${p}.img\""
-  adb pull "/sdcard/rmx5010-backup/${p}.img" "./rmx5010-backup-${p}.img"
-done
-fastboot getvar current-slot
+adb shell 'su -c "lsmod | grep sched_walt"'            # 有，但 Used by 必须是 0
+adb shell 'su -c "cat /sys/module/sched_walt/initstate"' # live
+adb shell 'su -c "ls /proc/sys/walt"'                    # 存在
+adb shell 'su -c "cat /sys/devices/system/cpu/cpufreq/policy0/scaling_available_governors"'  # 含 walt
+adb shell 'su -c "dmesg | grep \"vendor copy loaded without init\""'
 ```
 
-## 2. 刷写顺序
+vendor_boot 的 `modules.dep` 把 `ufs_qcom` 等硬挂在 `sched-walt.ko` 上，所以
+本版让它的 insmod 成功、只跳过 init 并摘掉导出（`Used by=0`），
+**不要**因为 `lsmod` 里有 `sched_walt` 就判成旧内核；判据是 dmesg 那条
+`vendor copy loaded without init` 和 `Used by=0`。若 `Used by` 非 0 或没有
+那条日志，说明刷的不是这版内核（或 `CONFIG_SCHED_WALT` 没生效），不要继续
+attach。attach 后的稳定/崩溃判据、观察窗口与下一步见
+`patch/walt612/WALT_VERIFY.md`：崩溃看
+`/data/persist_log/backup/SYSTEM_LAST_KMSG.txt`，**不要**用 pstore 的损坏
+副本和 `persist...panic.count`。
 
-### 第 1 步：DTBO
+## 17.0 manager 与 16.0 回退
+
+这一版把用户态从一加15 **16.0** 的 `libhmbird_v1/v2.so` 切到 **17.0** 的
+`libhmbirdm.so`。原因是 16.0 插件在 RMX5010 上收到场景会确定性 SIGSEGV
+（`HmbirdSceneProcessor::processSceneEnter+352`），而 17.0 插件与 17.0
+HAL/XML 同代。内核侧相应补了 17.0 需要的节点、kfunc 和 tracepoint，
+见 `patch/sched_ext/RUNTIME.md` 的 5.10。
+
+构建两个版本的模块（需要先从对应 OTA 解出文件）：
 
 ```bash
-fastboot flash dtbo dtbo_hmbird_ext.img
-fastboot reboot bootloader
+# 17.0（推荐）
+python3 tools/hmbird/build_userspace_module.py \
+  --manager17    /path/plk110-17.0/se/bin/oplusHmbirdBpfManager \
+  --lib-hmbirdm  /path/plk110-17.0/apex_hm/libhmbirdm.so \
+  --out          out/hmbird-userspace-17
+
+# 16.0（回退用，保留旧 zip 即可）
+python3 tools/hmbird/build_userspace_module.py \
+  --manager /path/plk110-16.0/se/bin/oplusHmbirdBpfManager \
+  --lib-v1  /path/plk110-16.0/se/lib64/libhmbird_v1.so \
+  --lib-v2  /path/plk110-16.0/se/lib64/libhmbird_v2.so \
+  --out     out/hmbird-userspace-16
 ```
 
-`fastboot flash dtbo` 写当前槽；也可以显式
-`fastboot flash dtbo_a dtbo_hmbird_ext.img`（或 `dtbo_b`）。
+两个模块的 id 都是 `hmbird_userspace`；在 KernelSU 管理器里安装另一个 zip
+即完成切换（会覆盖模块目录）。从 17.0 回 16.0 时，16.0 的
+`post-fs-data.sh` 会重新钉 `force_version(_num)`；从 16.0 升 17.0 时，17.0 会把
+它们清成 false/0，17.0 不读这两个属性。
 
-### 第 2 步：内核
+17.0 stub 只认 `/apex/vendor.oplus.hmbird/lib64/libhmbirdm.so` 与
+`/system_ext/lib64/libhmbirdm.so`，realme 的 `/system_ext` 只读且没有该库；
+模块打包时把第二条路径等长改成 `/data/adb/hm/libhmbirdm.so`，
+`run.sh` 启动前复制插件到那里。这是模块本地副本，不改 vendor 分区。
 
-```bash
-adb push AK3_<ksuver>_realme_GT7pro_BakaSU.zip /sdcard/
-```
+### 本轮修复（2026-12-11 真机刷入后）
 
-在 BakaSU/KernelSU 管理器里“安装 → 从本地安装”选这个 zip，或使用支持
-AnyKernel3 的 recovery 刷入。它只写 boot/init_boot，不碰 dtbo 和
-vendor_dlkm。重启；**内核没起来不要继续装模块**。
+- `hmbird_dispatch_enqueue_locked` / `hmbird_task_can_run_on_rq` 的 tracepoint
+  原型按 17.0 内嵌源码改成 `(struct scx_dispatch_q *, struct task_struct *)`
+  与 `(struct task_struct *, struct rq *)`；`hb_sched_switch` 收敛成
+  `(u32, task *, task *)`。上一版猜成 `(task, task)`，verifier 报
+  `hb_bpf_dsq_first_task args#0 expected ... scx_dispatch_q but R1 has ... task_struct`。
+- 模块服务改为 `oneshot`，manager 失败只安静退出一次；run.log >4MB 自动滚到
+  `run.log.1`，不再每 5s 刷 2MB。
+- 17.0 multimedia 的 `curr_table[new_index]` 在 6.6 verifier 报 unbounded
+  （-13）；打包器把内嵌 BPF 4 处 clamp 改成“分支之后再 spill”，让
+  multimedia skeleton 也能过。换 OTA 的 libhmbirdm.so 需重新核对这 4 个
+  32B 序列（打包器会 fail-loud）。
+- verify_hmbird.sh：`content query` 显式 `< /dev/null`，避免 stdin 执行被
+  截断；governor=hmbird 时补 `policyN/hmbird/soft_freq_min_ua` 检查。
 
-### 第 3 步：LZ4KDS（可选）
+验证时先看 `/data/adb/modules/hmbird_userspace/run.log` 最后一次 start：
 
-把内层 `lz4kds-ksu-6.6.118.zip` 推到手机，在 KernelSU 管理器安装，重启。
-它和 hmbird_II 都走 early-init，但一个接管 zram、一个加载 sched_ext 模块，
-互不依赖。
-
-### 第 4 步：hmbird_II
-
-```bash
-adb push hmbird_II_ksu-6.6.118.zip /sdcard/
-```
-
-在 KernelSU 管理器安装，重启。安装脚本会检查：
-
-- `/proc/device-tree/soc/oplus,hmbird/config_type/type` 必须是
-  `HMBIRD_EXT`，否则直接 abort；
-- `/proc/kallsyms` 里必须有 `ext_sched_class`，否则 abort。
-
-模块把 KO 复制到 `/metadata/<ksu>/hmbird_ii/`，由 early-init 在 vendor init
-加载原厂同名 KO 之前 `insmod`，并把自带 KO bind mount 到
-`/lib/modules/oplus_bsp_sched_ext.ko` 和
-`/vendor_dlkm/lib/modules/oplus_bsp_sched_ext.ko`，避免被原厂模块抢占。
-
-## 3. 开机验证
-
-```bash
-# 1) dtbo 节点
-adb shell cat /proc/device-tree/soc/oplus,hmbird/version_type/type   # HMBIRD_OGKI
-adb shell cat /proc/device-tree/soc/oplus,hmbird/config_type/type    # HMBIRD_EXT
-
-# 2) 内核版本与强制加载
-adb shell uname -r
-adb shell cat /proc/sys/kernel/tainted
-# 非 0 是预期：原厂 KO 的 CRC 与 sched_ext 内核不一致，被强制加载打上 taint
-adb shell dmesg | grep -E "disagrees about version|kernel tainted" | tail
-
-# 3) 首阶段 KO 已加载（否则 /data 挂不上）
-adb shell lsmod | grep -E "ufs|iommu|pinctrl|clk" | head
-
-# 4) hmbird_II 已加载
-adb shell lsmod | grep oplus_bsp_sched_ext
-adb shell ls /proc/sys/hmbird_II
-adb shell cat /data/adb/modules/hmbird_ii/early.log
-# 期望最后一行：ok: oplus_bsp_sched_ext loaded
-adb shell dmesg | grep -Ei "hmbird|sched_ext" | tail -50
-# 不能出现：hmbird: sched_ext[init] no config dts.
-
-# 5) 调速器已由 hmbird_II 注册
-adb shell cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor   # hmbird
-adb shell cat /proc/sys/hmbird_II/hmbird_debug
-
-# 6) 风驰控制面
-adb shell ls /proc/sys/hmbird_II
-adb shell cat /proc/sys/hmbird_II/frame_per_sec
-adb shell dmesg | grep -Ei "hmbird_II|scx" | tail -50
-
-# 7) LZ4KDS（如果刷了）
-adb shell cat /sys/block/zram0/comp_algorithm
-adb shell cat /data/adb/modules/lz4kds/early.log
-```
-
-## 4. 回滚
-
-1. 管理器卸载 `hmbird_ii`（和可选的 `lz4kds`），重启。
-2. 回刷备份：
-
-```bash
-fastboot flash dtbo ./rmx5010-backup-dtbo.img
-fastboot flash boot ./rmx5010-backup-boot.img
-fastboot flash init_boot ./rmx5010-backup-init_boot.img
-fastboot flash vendor_boot ./rmx5010-backup-vendor_boot.img
-fastboot flash vendor_dlkm ./rmx5010-backup-vendor_dlkm.img
-fastboot reboot
-```
-
-只回刷内核时，Ace 6 内核仍能读 `version_type`，但不会加载 hmbird_II
-（没有 `sched_ext`），属于安全回退。
-
-## 5. 基线说明与边界
-
-用户提供的真机可开机基线（`AK3_35262_realme_GT7pro_BakaSU.zip`、
-`dtbo_hmbird_full_fit.img`、`LZ4KDS_module_realme_GT7pro.zip`）分析结论：
-
-- 基线内核版本串 `6.6.118-android15-8-g9bc34d5b0c79-abogki537459655-4k`，
-  其 LZ4KDS KO 的 `__versions` 里 `module_layout=0x4e276f37`、
-  `wake_up_process=0xa9b03a93`、`set_cpus_allowed_ptr=0x1f57234f`、
-  `sched_show_task=0x9d154c19`，与设备原厂 KO 一致；这是**不开 sched_ext**
-  的 Ace 6 内核，不是本清单的 ABI。
-- 基线 dtbo 只在 0x6018 的两个 entry 注入 `version_type=HMBIRD_OGKI`，
-  没有 `config_type`，不能直接用于 hmbird_II；本清单的 dtbo 两个节点都写。
-- 基线 LZ4KDS 是外层 artifact 套内层 `lz4kds-ksu-6.6.118.zip` 的 KernelSU
-  模块，early-init bind mount 接管 zram，不改分区。
-- 本清单的 sched_ext 内核会改变 `module_layout` 等 CRC（CI 实测
-  `0xabd4257a`），靠 `vendor_ko_force_load.patch` +
-  `CONFIG_MODULE_FORCE_LOAD=y` 让原厂首阶段 KO 以 taint 方式继续加载。
-  这是有意的取舍，不是 ABI 兼容；CI 的 ABI precheck 仍是告警。
-- 本清单不改 vendor_boot/vendor_dlkm 分区；原厂同名
-  `oplus_bsp_sched_ext.ko` 仍在 vendor_boot ramdisk 里，由 hmbird_II 模块
-  early-init 抢先加载/bind mount 替换。
-- 设备升级 OTA 后必须用新 ROM 的 `dtbo.img` 重新跑工具，不要复用旧 dtbo。
+- `0.2-r0` / `17.0 libhmbirdm.so` 开头 = 装的是 17.0 模块；
+- `failed to find kernel BTF type ID of 'hmbird_uclamp_ctrl_update'` 等 =
+  内核缺 17.0 tracepoint；
+- `not found in kernel or module BTFs` / `unknown kfunc` = 缺 17.0 kfunc；
+- `load_ret=1`（`/proc/oplus_hmbird/scene_stat`）与 `scx_enabled=1` 才是
+  BPF 调度器加载/挂载成功；只看到 manager 注册不算生效。

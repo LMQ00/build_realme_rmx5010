@@ -3,6 +3,12 @@ permissions:
   contents: read
   actions: write
 on:
+  # 推任务分支即触发一次 enable_hmbird_ext=true、enable_bbg=false 的构建。
+  # 只匹配移植分支，避免普通分支/文档提交也消耗 Actions。
+  push:
+    branches:
+      - 'sl-port-hmbird-sched-**'
+      - 'sl-hmbird-17-manager-**'
   workflow_dispatch:
     inputs:
       enable_release:
@@ -60,7 +66,7 @@ on:
         type: boolean
 
       enable_hmbird_ext:
-        description: "添加二代风驰（6.12 sched_ext + hmbird_II 模块，取代 Ace 6）"
+        description: "添加二代风驰（6.12 sched_ext + 内置 hmbird_II，取代 Ace 6）"
         required: true
         default: false
         type: boolean
@@ -74,20 +80,22 @@ on:
 
 jobs:
   build:
-    name: Build_${{ github.event.inputs.device_name }}
+    name: Build_${{ github.event_name == 'push' && 'realme_GT7pro' || github.event.inputs.device_name }}
     runs-on: ubuntu-latest
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-      DEVICES_NAME:           ${{ github.event.inputs.device_name }}
+      # push 触发时没有 workflow_dispatch 输入，这里给移植分支一组固定参数：
+      # realme_GT7pro + 二代风驰 + 关 BBG；其余保持默认。
+      DEVICES_NAME:           ${{ github.event_name == 'push' && 'realme_GT7pro' || github.event.inputs.device_name }}
       CUSTOM_KERNEL_SUFFIX:   ${{ github.event.inputs.custom_kernel_suffix }}
       CUSTOM_KERNEL_TIME:     ${{ github.event.inputs.custom_kernel_time }}
-      ENABLE_SUSFS:           ${{ github.event.inputs.enable_susfs }}
-      ENABLE_DROIDSPACES:     ${{ github.event.inputs.enable_droidspaces }}
-      ENABLE_REKERNEL:        ${{ github.event.inputs.enable_ReKernel }}
-      ENABLE_ADIOS:           ${{ github.event.inputs.enable_Adios }}
-      ENABLE_SCX:             ${{ github.event.inputs.enable_scx }}
-      ENABLE_HMBIRD_EXT:      ${{ github.event.inputs.enable_hmbird_ext }}
-      ENABLE_BBG:             ${{ github.event.inputs.enable_bbg }}
+      ENABLE_SUSFS:           ${{ github.event_name == 'push' && 'true' || github.event.inputs.enable_susfs }}
+      ENABLE_DROIDSPACES:     ${{ github.event_name == 'push' && 'false' || github.event.inputs.enable_droidspaces }}
+      ENABLE_REKERNEL:        ${{ github.event_name == 'push' && 'false' || github.event.inputs.enable_ReKernel }}
+      ENABLE_ADIOS:           ${{ github.event_name == 'push' && 'true' || github.event.inputs.enable_Adios }}
+      ENABLE_SCX:             ${{ github.event_name == 'push' && 'false' || github.event.inputs.enable_scx }}
+      ENABLE_HMBIRD_EXT:      ${{ github.event_name == 'push' && 'true' || github.event.inputs.enable_hmbird_ext }}
+      ENABLE_BBG:             ${{ github.event_name == 'push' && 'false' || github.event.inputs.enable_bbg }}
     outputs:
       ksuver: ${{ steps.ksu_step.outputs.ksuver }}
     steps:
@@ -99,11 +107,16 @@ jobs:
           set -euo pipefail
           bash -n patch/fengchi/apply_ace6_hmbird.sh
           bash -n patch/sched_ext/apply_sched_ext.sh
-          bash -n patch/sched_ext/package_ksu_module.sh
-          for f in patch/sched_ext/module_ksu/*.sh; do bash -n "$f"; done
+          bash -n patch/walt612/apply_walt612.sh
           python3 -m py_compile tools/dtbo/patch_hmbird_dtbo.py
           python3 -m py_compile tools/flash/build_flash_kit.py
+          python3 -m py_compile tools/hmbird/build_userspace_module.py
+          python3 -m py_compile tools/hmbird/check_btf_tracepoints.py
+          python3 -m unittest discover -s tools/dtbo -p 'test_*.py' 
           python3 -m unittest discover -s tools/flash -p 'test_*.py'
+          python3 -m py_compile tools/hmbird/build_userspace_module.py
+          python3 -m unittest discover -s tools/hmbird -p 'test_*.py'
+          sh -n tools/hmbird/verify_hmbird.sh
 
       - name: ⚙️ Set REPO_MANIFEST (设置对应机型配置文件)
         run: |
@@ -444,6 +457,13 @@ jobs:
           set -euo pipefail
           cd kernel_workspace
           bash "$GITHUB_WORKSPACE/patch/sched_ext/apply_sched_ext.sh" "$(pwd)/common"
+
+      - name: 🔧 Port 6.12 WALT into tree (WALT × sched_ext 共存)
+        if: ${{ env.ENABLE_HMBIRD_EXT == 'true' }}
+        run: |
+          set -euo pipefail
+          cd kernel_workspace
+          bash "$GITHUB_WORKSPACE/patch/walt612/apply_walt612.sh" "$(pwd)/common"
 
       - name: 🔧 Add Re-Kernel Support (添加 Re-Kernel 支持)
         if: ${{ env.ENABLE_REKERNEL == 'true' }}
@@ -922,6 +942,76 @@ jobs:
             fi
             grep " $s$" out/System.map
           done
+          # 一加 15 的 hmbird BPF 调度器（libhmbird_v1/v2、libhmbirdm）用到这两个
+          # 6.6 没有的核心 kfunc；缺了 struct_ops 会在 verifier 阶段加载失败。
+          for s in bpf_iter_bits_new bpf_iter_bits_next bpf_iter_bits_destroy bpf_cpumask_weight; do
+            if ! grep -q " $s$" out/System.map; then
+              echo "::error::System.map 缺少核心 kfunc $s（bpf_core_kfuncs.patch 没应用？）"
+              exit 1
+            fi
+            grep " $s$" out/System.map
+          done
+          # hmbird_II 编进 vmlinux：kfunc 必须出现在 System.map，否则用户态
+          # libbpf 解析 extern 时会报 not found in kernel or module BTFs。
+          for s in hmbird_prepare_and_check hb_bpf_cfg_coefficient_get \
+                   hb_bpf_task_prio_type hb_bpf_cfg_busy_pct_get \
+                   hb_bpf_boost_soft_min_freq \
+                   hb_bpf_cfg_camera_sub_scene hb_bpf_cfg_uclamp_ctrl_get \
+                   hb_bpf_consume_wake_boost hb_bpf_disallow_run_rq \
+                   hb_bpf_get_allow_mask hb_bpf_get_hmbird_feature_param \
+                   hb_bpf_sched_prop_update_masked; do
+            if ! grep -q " $s$" out/System.map; then
+              echo "::error::System.map 缺少内置 hmbird_II 符号 $s（CONFIG_OPLUS_BSP_SCHED_EXT 不是 y？）"
+              exit 1
+            fi
+            grep " $s$" out/System.map
+          done
+          if ! grep -qx "CONFIG_OPLUS_BSP_SCHED_EXT=y" out/.config; then
+            echo "::error::CONFIG_OPLUS_BSP_SCHED_EXT 不是 y，hmbird_II 没编进 vmlinux"
+            exit 1
+          fi
+          grep -x "CONFIG_OPLUS_BSP_SCHED_EXT=y" out/.config
+          # libhmbird_v2 的 struct_ops 带 cgroup_init；确认它进了内核 BTF。
+          # pahole 由 build-tools.zip 提供，不在 runner 默认 PATH。
+          PAHOLE="${GITHUB_WORKSPACE}/kernel_workspace/build-tools/bin/pahole"
+          if ! "$PAHOLE" -F btf -C sched_ext_ops out/vmlinux 2>/dev/null | grep -q "cgroup_init"; then
+            echo "::error::vmlinux BTF 的 struct sched_ext_ops 缺少 cgroup_init"
+            "$PAHOLE" -F btf -C sched_ext_ops out/vmlinux 2>&1 | head -30
+            exit 1
+          fi
+          # libhmbird_v2 的 tp_btf 程序按名字找内核 BTF：feature/busy_pct 与
+          # hb_sched_switch 三个 tracepoint 缺一个，hmbird_II skeleton 就 -22。
+          # pahole -F btf 的 C 输出去掉了未引用的 typedef，看不到 btf_trace_*；
+          # 直接查 vmlinux 的 BTF 字符串表（tracepoint 会让该 typedef 进 BTF）。
+          for tp in hmbird_feature_update hmbird_busy_pct_update hb_sched_switch \
+                    hmbird_uclamp_ctrl_update hmbird_feature_params_update \
+                    hmbird_update_camera_sub_scene hmbird_config_cam_task_effect \
+                    hmbird_dispatch_enqueue_locked hmbird_task_can_run_on_rq; do
+            if ! grep -a -q "btf_trace_$tp" out/vmlinux; then
+              echo "::error::vmlinux BTF 缺少 tracepoint $tp（v2 插件 tp_btf 无法 attach）"
+              exit 1
+            fi
+            echo "tracepoint $tp in vmlinux BTF"
+          done
+          # 只看 btf_trace_* 名字不够：17.0 真机曾因 dispatch/task_can 的
+          # TP_PROTO 参数类型猜错而 -22。直接解析 out/vmlinux 的 .BTF，
+          # 校验 btf_trace_* 的 typedef 原型（含隐藏 void* __data）。
+          python3 "${GITHUB_WORKSPACE}/tools/hmbird/check_btf_tracepoints.py" \
+            out/vmlinux
+          # v2 的 multimedia_select_cpu / hmbird_II 子程序需要 6.12 的
+          # BTF 指针参数与子程序返回时不再强制 RCU unlock 的语义。
+          grep -q '静态子程序接收指针参数' kernel/bpf/btf.c || {
+            echo "::error::verifier_subprog_args.patch 没应用（kernel/bpf/btf.c）"
+            exit 1
+          }
+          grep -q '!env->cur_state->curframe' kernel/bpf/verifier.c || {
+            echo "::error::verifier_subprog_args.patch 没应用（kernel/bpf/verifier.c）"
+            exit 1
+          }
+          grep -q 'reg_refine_neq_const' kernel/bpf/verifier.c || {
+            echo "::error::verifier_jne_bounds.patch 没应用（kernel/bpf/verifier.c）"
+            exit 1
+          }
           # 让 stock vendor_boot 的首阶段 KO 能过 check_version()；缺了这两项，
           # ufs/iommu/clk/pinctrl 会被 module_layout 拒绝，/data 挂不上。
           for cfg in "CONFIG_MODVERSIONS=y" "CONFIG_MODULE_FORCE_LOAD=y"; do
@@ -942,6 +1032,72 @@ jobs:
           fi
           awk '/randomized_struct_fields_end/{seen=1} /struct sched_ext_entity/ && /scx;/{if (seen) ok=1} END{exit ok?0:1}' \
             include/linux/sched.h || { echo "::error::task_struct.scx 不在结构体末尾"; exit 1; }
+          # 没有 BPF 调度器时必须跳过 ext 类，否则 sched_init() 类顺序 BUG
+          # 或 balance_scx() 解引用未初始化的 global_dsqs，开机直接 panic。
+          if ! grep -q '#elif defined(CONFIG_SCHED_CLASS_EXT)' kernel/sched/core.c; then
+            echo "::error::sched_init() 缺少 ext-only 类顺序检查"
+            exit 1
+          fi
+          if ! grep -q 'class == &ext_sched_class && !scx_enabled()' kernel/sched/sched.h; then
+            echo "::error::for_each_class() 没有在 scx_enabled() 前跳过 ext_sched_class"
+            exit 1
+          fi
+          # 内核内 WALT：6.12 源码 + task_on_scx() 过滤编进 vmlinux，
+          # 厂商 sched_walt.ko 由 kernel/module/main.c 空心化（insmod 成功、
+          # 跳过 init、摘掉导出），避免 libmodprobe 硬依赖断链。
+          for cfg in "CONFIG_SCHED_WALT=y" "CONFIG_OPLUS_FEATURE_SCHED_EXT=y"; do
+            if ! grep -qx "$cfg" out/.config; then
+              echo "::error::out/.config 缺少 $cfg"
+              exit 1
+            fi
+            grep -x "$cfg" out/.config
+          done
+          for sym in walt_update_task_ravg fixup_cumulative_runnable_avg update_history \
+                     walt_irq_work walt_module_init sched_ravg_window waltgov_cb_data \
+                     walt_trig_cpufreq_update walt_cl_update_util_ops; do
+            if ! grep -q " $sym$" out/System.map; then
+              echo "::error::System.map 缺少 WALT 符号 $sym"
+              exit 1
+            fi
+            grep " $sym$" out/System.map
+          done
+          SCX_FILTERS=$(grep -c 'task_on_scx' kernel/sched/walt/walt.c || true)
+          if [ "${SCX_FILTERS:-0}" -lt 20 ]; then
+            echo "::error::kernel/sched/walt/walt.c 的 task_on_scx 过滤只有 ${SCX_FILTERS:-0} 处（期望 >=20）"
+            exit 1
+          fi
+          python3 - <<'PY' || exit 1
+          import re, sys
+          src = open("kernel/sched/walt/walt.c", encoding="utf-8").read()
+          for fn in ("walt_update_task_ravg", "__walt_irq_work_locked",
+                     "fixup_walt_sched_stats_common", "android_vh_scheduler_tick",
+                     "android_rvh_account_irq"):
+              m = re.search(r"\n(?:static\s+)?(?:inline\s+)?[\w \*]+\b" + re.escape(fn) +
+                            r"\s*\([^;]*?\)\s*\{(.*?)\n\}", src, re.S)
+              if not m or "task_on_scx" not in m.group(1):
+                  print("::error::%s() 里没有 task_on_scx() 过滤" % fn)
+                  sys.exit(1)
+          PY
+          grep -n 'vendor copy loaded without init' kernel/module/main.c
+          grep -n 'mod->init = NULL' kernel/module/main.c
+          grep -n 'mod->num_syms = 0' kernel/module/main.c
+          # struct walt_rq 的厂商 BTF 偏移（bit 1216/1280/1344）与 size 664 由
+          # walt_module_init() 的 BUILD_BUG_ON 在编译期锁定；这里显式回显。
+          for off in 152 160 168; do
+            grep -q "offsetof(struct walt_rq, .*) != $off" kernel/sched/walt/walt.c || {
+              echo "::error::缺少 walt_rq 偏移 $off 的 BUILD_BUG_ON"
+              exit 1
+            }
+          done
+          grep -n 'sizeof(struct walt_rq) != 664' kernel/sched/walt/walt.c
+          if grep -q 'info->mod->init' kernel/module/main.c; then
+            echo "::error::厂商 init 不能用 early_mod_check 清（会被 apply_relocations 写回）"
+            exit 1
+          fi
+          if ! grep -q 'do_enqueue_task(rq, p, SCX_ENQ_LAST, -1)' kernel/sched/ext.c; then
+            echo "::error::put_prev_task_scx 缺少 6.12 的 SCX_ENQ_LAST 分支"
+            exit 1
+          fi
 
       - name: 🧪 ABI precheck (刷机前 ABI 预检)
         if: ${{ env.ENABLE_HMBIRD_EXT != 'true' }}
@@ -964,47 +1120,6 @@ jobs:
           python3 "${GITHUB_WORKSPACE}/patch/lz4kds/abi/check_abi.py" \
             --our-symvers out/vmlinux.symvers \
             --reference   "${GITHUB_WORKSPACE}/patch/lz4kds/abi/device_crc_reference.tsv"
-
-      - name: 🔧 Build hmbird_II module (编译 oplus_bsp_sched_ext.ko)
-        if: ${{ env.ENABLE_HMBIRD_EXT == 'true' }}
-        run: |
-          set -euo pipefail
-          export PATH="${GITHUB_WORKSPACE}/kernel_workspace/clang18/bin:${GITHUB_WORKSPACE}/kernel_workspace/build-tools/bin:$PATH"
-          cd kernel_workspace/common
-          # Makefile.modfinal needs scripts/module.lds from modules_prepare.
-          make LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
-            CC="$(pwd)/cc-wrapper" LD="$(pwd)/ld-wrapper" HOSTLD=ld.lld O=out \
-            modules_prepare
-          cp -f out/vmlinux.symvers out/Module.symvers
-          make -j$(nproc --all) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
-            CC="$(pwd)/cc-wrapper" LD="$(pwd)/ld-wrapper" HOSTLD=ld.lld O=out \
-            M=drivers/oplus/sched_ext modules
-          mkdir -p "${GITHUB_WORKSPACE}/sched_ext_module"
-          cp out/drivers/oplus/sched_ext/oplus_bsp_sched_ext.ko \
-            "${GITHUB_WORKSPACE}/sched_ext_module/"
-
-      - name: 📤 Upload hmbird_II module (上传 oplus_bsp_sched_ext.ko)
-        if: ${{ env.ENABLE_HMBIRD_EXT == 'true' }}
-        uses: actions/upload-artifact@v6
-        with:
-          name: hmbird_II_module_${{ env.DEVICES_NAME }}
-          path: ${{ github.workspace }}/sched_ext_module/*.ko
-          if-no-files-found: error
-
-      - name: 📦 Package hmbird_II KSU module (打包 hmbird_II 侧载模块)
-        if: ${{ env.ENABLE_HMBIRD_EXT == 'true' }}
-        run: |
-          set -euo pipefail
-          bash "${GITHUB_WORKSPACE}/patch/sched_ext/package_ksu_module.sh" \
-            "${GITHUB_WORKSPACE}/hmbird_ii_module" "${GITHUB_WORKSPACE}/sched_ext_module"
-
-      - name: 📤 Upload hmbird_II KSU module (上传 hmbird_II 侧载模块)
-        if: ${{ env.ENABLE_HMBIRD_EXT == 'true' }}
-        uses: actions/upload-artifact@v6
-        with:
-          name: hmbird_II_ksu_${{ env.DEVICES_NAME }}
-          path: ${{ github.workspace }}/hmbird_ii_module/*.zip
-          if-no-files-found: error
 
       - name: 🔧 Build LZ4KDS zram driver (编译 LZ4KDS 版 zram 驱动)
         run: |
@@ -1098,6 +1213,16 @@ jobs:
           ./main.bin "make_anykernel3"
           rm -rf ./main.bin
           
+      - name: 🏷️ Mark AK3 as built-in hmbird_II (标记 AK3)
+        if: ${{ env.ENABLE_HMBIRD_EXT == 'true' }}
+        run: |
+          set -euo pipefail
+          # GitHub artifact 会把 AnyKernel3/ 目录整体打成 AK3 zip，
+          # 所以标记文件直接放进目录，不要试图找内层 zip。
+          printf 'hmbird_builtin=CONFIG_OPLUS_BSP_SCHED_EXT=y\n' \
+            > AnyKernel3/hmbird_builtin.txt
+          cat AnyKernel3/hmbird_builtin.txt
+
       - name: 📤 Upload AnyKernel3 (上传 Anykernel3)
         uses: actions/upload-artifact@v6
         with:
@@ -1249,18 +1374,6 @@ jobs:
             fi
           done
 
-          # hmbird_II 侧载模块：enable_hmbird_ext=true 时才会有。
-          for hb_dir in ./release_assets/hmbird_II_ksu_*/; do
-            if [ -d "$hb_dir" ]; then
-              for z in "$hb_dir"*.zip; do
-                [ -f "$z" ] || continue
-                name=$(basename "$z")
-                echo "收集 hmbird_II 模块: $name"
-                cp -f "$z" "./release_assets/${name}"
-              done
-            fi
-          done
-
           # 列出所有待上传的文件
           echo ""
           echo "=== 待上传到 Release 的文件 ==="
@@ -1291,7 +1404,7 @@ jobs:
             FEATURES="${FEATURES}- ✅ ADIOS IO调度器"$'\n'
           fi
           if [ "${{ github.event.inputs.enable_hmbird_ext }}" = "true" ]; then
-            FEATURES="${FEATURES}- ✅ 二代风驰 (sched_ext + hmbird_II，需配合 HMBIRD_EXT dtbo)"$'\n'
+            FEATURES="${FEATURES}- ✅ 二代风驰 (sched_ext + 内置 hmbird_II，需配合 HMBIRD_EXT dtbo 与用户态模块)"$'\n'
           elif [ "${{ github.event.inputs.enable_scx }}" = "true" ] || [ "${{ github.event.inputs.enable_droidspaces }}" = "true" ]; then
             FEATURES="${FEATURES}- ✅ 完美风驰 (SCX)"$'\n'
           fi
@@ -1343,7 +1456,7 @@ jobs:
           ### 📋 安装方法 | Installation Guide
 
           1. 若你已刷入 BakaSU 内核，且 BakaSU 管理器已更新至最新版本，可在管理器中直接刷入 AnyKernel 刷机包并重启；
-          > **二代风驰（enable_hmbird_ext=true）**：必须先刷 dtbo（注入 HMBIRD_OGKI + HMBIRD_EXT），再刷本 AK3，最后安装 hmbird_II_ksu-*.zip 模块并重启；详细顺序见工具生成的 FLASH.md；
+          > **二代风驰（enable_hmbird_ext=true）**：hmbird_II 已编进内核；必须先刷 dtbo（注入 HMBIRD_OGKI + HMBIRD_EXT），再刷本 AK3，最后安装 hmbird_userspace_ksu-*.zip（manager + v1/v2 插件）并重启；详细顺序见工具生成的 FLASH.md；
           2. 由于 KernelSU 上游更新了元模块功能，最新版 KSU 管理器需要配合元模块 (metamodule) 才能正常挂载模块。目前的元模块包括 [meta overlayfs](https://github.com/KernelSU-Modules-Repo/meta-overlayfs), [mountify](https://github.com/backslashxx/mountify), [meta magicmount](https://github.com/7a72/meta-magic_mount/) 等。若你是第一次使用 KSU 或刚从旧版 KSU 管理器升级至新版，请先安装一个元模块；
           3. 若启用 Re-Kernel，需刷入配套Re-Kernel模块并配合 NoActive 软件使用，以提升后台冻结能力。
 
@@ -1363,7 +1476,7 @@ jobs:
           echo ""
 
           # 收集所有待上传的文件（仅 AK3 zip 和 Re-Kernel zip）
-          RELEASE_FILES=$(find ./release_assets -maxdepth 1 -type f \( -name 'AK3_*.zip' -o -name 'Re-Kernel-v*.zip' -o -name 'lz4kds-ksu-*.zip' -o -name 'hmbird_II_ksu-*.zip' \) 2>/dev/null || true)
+          RELEASE_FILES=$(find ./release_assets -maxdepth 1 -type f \( -name 'AK3_*.zip' -o -name 'Re-Kernel-v*.zip' -o -name 'lz4kds-ksu-*.zip' \) 2>/dev/null || true)
 
           if [ -z "$RELEASE_FILES" ]; then
             echo "::warning::没有找到待上传的发布文件"

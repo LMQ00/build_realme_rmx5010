@@ -1,0 +1,46 @@
+--- a/kernel/bpf/btf.c
++++ b/kernel/bpf/btf.c
+@@ -6922,7 +6922,6 @@
+ {
+ 	struct bpf_prog *prog = env->prog;
+ 	struct btf *btf = prog->aux->btf;
+-	bool is_global;
+ 	u32 btf_id;
+ 	int err;
+ 
+@@ -6936,8 +6935,12 @@
+ 	if (prog->aux->func_info_aux[subprog].unreliable)
+ 		return -EINVAL;
+ 
+-	is_global = prog->aux->func_info_aux[subprog].linkage == BTF_FUNC_GLOBAL;
+-	err = btf_check_func_arg_match(env, btf, btf_id, regs, is_global, true);
++	/* 6.12 允许静态子程序接收指针参数（按 BTF 类型大小做内存访问检查），
++	 * 6.6 只在 is_global 时放行。v2 插件的 multimedia_select_cpu 会以
++	 * map_value 指针调用静态的 hmbird_pick_idle_preempt_cpu_wrapper，
++	 * 6.6 会报 "reg type unsupported for arg#0 function ..."。
++	 */
++	err = btf_check_func_arg_match(env, btf, btf_id, regs, true, true);
+ 
+ 	/* Compiler optimizations can remove arguments from static functions
+ 	 * or mismatched type can be passed into a global function.
+--- a/kernel/bpf/verifier.c
++++ b/kernel/bpf/verifier.c
+@@ -17276,13 +17276,18 @@
+ 					return -EINVAL;
+ 				}
+ 
++				/* 锁只在最外层程序退出时检查；子程序返回时允许
++				 * 由调用者继续持有 RCU/spin lock（6.12 语义）。
++				 */
+ 				if (env->cur_state->active_lock.ptr &&
++				    !env->cur_state->curframe &&
+ 				    !in_rbtree_lock_required_cb(env)) {
+ 					verbose(env, "bpf_spin_unlock is missing\n");
+ 					return -EINVAL;
+ 				}
+ 
+ 				if (env->cur_state->active_rcu_lock &&
++				    !env->cur_state->curframe &&
+ 				    !in_rbtree_lock_required_cb(env)) {
+ 					verbose(env, "bpf_rcu_read_unlock is missing\n");
+ 					return -EINVAL;

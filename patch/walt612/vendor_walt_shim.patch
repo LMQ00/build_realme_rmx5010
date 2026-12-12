@@ -1,0 +1,35 @@
+--- a/kernel/module/main.c
++++ b/kernel/module/main.c
+@@ -3031,6 +3031,32 @@
+ 	/* Done! */
+ 	trace_module_load(mod);
+ 
++#if IS_ENABLED(CONFIG_SCHED_WALT)
++	/*
++	 * 厂商 sched_walt 空心化：让 insmod 成功（vendor_boot 的 modules.dep
++	 * 把 ufs_qcom/qcom_lpm/bwmon 等硬挂在它上面，硬依赖失败会断掉整批
++	 * 模块加载），但不执行厂商 init、也不导出它的符号。
++	 *
++	 * 位置很关键：厂商 KO 的 .gnu.linkonce.this_module 里 init/exit 是
++	 * R_AARCH64_ABS64 重定位（指向 init_module/cleanup_module），
++	 * apply_relocations() 会把它们写回最终模块内存；所以必须在
++	 * apply_relocations()/post_relocation() 之后、do_init_module() 之前
++	 * 清零，提前在 early_mod_check() 里清会被重定位覆盖。
++	 *
++	 * 摘掉导出表（num_syms/num_gpl_syms）则让 find_symbol() 只命中内核
++	 * 导出（它先查 vmlinux 再查模块）：register_scx_sched_gki_ops 等 6.6
++	 * 独有符号不会把原厂 oplus_bsp_sched_ext.ko 再引进来，其余 consumer
++	 * 统一绑定 vmlinux 里的 WALT。
++	 */
++	if (!strcmp(mod->name, "sched_walt")) {
++		mod->init = NULL;
++		mod->exit = NULL;
++		mod->num_syms = 0;
++		mod->num_gpl_syms = 0;
++		pr_info("sched_walt: vendor copy loaded without init; in-tree WALT owns hooks/governor\n");
++	}
++#endif
++
+ 	return do_init_module(mod);
+ 
+  sysfs_cleanup:

@@ -79,14 +79,66 @@ else
 	die "vendor_ko_force_load.patch 无法应用（源码树不匹配）"
 fi
 
-echo "==> 安装 hmbird_II 模块源码"
+echo "==> 回移 hmbird 调度器需要的核心 BPF kfunc"
+# 一加 15 的 libhmbird_v1/v2 与 libhmbirdm 的 BPF 调度器都调用
+# bpf_iter_bits_{new,next,destroy} 和 bpf_cpumask_weight；6.6.118 只回移了
+# 其它 bpf_cpumask_* / bpf_iter_num_*，这两个要自己补，否则 verifier 在
+# 加载 struct_ops 时就报 unknown kfunc。
+if grep -q 'bpf_iter_bits_new' "$KDIR/kernel/bpf/helpers.c" && \
+   grep -q 'bpf_cpumask_weight' "$KDIR/kernel/bpf/cpumask.c"; then
+	echo "    bpf_core_kfuncs.patch 已存在，跳过"
+elif patch -d "$KDIR" -p1 --dry-run --forward -s < "$HERE/bpf_core_kfuncs.patch" 2>/dev/null; then
+	patch -d "$KDIR" -p1 --forward -s < "$HERE/bpf_core_kfuncs.patch"
+	echo "    bpf_core_kfuncs.patch 已应用"
+else
+	die "bpf_core_kfuncs.patch 无法应用（源码树不匹配）"
+fi
+
+echo "==> 回移 6.12 的 BPF 子程序参数/RCU 退出语义"
+# v2 插件的 multimedia_select_cpu 用 map_value 指针调用静态子程序
+# hmbird_pick_idle_preempt_cpu_wrapper，并在 bpf_rcu_read_lock() 内返回；
+# 6.6 的 verifier 分别报 "reg type unsupported for arg#0" 和
+# "bpf_rcu_read_unlock is missing"，整个 skeleton -22。
+if grep -q '静态子程序接收指针参数' "$KDIR/kernel/bpf/btf.c" 2>/dev/null; then
+	echo "    verifier_subprog_args.patch 已存在，跳过"
+elif patch -d "$KDIR" -p1 --dry-run --forward -s < "$HERE/verifier_subprog_args.patch" 2>/dev/null; then
+	patch -d "$KDIR" -p1 --forward -s < "$HERE/verifier_subprog_args.patch"
+	echo "    verifier_subprog_args.patch 已应用"
+else
+	die "verifier_subprog_args.patch 无法应用（源码树不匹配）"
+fi
+
+echo "==> 回移 6.12 的“不等于常量”标量边界"
+# v2 的 hmbird_II_select_cpu 用 `if (top_app_boost == 0) return` 的
+# fallthrough 做 boost 表下标；6.6 只把“相等”分支标成常量，fallthrough
+# 的 umin 仍是 0，verifier 报 topapp_boost_tbl[i-1] 无界（-13）。
+if grep -q 'reg_refine_neq_const' "$KDIR/kernel/bpf/verifier.c" 2>/dev/null; then
+	echo "    verifier_jne_bounds.patch 已存在，跳过"
+elif patch -d "$KDIR" -p1 --dry-run --forward -s < "$HERE/verifier_jne_bounds.patch" 2>/dev/null; then
+	patch -d "$KDIR" -p1 --forward -s < "$HERE/verifier_jne_bounds.patch"
+	echo "    verifier_jne_bounds.patch 已应用"
+else
+	die "verifier_jne_bounds.patch 无法应用（源码树不匹配）"
+fi
+
+echo "==> 安装 hmbird_II 源码（编进 vmlinux）"
 install -d "$KDIR/drivers/oplus/sched_ext"
 cp -a "$HERE/module/." "$KDIR/drivers/oplus/sched_ext/"
 
 echo "==> 打开内核配置"
 DEFCONFIG="$KDIR/arch/arm64/configs/gki_defconfig"
 if [ -f "$DEFCONFIG" ]; then
-	for cfg in CONFIG_SCHED_CLASS_EXT=y CONFIG_OPLUS_BSP_SCHED_EXT=m; do
+	# hmbird_II 编进 vmlinux，而不是 .ko：realme 的 vendor 模块 BTF 与本内核
+	# BTF 不匹配时，libbpf 加载模块 BTF 会中途失败，看不到模块里的 kfunc；
+	# 编进 vmlinux 后 hb_bpf_* 直接在内核 BTF 里，manager 才能解析 extern。
+	if grep -qx 'CONFIG_OPLUS_BSP_SCHED_EXT=m' "$DEFCONFIG"; then
+		sed -i 's/^CONFIG_OPLUS_BSP_SCHED_EXT=m$/CONFIG_OPLUS_BSP_SCHED_EXT=y/' "$DEFCONFIG"
+		echo "    CONFIG_OPLUS_BSP_SCHED_EXT=m -> y（编进 vmlinux）"
+	elif grep -qx '# CONFIG_OPLUS_BSP_SCHED_EXT is not set' "$DEFCONFIG"; then
+		sed -i 's/^# CONFIG_OPLUS_BSP_SCHED_EXT is not set$/CONFIG_OPLUS_BSP_SCHED_EXT=y/' "$DEFCONFIG"
+		echo "    CONFIG_OPLUS_BSP_SCHED_EXT=y（替换 not set）"
+	fi
+	for cfg in CONFIG_SCHED_CLASS_EXT=y CONFIG_OPLUS_BSP_SCHED_EXT=y; do
 		if ! grep -qx "$cfg" "$DEFCONFIG"; then
 			printf '%s\n' "$cfg" >> "$DEFCONFIG"
 			echo "    + $cfg"
@@ -103,8 +155,12 @@ if [ -f "$DEFCONFIG" ]; then
 		echo "    + CONFIG_MODULE_FORCE_LOAD=y"
 	fi
 
-	# hmbird_II 模块自己注册 hmbird 调速器；in-tree hmbird 的 late_initcall
-	# 也会注册同名 governor，二者只能留一个，否则模块 init 拿到 -EEXIST。
+	# libhmbird_v2 的 BPF 对象带 cgroup_init/cgroup_exit/... 成员；
+	# include_linux_sched_ext_ops.h 里这些字段不再受 EXT_GROUP_SCHED 保护，
+	# 这样 BTF 有字段而 cgroup 运行时代码仍保持关闭（6.6 无 task_group
+	# 的 scx_weight/scx_flags 字段，不能直接打开 EXT_GROUP_SCHED）。
+	# 内置 hmbird_II 自己注册 hmbird 调速器；in-tree hmbird 的 late_initcall
+	# 也会注册同名 governor，二者只能留一个，否则内置 init 拿到 -EEXIST。
 	if grep -qx 'CONFIG_HMBIRD_SCHED=y' "$DEFCONFIG"; then
 		sed -i 's/^CONFIG_HMBIRD_SCHED=y$/# CONFIG_HMBIRD_SCHED is not set/' "$DEFCONFIG"
 		echo "    - CONFIG_HMBIRD_SCHED（由 hmbird_II 取代）"
@@ -117,5 +173,5 @@ else
 fi
 
 echo "==> 完成"
-echo "    构建: make ARCH=arm64 LLVM=1 O=out gki_defconfig && make ... kernel/sched/ Image"
-echo "    模块: make ARCH=arm64 LLVM=1 O=out M=drivers/oplus/sched_ext modules"
+echo "    构建: make ARCH=arm64 LLVM=1 O=out gki_defconfig && make ... Image"
+echo "    验证: out/System.map 应含 hmbird_prepare_and_check / hb_bpf_cfg_coefficient_get"
