@@ -85,7 +85,8 @@ CI 里用 `enable_hmbird_ext=true` 走这条路径（同时跳过 Ace 6）。
 - `patch/walt612/apply_walt612.sh` 把 6.12 的 `kernel/sched/walt` 按需并入
   6.6.118 并编进 vmlinux（`CONFIG_SCHED_WALT=y`），保留 6.12 的
   `task_on_scx()` 过滤；厂商预编译 `sched-walt.ko` 由
-  `kernel/module/main.c` 拒绝加载（`-ENOENT`）。旧的 hook guard
+  `kernel/module/main.c` 空心化（insmod 成功、跳过 init、摘掉导出，避免
+  vendor_boot 的 `modules.dep` 硬依赖断链）。旧的 hook guard
   （`walt_scx_guards.patch`）盖不到 KO 内部 `walt_irq_work → ravg` 的路径，
   已被删除。同时 `core/ext.c` 的 `put_prev_task_scx()` 补回 6.12 的
   `SCX_ENQ_LAST` 分支。详见 `patch/walt612/README.md`；

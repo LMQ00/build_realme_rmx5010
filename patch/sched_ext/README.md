@@ -57,7 +57,8 @@ patch/walt612/                      # 6.12 kernel/sched/walt 进树，取代厂�
 7.2 WALT 共存不再走 hook guard，改为把 6.12 WALT 源码并进内核：
    `patch/walt612/apply_walt612.sh` 在 `apply_sched_ext.sh` 之后执行，
    安装 `kernel/sched/walt/`、打开 `CONFIG_SCHED_WALT=y` 与
-   `CONFIG_OPLUS_FEATURE_SCHED_EXT=y`，并拒绝加载厂商 `sched_walt.ko`；
+   `CONFIG_OPLUS_FEATURE_SCHED_EXT=y`，并让厂商 `sched_walt.ko` 空心化
+   （insmod 成功、跳过 init、摘掉导出，避免 libmodprobe 硬依赖断链）；
    详见 [../walt612/README.md](../walt612/README.md)；
 8. 把 `module/` 拷到 `drivers/oplus/sched_ext/`，并在 `gki_defconfig` 打开
    `CONFIG_SCHED_CLASS_EXT=y`、`CONFIG_OPLUS_BSP_SCHED_EXT=y`（编进
@@ -321,8 +322,10 @@ walt_update_task_ravg ← walt_irq_work`）证明厂商预编译 `sched-walt.ko`
 1. 把 6.12 WALT 源码按需并入 `kernel/sched/walt/`，编进 vmlinux
    （`CONFIG_SCHED_WALT=y`），过滤用 6.12 原样的
    `CONFIG_OPLUS_FEATURE_SCHED_EXT`；
-2. `kernel/module/main.c` 拒绝加载厂商 `sched_walt`（`-ENOENT`），避免两套
-   WALT 共用 `walt_task_struct`/`walt_rq`/`walt` governor；
+2. `kernel/module/main.c` 让厂商 `sched_walt` 空心化（清空 init/exit、摘掉
+   导出表）；vendor_boot 的 `modules.dep` 把它硬挂在 `ufs_qcom` 等模块上，
+   不能让它 insmod 失败；这样也避免两套 WALT 共用
+   `walt_task_struct`/`walt_rq`/`walt` governor；
 3. 结构体布局按“6.6 前缀不动、6.12 新字段追加到末尾”适配，导出
    `sched_ravg_window`/`waltgov_cb_data`/`walt_trig_cpufreq_update` 等厂商
    KO 依赖的符号。

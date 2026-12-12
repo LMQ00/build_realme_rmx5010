@@ -1043,7 +1043,8 @@ jobs:
             exit 1
           fi
           # 内核内 WALT：6.12 源码 + task_on_scx() 过滤编进 vmlinux，
-          # 厂商 sched_walt.ko 由 kernel/module/main.c 拒绝加载。
+          # 厂商 sched_walt.ko 由 kernel/module/main.c 空心化（insmod 成功、
+          # 跳过 init、摘掉导出），避免 libmodprobe 硬依赖断链。
           for cfg in "CONFIG_SCHED_WALT=y" "CONFIG_OPLUS_FEATURE_SCHED_EXT=y"; do
             if ! grep -qx "$cfg" out/.config; then
               echo "::error::out/.config 缺少 $cfg"
@@ -1077,7 +1078,8 @@ jobs:
                   print("::error::%s() 里没有 task_on_scx() 过滤" % fn)
                   sys.exit(1)
           PY
-          grep -n 'in-tree WALT replaces the vendor module' kernel/module/main.c
+          grep -n 'vendor copy loaded without init' kernel/module/main.c
+          grep -n 'mod->num_syms = 0' kernel/module/main.c
           if ! grep -q 'do_enqueue_task(rq, p, SCX_ENQ_LAST, -1)' kernel/sched/ext.c; then
             echo "::error::put_prev_task_scx 缺少 6.12 的 SCX_ENQ_LAST 分支"
             exit 1

@@ -36,7 +36,7 @@ patch/walt612/
 ├── apply_walt612.sh          # 安装到 6.6.118 内核树（幂等）
 ├── linux_sched_walt.h        # → include/linux/sched/walt.h（6.12 + 6.6 兼容）
 ├── walt/                     # → kernel/sched/walt/（6.12 源码 + 6.6 适配）
-├── vendor_walt_block.patch   # kernel/module/main.c：拒绝加载厂商 sched_walt
+├── vendor_walt_shim.patch    # kernel/module/main.c：厂商 sched_walt 空心化（insmod 成功、跳过 init、摘导出）
 ├── 6.6-compat.diff           # 与 6.12 原文件的逐文件差异（只供审计，不应用）
 ├── SHA256SUMS
 └── README.md / WALT_VERIFY.md
@@ -131,25 +131,38 @@ IS_ENABLED(CONFIG_OPLUS_FEATURE_SCHED_EXT)`），本任务特别要求的点：
 
 ## 厂商 KO 的处置
 
-### 不加载 `sched-walt.ko`
+### 让 insmod 成功，但让厂商副本“空心化”
 
-`vendor_walt_block.patch` 在 `kernel/module/main.c::early_mod_check()` 里
-拒绝加载名为 `sched_walt` 的模块（`-ENOENT`），条件
-`IS_ENABLED(CONFIG_SCHED_WALT)`。理由：它和内核内 WALT 共用
-`p->android_vendor_data1` 里的 `walt_task_struct`、per-CPU `walt_rq` 和
-`"walt"` cpufreq governor 名字；同时加载会有两套 hook、两套账本，且厂商
-那份没有 `task_on_scx()` 过滤。
+vendor_boot 的 `lib/modules/modules.dep` 把 `ufs_qcom.ko`、`qcom_lpm.ko`、
+`bwmon.ko`、`oplus_bsp_close_loop.ko`、`cpucp_fast.ko`、`msm_performance.ko`
+等硬挂在 `sched-walt.ko` 上，`modules.load` 第 2 行就加载它；
+`libmodprobe::InsmodWithDeps()` 在任一硬依赖 insmod 失败时直接返回失败，
+`LoadListedModules(strict=true)` 会从那一项起中断整批加载。因此**直接拒绝
+加载会让 `ufs_qcom` 等模块也加载失败，有挂不上 UFS/开不了机的风险**。
+`vendor_walt_shim.patch` 改成：
 
-- **对 vendor_boot 的影响**：不需要改 vendor_boot/ramdisk。原厂 init 的
-  `insmod` 会拿到 `-ENOENT`，日志里出现
-  `sched_walt: in-tree WALT replaces the vendor module, refusing to load`，
-  其它模块继续启动。
+1. `early_mod_check()` 里匹配 module name `sched_walt`，只清空
+   `info->mod->init` / `exit` 并打印
+   `sched_walt: vendor copy loaded without init; in-tree WALT owns hooks/governor`。
+   `insmod` 返回 0，libmodprobe 认为硬依赖已满足，继续加载 `ufs_qcom` 等；
+2. `load_module()` 末尾（`complete_formation()` 之后、`do_init_module()` 之前）
+   把该模块的 `num_syms`/`num_gpl_syms` 置 0，摘掉厂商导出表。`find_symbol()`
+   先查内核导出再查模块，所以此后所有 consumer 都绑定到 vmlinux 里的 WALT。
+
+结果：厂商副本的代码被载入内存但**初始化函数从不执行**，不注册 vendor hook、
+不注册 `walt` governor、不建 per-CPU `walt_rq`、不碰 `walt_task_struct`；
+`register_scx_sched_gki_ops` 也因此不可见，原厂 `oplus_bsp_sched_ext.ko`
+不会加载出第二套 hmbird。`lsmod` 里**会**看到 `sched_walt`（Used by 0），
+这是预期，不是厂商 WALT 在跑；判据是 dmesg 的上面那条日志 + Used by 为 0。
+
+- **对 vendor_boot 的影响**：不需要改 vendor_boot/ramdisk，也不需要重打
+  `modules.load`/`modules.dep`；原厂 `insmod` 照常返回成功。
 - **对 vmlinux 的影响**：`kernel/sched/walt/` 编进 vmlinux，导出
   `walt_rq`、`sched_ravg_window`、`waltgov_cb_data`、
   `walt_trig_cpufreq_update`、`walt_cl_update_util_ops`、`walt_pause_cpus`、
   `walt_set_cpus_taken`、`core_ctl_*` 等厂商依赖的符号；`walt` governor
-  仍由同一个 vmlinux 注册，`scaling_governor=walt` 不会因为 KO 被拒而失效。
-  为兼容 vendor_boot 里 `oplus_bsp_close_loop.ko`，把 6.6 的
+  仍由同一个 vmlinux 注册，`scaling_governor=walt` 不会因为厂商副本被
+  空心化而失效。为兼容 vendor_boot 里 `oplus_bsp_close_loop.ko`，把 6.6 的
   `walt_cl_update_util_ops()` / `walt_trig_cpufreq_update()` 无条件导出
   （6.12 把它们收进了 close-loop 配置）。
 
@@ -190,7 +203,7 @@ CI 的 `enable_hmbird_ext=true` 路径在 `apply_sched_ext.sh` 之后执行本�
 - `kernel/sched/walt/walt.c`：`task_on_scx` 至少 20 处，且
   `walt_update_task_ravg`、`fixup_walt_sched_stats_common`、
   `android_vh_scheduler_tick`、`android_rvh_account_irq` 四个函数体内都有；
-- `kernel/module/main.c`：有 `in-tree WALT replaces the vendor module` 标记。
+- `kernel/module/main.c`：有 `vendor copy loaded without init` 与 `mod->num_syms = 0` 两处标记。
 
 ## 回退
 

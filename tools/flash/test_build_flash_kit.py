@@ -128,7 +128,7 @@ class FlashKitTests(unittest.TestCase):
         self.assertIn("已编进 vmlinux", manifest)
         self.assertIn("cgroup_init", manifest)
         self.assertIn("lsmod | grep sched_walt", manifest)
-        self.assertIn("in-tree WALT replaces the vendor module", manifest)
+        self.assertIn("vendor copy loaded without init", manifest)
         self.assertIn("SYSTEM_LAST_KMSG.txt", manifest)
         self.assertIn("tail -n 60", manifest)
         self.assertNotIn("hmbird_II_ksu", manifest)

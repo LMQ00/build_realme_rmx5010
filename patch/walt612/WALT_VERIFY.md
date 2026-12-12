@@ -35,19 +35,23 @@ kernel/sched/walt/walt.c:` 但栈里没有 `[sched_walt]`（没有模块名后�
 ```bash
 adb shell 'su -c "uname -a; cat /proc/version"'
 adb shell 'su -c "lsmod | grep -E \"sched_walt|sched-penalty\""'
-adb shell 'su -c "ls /sys/module/sched_walt 2>&1"'
+adb shell 'su -c "cat /sys/module/sched_walt/initstate; ls /sys/module/sched_walt"'
 adb shell 'su -c "cat /proc/sys/walt/sched_ravg_window; ls /proc/sys/walt | head"'
 adb shell 'su -c "cat /sys/devices/system/cpu/cpufreq/policy0/scaling_available_governors"'
-adb shell 'su -c "dmesg | grep -E \"in-tree WALT replaces|sched_walt:\" | tail -20"'
+adb shell 'su -c "dmesg | grep -E \"vendor copy loaded without init|sched_walt:\" | tail -20"'
 ```
 
 期望：
 
-- `lsmod` **没有** `sched_walt`；`/sys/module/sched_walt` 不存在；
-- `dmesg` 有 `sched_walt: in-tree WALT replaces the vendor module, refusing to load`；
+- `lsmod` **会**列出 `sched_walt`，但 `Used by` 是 **0**（空心副本，没有模块
+  绑定它的符号）；`/sys/module/sched_walt/initstate` 是 `live`；
+- `dmesg` 有
+  `sched_walt: vendor copy loaded without init; in-tree WALT owns hooks/governor`；
 - `/proc/sys/walt/` 存在（内核内 WALT 注册的 sysctl）；
 - `scaling_available_governors` 仍含 `walt`（vmlinux 里的 `walt` governor），
   `scaling_governor` 仍是 `walt`；
+- 如果 `sched_walt` 的 `Used by` 非 0，或者 dmesg 里没有那条日志，说明厂商
+  WALT 在真跑（刷错包/内核没带 shim），不要继续 attach；
 - `sched_penalty` 正常加载（真机 KO 不依赖 WALT 符号）；原厂
   `oplus_bsp_sched_ext.ko` 会因 `register_scx_sched_gki_ops` 未导出而失败，
   这是预期（内置 hmbird_II 取代它），见 `patch/walt612/README.md` 的厂商模块表。
@@ -131,8 +135,9 @@ denied`，说明这套权限规则没装上（模块没更新/未重启，或设
 先按要求取 `SYSTEM_LAST_KMSG.txt` + `bootreason history` + `attach-dmesg.txt`
 （不要用 pstore 副本、不要用 panic.count），然后按栈分流：
 
-1. **栈里还有 `[sched_walt]`**：厂商 KO 被加载了。查 `lsmod`、`dmesg` 的
-   `in-tree WALT replaces` 是否出现、`CONFIG_SCHED_WALT` 是否进了
+1. **栈里还有 `[sched_walt]`**：厂商 WALT 的代码在跑（不是空心副本）。
+   查 `lsmod` 里 `sched_walt` 的 `Used by`、dmesg 的
+   `vendor copy loaded without init` 是否出现、`CONFIG_SCHED_WALT` 是否进了
    `out/.config`；这属于刷错包/配置没生效，不是 WALT 源码问题。
 2. **栈在 `kernel/sched/walt/*` 且无模块名**：内核内 WALT 的 BUG。
    `WALT_BUG` 会打印 `CPU%d: ... task ...` 与栈；先看是不是 `task_rq(p) != rq`

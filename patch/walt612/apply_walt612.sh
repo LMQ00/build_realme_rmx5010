@@ -49,14 +49,14 @@ if ! grep -q '^source "kernel/sched/walt/Kconfig"$' "$KDIR/init/Kconfig"; then
 	echo "    + source \"kernel/sched/walt/Kconfig\""
 fi
 
-echo "==> 应用厂商 sched_walt 模块拦截补丁"
-if grep -q 'in-tree WALT replaces the vendor module' "$KDIR/kernel/module/main.c"; then
-	echo "    vendor_walt_block.patch 已存在，跳过"
-elif patch -d "$KDIR" -p1 --dry-run --forward -s < "$HERE/vendor_walt_block.patch" 2>/dev/null; then
-	patch -d "$KDIR" -p1 --forward -s < "$HERE/vendor_walt_block.patch"
-	echo "    vendor_walt_block.patch 已应用"
+echo "==> 应用厂商 sched_walt 空心化补丁（insmod 成功、init 跳过、导出摘掉）"
+if grep -q 'vendor copy loaded without init' "$KDIR/kernel/module/main.c"; then
+	echo "    vendor_walt_shim.patch 已存在，跳过"
+elif patch -d "$KDIR" -p1 --dry-run --forward -s < "$HERE/vendor_walt_shim.patch" 2>/dev/null; then
+	patch -d "$KDIR" -p1 --forward -s < "$HERE/vendor_walt_shim.patch"
+	echo "    vendor_walt_shim.patch 已应用"
 else
-	die "vendor_walt_block.patch 无法应用（源码树不匹配）"
+	die "vendor_walt_shim.patch 无法应用（源码树不匹配）"
 fi
 
 echo "==> 打开内核配置"
@@ -78,5 +78,5 @@ fi
 
 echo "==> 完成"
 echo "    内核内 WALT: kernel/sched/walt（CONFIG_SCHED_WALT=y，task_on_scx 过滤已开）"
-echo "    厂商 sched_walt.ko: 加载时被 kernel/module/main.c 拒绝（-ENOENT）"
+echo "    厂商 sched_walt.ko: insmod 成功但 init/导出被清空（libmodprobe 硬依赖不断）"
 echo "    构建: make ARCH=arm64 LLVM=1 O=out gki_defconfig && make ... Image"

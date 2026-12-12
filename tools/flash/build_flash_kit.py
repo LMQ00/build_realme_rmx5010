@@ -393,11 +393,12 @@ adb shell su -c 'dmesg | grep -Ei "hmbird|sched_ext|scx|sched_walt|WALT" | tail 
 adb shell su -c 'lsmod | grep sched_walt; ls /proc/sys/walt; cat /sys/devices/system/cpu/cpufreq/policy0/scaling_available_governors'
 ```
 
-- **WALT 已换成内核内实现**：`lsmod` 里没有 `sched_walt`；
-  `dmesg` 有 `sched_walt: in-tree WALT replaces the vendor module`；
-  `/proc/sys/walt` 存在；`scaling_available_governors` 仍含 `walt`。
-  若 `lsmod` 仍列出 `sched_walt`，说明 AK3 不是本版（或
-  `CONFIG_SCHED_WALT` 没生效），不要继续 attach。
+- **WALT 已换成内核内实现**：`lsmod` 里 `sched_walt` 的 `Used by` 必须是
+  **0**（vendor_boot 的 `modules.dep` 把 `ufs_qcom` 等硬挂在它上面，所以本版
+  让 insmod 成功、只跳过 init 并摘掉导出）；`dmesg` 有
+  `sched_walt: vendor copy loaded without init`；`/proc/sys/walt` 存在；
+  `scaling_available_governors` 仍含 `walt`。若 `Used by` 非 0 或没有那条
+  日志，说明 AK3 不是本版（或 `CONFIG_SCHED_WALT` 没生效），不要继续 attach。
 - attach 后的崩溃判据用 `/data/persist_log/backup/SYSTEM_LAST_KMSG.txt`
   （本机 pstore 的 `console-ramoops-0` 是损坏副本，`persist...panic.count`
   对这条路径不自增）；稳定判据是 10 分钟内 `boot_id`/`uptime` 不重置。

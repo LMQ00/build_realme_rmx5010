@@ -30,14 +30,19 @@ python3 tools/flash/build_flash_kit.py \
 （`CONFIG_SCHED_WALT=y`，见 `patch/walt612/README.md`）。开机后应满足：
 
 ```bash
-adb shell 'su -c "lsmod | grep sched_walt"'            # 空
+adb shell 'su -c "lsmod | grep sched_walt"'            # 有，但 Used by 必须是 0
+adb shell 'su -c "cat /sys/module/sched_walt/initstate"' # live
 adb shell 'su -c "ls /proc/sys/walt"'                    # 存在
 adb shell 'su -c "cat /sys/devices/system/cpu/cpufreq/policy0/scaling_available_governors"'  # 含 walt
-adb shell 'su -c "dmesg | grep \"in-tree WALT replaces\""'
+adb shell 'su -c "dmesg | grep \"vendor copy loaded without init\""'
 ```
 
-若 `lsmod` 仍有 `sched_walt`，说明刷的不是这版内核（或 `CONFIG_SCHED_WALT`
-没生效），不要继续 attach。attach 后的稳定/崩溃判据、观察窗口与下一步见
+vendor_boot 的 `modules.dep` 把 `ufs_qcom` 等硬挂在 `sched-walt.ko` 上，所以
+本版让它的 insmod 成功、只跳过 init 并摘掉导出（`Used by=0`），
+**不要**因为 `lsmod` 里有 `sched_walt` 就判成旧内核；判据是 dmesg 那条
+`vendor copy loaded without init` 和 `Used by=0`。若 `Used by` 非 0 或没有
+那条日志，说明刷的不是这版内核（或 `CONFIG_SCHED_WALT` 没生效），不要继续
+attach。attach 后的稳定/崩溃判据、观察窗口与下一步见
 `patch/walt612/WALT_VERIFY.md`：崩溃看
 `/data/persist_log/backup/SYSTEM_LAST_KMSG.txt`，**不要**用 pstore 的损坏
 副本和 `persist...panic.count`。
