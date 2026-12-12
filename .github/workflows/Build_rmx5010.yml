@@ -1065,8 +1065,10 @@ jobs:
             fi
             grep -x "$cfg" out/.config
           done
-          for sym in walt_update_task_ravg fixup_cumulative_runnable_avg update_history \
-                     walt_irq_work walt_module_init sched_ravg_window waltgov_cb_data \
+          # init-only 对照包不注册调度 hook，tick/enqueue 路径上的
+          # walt_update_task_ravg/fixup_cumulative_runnable_avg/update_history/
+          # walt_irq_work 会被链接器当作无引用代码回收；full 包必须全在。
+          for sym in walt_module_init sched_ravg_window waltgov_cb_data \
                      walt_trig_cpufreq_update walt_cl_update_util_ops; do
             if ! grep -q " $sym$" out/System.map; then
               echo "::error::System.map 缺少 WALT 符号 $sym"
@@ -1074,6 +1076,16 @@ jobs:
             fi
             grep " $sym$" out/System.map
           done
+          if [ "${WALT_INIT_MODE:-full}" != "init-only" ]; then
+            for sym in walt_update_task_ravg fixup_cumulative_runnable_avg \
+                       update_history walt_irq_work; do
+              if ! grep -q " $sym$" out/System.map; then
+                echo "::error::System.map 缺少 WALT 调度路径符号 $sym"
+                exit 1
+              fi
+              grep " $sym$" out/System.map
+            done
+          fi
           SCX_FILTERS=$(grep -c 'task_on_scx' kernel/sched/walt/walt.c || true)
           if [ "${SCX_FILTERS:-0}" -lt 20 ]; then
             echo "::error::kernel/sched/walt/walt.c 的 task_on_scx 过滤只有 ${SCX_FILTERS:-0} 处（期望 >=20）"
