@@ -511,6 +511,20 @@ def apply_walt_variant(manifest, variant):
     manifest = manifest.replace(
         "`/proc/sys/walt` 在、窗口 20000000、available governors 里有 `walt`",
         "`/proc/sys/walt` 在、窗口 20000000，但 available governors 里**没有** `walt`")
+    # “WALT 已换成内核内实现”一节默认按 full 写，init-only 包不注册 walt
+    # governor，照原文检查会把正确的对照包判成“不是本版”。
+    manifest = manifest.replace(
+        "`/proc/sys/walt` 存在；\n"
+        "  `scaling_available_governors` 仍含 `walt`。若 `Used by` 非 0 或没有那条\n"
+        "  日志，说明 AK3 不是本版（或 `CONFIG_SCHED_WALT` 没生效），不要继续 attach。",
+        "`/proc/sys/walt` 存在（早期初始化已跑），但\n"
+        "  `scaling_available_governors` 里**没有** `walt`（本包不注册 walt governor）。\n"
+        "  若 `Used by` 非 0 或没有那段日志，说明 AK3 不是本版（或\n"
+        "  `CONFIG_SCHED_WALT` 没生效），不要继续 attach。")
+    manifest = manifest.replace(
+        "- hmbird 不是常驻调频：空载 governor 可能是 walt；`scx_enabled=1` 只说明",
+        "- hmbird 不是常驻调频：空载 governor 不一定切到 hmbird（本包没有 walt "
+        "governor，空载是 ROM 默认 governor）；`scx_enabled=1` 只说明")
     return manifest
 
 
