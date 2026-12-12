@@ -1065,12 +1065,18 @@ jobs:
             echo "::error::kernel/sched/walt/walt.c 的 task_on_scx 过滤只有 ${SCX_FILTERS:-0} 处（期望 >=20）"
             exit 1
           fi
-          for fn in walt_update_task_ravg __walt_irq_work_locked fixup_walt_sched_stats_common android_vh_scheduler_tick android_rvh_account_irq; do
-            if ! awk "/^[a-zA-Z].*${fn}\(/{f=1} f&&/task_on_scx/{found=1} f&&/^\}/{if(found) ok=1; f=0; found=0} END{exit ok?0:1}" kernel/sched/walt/walt.c; then
-              echo "::error::${fn}() 里没有 task_on_scx() 过滤"
-              exit 1
-            fi
-          done
+          python3 - <<'PY' || exit 1
+          import re, sys
+          src = open("kernel/sched/walt/walt.c", encoding="utf-8").read()
+          for fn in ("walt_update_task_ravg", "__walt_irq_work_locked",
+                     "fixup_walt_sched_stats_common", "android_vh_scheduler_tick",
+                     "android_rvh_account_irq"):
+              m = re.search(r"\n(?:static\s+)?(?:inline\s+)?[\w \*]+\b" + re.escape(fn) +
+                            r"\s*\([^;]*?\)\s*\{(.*?)\n\}", src, re.S)
+              if not m or "task_on_scx" not in m.group(1):
+                  print("::error::%s() 里没有 task_on_scx() 过滤" % fn)
+                  sys.exit(1)
+          PY
           grep -n 'in-tree WALT replaces the vendor module' kernel/module/main.c
           if ! grep -q 'do_enqueue_task(rq, p, SCX_ENQ_LAST, -1)' kernel/sched/ext.c; then
             echo "::error::put_prev_task_scx 缺少 6.12 的 SCX_ENQ_LAST 分支"
