@@ -1,45 +1,6 @@
-diff -ruN tmp/pristine/walt/Kconfig patch/walt612/walt/Kconfig
---- a/walt/Kconfig
-+++ b/walt/Kconfig
-@@ -13,6 +13,23 @@
- 	used to guide task placement as well as task frequency requirements
- 	for cpufreq governors.
- 
-+config WALT_INIT_ONLY
-+	bool "WALT bring-up control: early init only, do not take over scheduling"
-+	depends on SCHED_WALT
-+	default n
-+	help
-+	  Bring-up control variant for the in-tree WALT. walt_init() still builds
-+	  the cluster topology, per-cpu walt_rq, /proc/sys/walt and the cycle
-+	  counters, but it does not register any scheduling hook (tick, enqueue,
-+	  placement, load balance, halt, binder), does not start the drain
-+	  thread, does not run the stop_machine task-load pass and does not
-+	  register the walt cpufreq governor. WALT therefore keeps its exported
-+	  symbols for the vendor KO consumers but never takes over scheduling.
-+
-+	  This is only for telling "built-in WALT early init hangs the boot"
-+	  apart from "WALT hangs the boot once it takes over scheduling".
-+	  Normal builds must leave it off.
-+
- config SCHED_WALT_DEBUG
- 	tristate "WALT debug module"
- 	depends on SCHED_WALT
-@@ -48,3 +65,11 @@
- 	  will not enter low power mode for a hysteresis time period,
- 	  which can be configured from userspace.
- endmenu
-+
-+config OPLUS_FEATURE_SCHED_EXT
-+	bool "WALT/sched_ext coexistence filters"
-+	depends on SCHED_CLASS_EXT
-+	default y
-+	help
-+	  Apply the 6.12 WALT task_on_scx() filters so sched_ext tasks stay out
-+	  of WALT's ravg/placement bookkeeping when both schedulers coexist.
 diff -ruN tmp/pristine/walt/boost.c patch/walt612/walt/boost.c
---- a/walt/boost.c
-+++ b/walt/boost.c
+--- a/walt/boost.c	2026-12-12 12:21:44.691363571 +0800
++++ b/walt/boost.c	2026-12-12 12:21:04.413640791 +0800
 @@ -322,7 +322,7 @@
  }
  EXPORT_SYMBOL_GPL(sched_set_boost);
@@ -50,8 +11,8 @@ diff -ruN tmp/pristine/walt/boost.c patch/walt612/walt/boost.c
  		loff_t *ppos)
  {
 diff -ruN tmp/pristine/walt/core_ctl.c patch/walt612/walt/core_ctl.c
---- a/walt/core_ctl.c
-+++ b/walt/core_ctl.c
+--- a/walt/core_ctl.c	2026-12-12 12:21:44.692363564 +0800
++++ b/walt/core_ctl.c	2026-12-12 12:21:04.413640791 +0800
 @@ -1101,10 +1101,11 @@
  static unsigned int apply_limits(const struct cluster_data *cluster,
  				 unsigned int need_cpus)
@@ -68,8 +29,8 @@ diff -ruN tmp/pristine/walt/core_ctl.c patch/walt612/walt/core_ctl.c
  #endif
  
 diff -ruN tmp/pristine/walt/cpufreq_walt.c patch/walt612/walt/cpufreq_walt.c
---- a/walt/cpufreq_walt.c
-+++ b/walt/cpufreq_walt.c
+--- a/walt/cpufreq_walt.c	2026-12-12 12:21:44.693363557 +0800
++++ b/walt/cpufreq_walt.c	2026-12-12 12:27:01.734593521 +0800
 @@ -28,6 +28,7 @@
  #endif
  
@@ -190,342 +151,60 @@ diff -ruN tmp/pristine/walt/cpufreq_walt.c patch/walt612/walt/cpufreq_walt.c
  
  	return uclamp_rq_util_with(rq, util, NULL);
  }
-diff -ruN tmp/pristine/walt/include_linux_sched_walt.h patch/walt612/walt/include_linux_sched_walt.h
---- a/walt/include_linux_sched_walt.h
-+++ b/walt/include_linux_sched_walt.h
-@@ -1,329 +0,0 @@
--/* SPDX-License-Identifier: GPL-2.0-only */
--/*
-- * Copyright (c) 2021, The Linux Foundation. All rights reserved.
-- * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
-- */
--
--#ifndef _LINUX_SCHED_WALT_H
--#define _LINUX_SCHED_WALT_H
--
--#include <linux/types.h>
--#include <linux/spinlock_types.h>
--#include <linux/cpumask.h>
--#include <linux/sched/task.h>
--
--enum pause_client {
--	PAUSE_CORE_CTL	= 0x01,
--	PAUSE_THERMAL	= 0x02,
--	PAUSE_HYP	= 0x04,
--	PAUSE_SBT	= 0x08,
--};
--
--#define NO_BOOST 0
--#define FULL_THROTTLE_BOOST 1
--#define CONSERVATIVE_BOOST 2
--#define RESTRAINED_BOOST 3
--#define STORAGE_BOOST 4
--#define BALANCE_BOOST 5
--#define FULL_THROTTLE_BOOST_DISABLE -1
--#define CONSERVATIVE_BOOST_DISABLE -2
--#define RESTRAINED_BOOST_DISABLE -3
--#define STORAGE_BOOST_DISABLE -4
--#define BALANCE_BOOST_DISABLE -5
--#define MAX_NUM_BOOST_TYPE (BALANCE_BOOST+1)
--
--#if IS_ENABLED(CONFIG_SCHED_WALT)
--
--#define MAX_CPUS_PER_CLUSTER 6
--#define MAX_CLUSTERS 4
--
--struct core_ctl_notif_data {
--	unsigned int nr_big;
--	unsigned int coloc_load_pct;
--	unsigned int ta_util_pct[MAX_CLUSTERS];
--	unsigned int cur_cap_pct[MAX_CLUSTERS];
--};
--
--enum task_boost_type {
--	TASK_BOOST_NONE = 0,
--	TASK_BOOST_ON_MID,
--	TASK_BOOST_ON_MAX,
--	TASK_BOOST_STRICT_MAX,
--	TASK_BOOST_END,
--};
--
--#define WALT_NR_CPUS 8
--#define RAVG_HIST_SIZE 5
--/* wts->bucket_bitmask needs to be updated if NUM_BUSY_BUCKETS > 16 */
--#define NUM_BUSY_BUCKETS 16
--#define NUM_BUSY_BUCKETS_SHIFT 4
--
--struct walt_related_thread_group {
--	int			id;
--	raw_spinlock_t		lock;
--	struct list_head	tasks;
--	struct list_head	list;
--	bool			skip_min;
--	struct rcu_head		rcu;
--	u64			last_update;
--	u64			downmigrate_ts;
--	u64			start_ktime_ts;
--};
--
--struct walt_task_struct {
--	/*
--	 * 'mark_start' marks the beginning of an event (task waking up, task
--	 * starting to execute, task being preempted) within a window
--	 *
--	 * 'sum' represents how runnable a task has been within current
--	 * window. It incorporates both running time and wait time and is
--	 * frequency scaled.
--	 *
--	 * 'sum_history' keeps track of history of 'sum' seen over previous
--	 * RAVG_HIST_SIZE windows. Windows where task was entirely sleeping are
--	 * ignored.
--	 *
--	 * 'demand' represents maximum sum seen over previous
--	 * sysctl_sched_ravg_hist_size windows. 'demand' could drive frequency
--	 * demand for tasks.
--	 *
--	 * 'curr_window_cpu' represents task's contribution to cpu busy time on
--	 * various CPUs in the current window
--	 *
--	 * 'prev_window_cpu' represents task's contribution to cpu busy time on
--	 * various CPUs in the previous window
--	 *
--	 * 'curr_window' represents the sum of all entries in curr_window_cpu
--	 *
--	 * 'prev_window' represents the sum of all entries in prev_window_cpu
--	 *
--	 * 'pred_demand_scaled' represents task's current predicted cpu busy time
--	 * in terms of 1024 units
--	 *
--	 * 'busy_buckets' groups historical busy time into different buckets
--	 * used for prediction
--	 *
--	 * 'demand_scaled' represents task's demand scaled to 1024
--	 *
--	 * 'prev_on_rq' tracks enqueue/dequeue of a task for error conditions
--	 * 0 = nothing, 1 = enqueued, 2 = dequeued
--	 */
--	u32				flags;
--	u64				mark_start;
--	u64				window_start;
--	u32				sum, demand;
--	u32				coloc_demand;
--	u32				sum_history[RAVG_HIST_SIZE];
--	u16				sum_history_util[RAVG_HIST_SIZE];
--	u32				curr_window_cpu[WALT_NR_CPUS];
--	u32				prev_window_cpu[WALT_NR_CPUS];
--	u32				curr_window, prev_window;
--	u8				busy_buckets[NUM_BUSY_BUCKETS];
--	u16				bucket_bitmask;
--	u16				demand_scaled;
--	u16				pred_demand_scaled;
--	u64				active_time;
--	u64				last_win_size;
--	int				boost;
--	bool				wake_up_idle;
--	bool				misfit;
--	bool				rtg_high_prio;
--	u8				low_latency;
--	u64				boost_period;
--	u64				boost_expires;
--	u64				last_sleep_ts;
--	u32				init_load_pct;
--	u32				unfilter;
--	u64				last_wake_ts;
--	u64				last_enqueued_ts;
--	struct walt_related_thread_group __rcu	*grp;
--	struct list_head		grp_list;
--	u64				cpu_cycles;
--	bool				iowaited;
--	int				prev_on_rq;
--	int				prev_on_rq_cpu;
--	struct list_head		mvp_list;
--	u64				sum_exec_snapshot_for_slice;
--	u64				sum_exec_snapshot_for_total;
--	u64				total_exec;
--	int				mvp_prio;
--	int				cidx;
--	int				load_boost;
--	int64_t				boosted_task_load;
--	int				prev_cpu;
--	int				new_cpu;
--	u8				enqueue_after_migration;
--	u8				hung_detect_status;
--	int				pipeline_cpu;
--	cpumask_t			reduce_mask;
--	u64				mark_start_birth_ts;
--	u8				high_util_history;
--	u8				mpam_part_id;
--	u8				yield_state;
--	u16				busy_bitmap;
--	u32				period_contrib_run;
--	u64				yield_ts;
--	u64				yield_total_sleep_usec;
--	s64				lst_tgt_ns;
--	u32				lst_state_counter;
--	unsigned int			continuous_active;
--	bool				lst;
--	u32				pipeline_activity_cnt;
--	atomic_t			event_windows;
--};
--
--#define wts_to_ts(wts) ({ \
--		void *__mptr = (void *)(wts); \
--		(u64 *)wts == &vendor_data_pad[0] ? &init_task :\
--		((struct task_struct *)(__mptr - \
--			sizeof(struct task_struct))); })
--
--static inline bool sched_get_wake_up_idle(struct task_struct *p)
--{
--	struct walt_task_struct *wts = (struct walt_task_struct *)android_task_vendor_data(p);
--
--	return wts->wake_up_idle;
--}
--
--static inline int sched_set_wake_up_idle(struct task_struct *p, bool wake_up_idle)
--{
--	struct walt_task_struct *wts = (struct walt_task_struct *)android_task_vendor_data(p);
--
--	wts->wake_up_idle = wake_up_idle;
--	return 0;
--}
--
--static inline void set_wake_up_idle(bool wake_up_idle)
--{
--	struct walt_task_struct *wts = (struct walt_task_struct *)android_task_vendor_data(current);
--
--	wts->wake_up_idle = wake_up_idle;
--}
--
--extern int sched_lpm_disallowed_time(int cpu, u64 *timeout);
--extern int set_task_boost(int boost, u64 period);
--
--struct notifier_block;
--extern void core_ctl_notifier_register(struct notifier_block *n);
--extern void core_ctl_notifier_unregister(struct notifier_block *n);
--extern int core_ctl_set_boost(bool boost);
--extern int walt_set_cpus_taken(struct cpumask *set);
--extern int walt_unset_cpus_taken(struct cpumask *unset);
--extern cpumask_t walt_get_cpus_taken(void);
--extern int walt_get_cpus_in_state1(struct cpumask *cpus);
--extern int walt_set_enforce_high_irq_cpus(struct cpumask *set);
--extern int walt_unset_enforce_high_irq_cpus(struct cpumask *unset);
--cpumask_t walt_get_enforce_high_irq_cpus(void);
--
--extern void sched_walt_oscillate(unsigned int busy_cpu);
--extern int walt_pause_cpus(struct cpumask *cpus, enum pause_client client);
--extern int walt_resume_cpus(struct cpumask *cpus, enum pause_client client);
--extern int walt_partial_pause_cpus(struct cpumask *cpus, enum pause_client client);
--extern int walt_partial_resume_cpus(struct cpumask *cpus, enum pause_client client);
--extern int sched_set_boost(int type);
--extern bool should_boost_bus_dcvs(void);
--extern cpumask_t walt_get_halted_cpus(void);
--#else
--static inline void sched_walt_oscillate(unsigned int busy_cpu) { }
--static inline int sched_lpm_disallowed_time(int cpu, u64 *timeout)
--{
--	return INT_MAX;
--}
--static inline int set_task_boost(int boost, u64 period)
--{
--	return 0;
--}
--
--static inline bool sched_get_wake_up_idle(struct task_struct *p)
--{
--	return false;
--}
--
--static inline int sched_set_wake_up_idle(struct task_struct *p, bool wake_up_idle)
--{
--	return 0;
--}
--
--static inline void set_wake_up_idle(bool wake_up_idle)
--{
--}
--
--static inline int core_ctl_set_boost(bool boost)
--{
--	return 0;
--}
--
--static inline void core_ctl_notifier_register(struct notifier_block *n)
--{
--}
--
--static inline void core_ctl_notifier_unregister(struct notifier_block *n)
--{
--}
--
--static inline int walt_pause_cpus(struct cpumask *cpus, enum pause_client client)
--{
--	return 0;
--}
--static inline int walt_resume_cpus(struct cpumask *cpus, enum pause_client client)
--{
--	return 0;
--}
--
--inline int walt_partial_pause_cpus(struct cpumask *cpus, enum pause_client client)
--{
--	return 0;
--}
--inline int walt_partial_resume_cpus(struct cpumask *cpus, enum pause_client client)
--{
--	return 0;
--}
--
--static inline void walt_set_cpus_taken(struct cpumask *set)
--{
--}
--
--static inline void walt_unset_cpus_taken(struct cpumask *unset)
--{
--}
--
--static inline cpumask_t walt_get_cpus_taken(void)
--{
--	cpumask_t t = { CPU_BITS_NONE };
--	return t;
--}
--
--static inline int sched_set_boost(int type)
--{
--	return -EINVAL;
--}
--
--static inline bool should_boost_bus_dcvs(void)
--{
--	return false;
--}
--
--static inline cpumask_t walt_get_halted_cpus(void)
--{
--	cpumask_t t = { CPU_BITS_NONE };
--	return t;
--}
--
--static inline int walt_set_enforce_high_irq_cpus(struct cpumask *set)
--{
--	return -EINVAL;
--}
--
--static inline int walt_unset_enforce_high_irq_cpus(struct cpumask *unset)
--{
--	return -EINVAL;
--}
--
--static inline cpumask_t walt_get_enforce_high_irq_cpus(void)
--{
--	cpumask_t t = { CPU_BITS_NONE };
--	return t;
--}
--#endif
--
--#endif /* _LINUX_SCHED_WALT_H */
+diff -ruN tmp/pristine/walt/Kconfig patch/walt612/walt/Kconfig
+--- a/walt/Kconfig	2026-12-12 12:21:44.698363523 +0800
++++ b/walt/Kconfig	2026-12-12 12:21:04.414640784 +0800
+@@ -13,6 +13,23 @@
+ 	used to guide task placement as well as task frequency requirements
+ 	for cpufreq governors.
+ 
++config WALT_INIT_ONLY
++	bool "WALT bring-up control: early init only, do not take over scheduling"
++	depends on SCHED_WALT
++	default n
++	help
++	  Bring-up control variant for the in-tree WALT. walt_init() still builds
++	  the cluster topology, per-cpu walt_rq, /proc/sys/walt and the cycle
++	  counters, but it does not register any scheduling hook (tick, enqueue,
++	  placement, load balance, halt, binder), does not start the drain
++	  thread, does not run the stop_machine task-load pass and does not
++	  register the walt cpufreq governor. WALT therefore keeps its exported
++	  symbols for the vendor KO consumers but never takes over scheduling.
++
++	  This is only for telling "built-in WALT early init hangs the boot"
++	  apart from "WALT hangs the boot once it takes over scheduling".
++	  Normal builds must leave it off.
++
+ config SCHED_WALT_DEBUG
+ 	tristate "WALT debug module"
+ 	depends on SCHED_WALT
+@@ -48,3 +65,11 @@
+ 	  will not enter low power mode for a hysteresis time period,
+ 	  which can be configured from userspace.
+ endmenu
++
++config OPLUS_FEATURE_SCHED_EXT
++	bool "WALT/sched_ext coexistence filters"
++	depends on SCHED_CLASS_EXT
++	default y
++	help
++	  Apply the 6.12 WALT task_on_scx() filters so sched_ext tasks stay out
++	  of WALT's ravg/placement bookkeeping when both schedulers coexist.
+diff -ruN tmp/pristine/walt/Makefile patch/walt612/walt/Makefile
+--- a/walt/Makefile	1970-01-01 08:00:00.000000000 +0800
++++ b/walt/Makefile	2026-12-12 12:21:04.414640784 +0800
+@@ -0,0 +1,8 @@
++# SPDX-License-Identifier: GPL-2.0-only
++ccflags-y += -I$(srctree)
++KCOV_INSTRUMENT := n
++KCSAN_SANITIZE := n
++
++obj-$(CONFIG_SCHED_WALT) += sched-walt.o
++sched-walt-$(CONFIG_SCHED_WALT) := walt.o boost.o sched_avg.o walt_halt.o core_ctl.o trace.o sysctl.o cpufreq_walt.o fixup.o walt_lb.o walt_rt.o walt_cfs.o walt_tp.o walt_config.o walt_cpufreq_cycle_cntr_driver.o walt_gclk_cycle_counter_driver.o walt_cycles.o debugfs.o smart_freq.o mvp_locking.o walt_storage_lb.o voter.o pipeline.o input-boost.o
++sched-walt-$(CONFIG_SCHED_WALT_STATS) += sysctl_walt_stats.o
 diff -ruN tmp/pristine/walt/sched_avg.c patch/walt612/walt/sched_avg.c
---- a/walt/sched_avg.c
-+++ b/walt/sched_avg.c
+--- a/walt/sched_avg.c	2026-12-12 12:21:44.702363495 +0800
++++ b/walt/sched_avg.c	2026-12-12 12:21:04.413640791 +0800
 @@ -250,7 +250,7 @@
  		nr_run_trigger = true;
  
@@ -554,8 +233,8 @@ diff -ruN tmp/pristine/walt/sched_avg.c patch/walt612/walt/sched_avg.c
  	util = wrq->prev_runnable_sum + wrq->grp_time.prev_runnable_sum;
  	util = scale_time_to_util(util);
 diff -ruN tmp/pristine/walt/smart_freq.c patch/walt612/walt/smart_freq.c
---- a/walt/smart_freq.c
-+++ b/walt/smart_freq.c
+--- a/walt/smart_freq.c	2026-12-12 12:21:44.704363481 +0800
++++ b/walt/smart_freq.c	2026-12-12 12:21:04.414640784 +0800
 @@ -30,7 +30,7 @@
  }
  
@@ -602,8 +281,8 @@ diff -ruN tmp/pristine/walt/smart_freq.c patch/walt612/walt/smart_freq.c
  				      loff_t *ppos)
  {
 diff -ruN tmp/pristine/walt/sysctl.c patch/walt612/walt/sysctl.c
---- a/walt/sysctl.c
-+++ b/walt/sysctl.c
+--- a/walt/sysctl.c	2026-12-12 12:21:44.705363474 +0800
++++ b/walt/sysctl.c	2026-12-12 12:21:04.414640784 +0800
 @@ -166,7 +166,7 @@
  /* range is [1 .. INT_MAX] */
  static int sysctl_task_read_pid = 1;
@@ -803,8 +482,8 @@ diff -ruN tmp/pristine/walt/sysctl.c patch/walt612/walt/sysctl.c
  				       loff_t *ppos)
  {
 diff -ruN tmp/pristine/walt/sysctl_walt_stats.c patch/walt612/walt/sysctl_walt_stats.c
---- a/walt/sysctl_walt_stats.c
-+++ b/walt/sysctl_walt_stats.c
+--- a/walt/sysctl_walt_stats.c	2026-12-12 12:21:44.706363468 +0800
++++ b/walt/sysctl_walt_stats.c	2026-12-12 12:21:04.414640784 +0800
 @@ -295,7 +295,7 @@
  		cpufreq_free_table(cpu);
  }
@@ -842,8 +521,8 @@ diff -ruN tmp/pristine/walt/sysctl_walt_stats.c patch/walt612/walt/sysctl_walt_s
  {
  	struct walt_sched_cluster *cluster;
 diff -ruN tmp/pristine/walt/trace.h patch/walt612/walt/trace.h
---- a/walt/trace.h
-+++ b/walt/trace.h
+--- a/walt/trace.h	2026-12-12 12:21:44.709363447 +0800
++++ b/walt/trace.h	2026-12-12 12:21:04.414640784 +0800
 @@ -984,7 +984,7 @@
  		__entry->help_min_cap	= help_min_cap;
  		__entry->avg_idle	= cpu_rq(this_cpu)->avg_idle;
@@ -891,8 +570,8 @@ diff -ruN tmp/pristine/walt/trace.h patch/walt612/walt/trace.h
  		__entry->type	= type;
  		__entry->val	= val;
 diff -ruN tmp/pristine/walt/walt.c patch/walt612/walt/walt.c
---- a/walt/walt.c
-+++ b/walt/walt.c
+--- a/walt/walt.c	2026-12-12 12:21:44.712363426 +0800
++++ b/walt/walt.c	2026-12-12 14:37:55.624009907 +0800
 @@ -92,6 +92,8 @@
  bool plenty_giant_tasks;
  
@@ -1333,9 +1012,226 @@ diff -ruN tmp/pristine/walt/walt.c patch/walt612/walt/walt.c
  MODULE_LICENSE("GPL v2");
  
  MODULE_SOFTDEP("pre: socinfo");
+diff -ruN tmp/pristine/walt/walt_cfs.c patch/walt612/walt/walt_cfs.c
+--- a/walt/walt_cfs.c	2026-12-12 12:21:44.713363419 +0800
++++ b/walt/walt_cfs.c	2026-12-12 12:21:04.413640791 +0800
+@@ -155,7 +155,7 @@
+ 	 * clamp to the maximum CPU capacity to ensure consistency with
+ 	 * the cpu_util call.
+ 	 */
+-	return min_t(unsigned long, util, capacity_orig_of(cpu));
++	return min_t(unsigned long, util, walt_capacity_orig_of(cpu));
+ }
+ 
+ static inline bool walt_task_skip_min_cpu(struct task_struct *p)
+@@ -450,7 +450,7 @@
+ 		visited_clusters[cluster_id] = true;
+ 
+ 		for_each_cpu(i, &visit_cpus) {
+-			unsigned long capacity_orig = capacity_orig_of(i);
++			unsigned long capacity_orig = walt_capacity_orig_of(i);
+ 			unsigned long wake_cpu_util, new_cpu_util, new_util_cuml;
+ 			long spare_cap;
+ 			unsigned int idle_exit_latency = UINT_MAX;
+@@ -671,7 +671,7 @@
+ 		util += task_util(p);
+ 	}
+ 
+-	return min_t(unsigned long, util, capacity_orig_of(cpu));
++	return min_t(unsigned long, util, walt_capacity_orig_of(cpu));
+ }
+ 
+ static inline u64
+@@ -944,7 +944,7 @@
+ 
+ static inline unsigned int capacity_spare_of(int cpu)
+ {
+-	return capacity_orig_of(cpu) - cpu_util(cpu);
++	return walt_capacity_orig_of(cpu) - cpu_util(cpu);
+ }
+ 
+ static DEFINE_PER_CPU(cpumask_t, energy_cpus);
+@@ -1552,7 +1552,8 @@
+  */
+ static void walt_cfs_check_preempt_wakeup_fair(void *unused, struct rq *rq, struct task_struct *p,
+ 					  bool *preempt, bool *nopreempt, int wake_flags,
+-					  struct sched_entity *se, struct sched_entity *pse)
++					  struct sched_entity *se, struct sched_entity *pse,
++					  int next_buddy_marked)
+ {
+ 	struct walt_rq *wrq = &per_cpu(walt_rq, cpu_of(rq));
+ 	struct walt_task_struct *wts_p = (struct walt_task_struct *)android_task_vendor_data(p);
+@@ -1625,12 +1626,14 @@
+ 
+ extern void set_next_entity(struct cfs_rq *cfs_rq, struct sched_entity *se);
+ static void walt_cfs_replace_next_task_fair(void *unused, struct rq *rq, struct task_struct **p,
++					    struct sched_entity **se, bool *repick, bool simple,
+ 					    struct task_struct *prev)
+ {
+ #if (!IS_ENABLED(CONFIG_OPLUS_FEATURE_SCHED_ASSIST))
+ 	struct walt_rq *wrq = &per_cpu(walt_rq, cpu_of(rq));
+ 	struct walt_task_struct *wts;
+ 	struct task_struct *mvp;
++	struct cfs_rq *cfs_rq;
+ 
+ 	if (unlikely(walt_disabled))
+ 		return;
+@@ -1658,6 +1661,8 @@
+ 	mvp = wts_to_ts(wts);
+ 
+ 	*p = mvp;
++	*se = &mvp->se;
++	*repick = true;
+ 
+ 	/* Mark arrival of MVP task */
+ 	if (!wrq->mvp_arrival_time) {
+@@ -1665,6 +1670,17 @@
+ 		wrq->mvp_arrival_time = rq->clock;
+ 	}
+ 
++	if (simple) {
++		for_each_sched_entity((*se)) {
++			/*
++			 * TODO If CFS_BANDWIDTH is enabled, we might pick
++			 * from a throttled cfs_rq
++			 */
++			cfs_rq = cfs_rq_of(*se);
++			set_next_entity(cfs_rq, *se);
++		}
++	}
++
+ 	if ((*p) && (*p) != prev && ((*p)->on_cpu == 1 || (*p)->on_rq == 0 ||
+ 				     (*p)->on_rq == TASK_ON_RQ_MIGRATING ||
+ 				     task_thread_info(*p)->cpu != cpu_of(rq)))
+@@ -1676,9 +1692,7 @@
+ 
+ 	trace_walt_cfs_mvp_pick_next(mvp, wts, walt_cfs_mvp_task_limit(mvp));
+ #else
+-	bool repick = false;
+-
+-	android_rvh_replace_next_task_fair_handler(NULL, rq, p, &repick, prev);
++	android_rvh_replace_next_task_fair_handler(NULL, rq, p, se, repick, simple, prev);
+ #endif
+ }
+ 
+@@ -1731,7 +1745,7 @@
+ 	register_trace_android_vh_binder_set_priority(binder_set_priority_hook, NULL);
+ 	register_trace_android_vh_binder_restore_priority(binder_restore_priority_hook, NULL);
+ 
+-	register_trace_android_rvh_check_preempt_wakeup_fair(walt_cfs_check_preempt_wakeup_fair,
++	register_trace_android_rvh_check_preempt_wakeup(walt_cfs_check_preempt_wakeup_fair,
+ 			NULL);
+ 	register_trace_android_rvh_replace_next_task_fair(walt_cfs_replace_next_task_fair, NULL);
+ }
+diff -ruN tmp/pristine/walt/walt_config.c patch/walt612/walt/walt_config.c
+--- a/walt/walt_config.c	2026-12-12 12:21:44.715363406 +0800
++++ b/walt/walt_config.c	2026-12-12 12:21:04.413640791 +0800
+@@ -5,7 +5,7 @@
+ 
+ #include "walt.h"
+ #include "trace.h"
+-#include <soc/qcom/socinfo.h>
++#include <linux/of.h>
+ 
+ unsigned long __read_mostly soc_flags;
+ unsigned int trailblazer_floor_freq[MAX_CLUSTERS];
+@@ -21,10 +21,26 @@
+ unsigned int soc_cluster_freq_table_size[MAX_CLUSTERS];
+ unsigned int soc_cluster_freq_table[MAX_CLUSTERS][MAX_FREQ_TABLE_ENTRIES];
+ 
++/* 6.6.118 的 socinfo 驱动不导出 socinfo_get_id_string()；用 DT compatible 判定。 */
++static const char *walt_soc_name(void)
++{
++	if (of_machine_is_compatible("qcom,sunp"))
++		return "SUNP";
++	if (of_machine_is_compatible("qcom,sun"))
++		return "SUN";
++	if (of_machine_is_compatible("qcom,pineapple"))
++		return "PINEAPPLE";
++	if (of_machine_is_compatible("qcom,tuna"))
++		return "TUNA";
++	if (of_machine_is_compatible("qcom,kera"))
++		return "KERA";
++	return "UNKNOWN";
++}
++
+ void walt_config(void)
+ {
+ 	int i, j, cpu;
+-	const char *name = socinfo_get_id_string();
++	const char *name = walt_soc_name();
+ 
+ 	sysctl_sched_group_upmigrate_pct = 100;
+ 	sysctl_sched_group_downmigrate_pct = 95;
+@@ -258,7 +274,7 @@
+ 
+ void early_walt_config(void)
+ {
+-	const char *name = socinfo_get_id_string();
++	const char *name = walt_soc_name();
+ 
+ 	memset(soc_cluster_freq_table_size, 0, sizeof(soc_cluster_freq_table_size));
+ 	memset(soc_cluster_freq_table, 0, sizeof(soc_cluster_freq_table));
+diff -ruN tmp/pristine/walt/walt_cpufreq_cycle_cntr_driver.c patch/walt612/walt/walt_cpufreq_cycle_cntr_driver.c
+--- a/walt/walt_cpufreq_cycle_cntr_driver.c	2026-12-12 12:21:44.716363399 +0800
++++ b/walt/walt_cpufreq_cycle_cntr_driver.c	2026-12-12 12:21:04.414640784 +0800
+@@ -86,6 +86,14 @@
+ 	int ret = -ENODEV, index, cpu;
+ 	struct walt_sched_cluster *cluster;
+ 
++	/*
++	 * built-in WALT 的驱动注册早于 cluster topology 时，cluster_head 还是
++	 * 空的：此时 probe 会把 cpufreq_data 全零的查表函数装成回调。让
++	 * platform bus 延期重试，等 walt_update_cluster_topology() 之后再绑。
++	 */
++	if (!num_sched_clusters)
++		return -EPROBE_DEFER;
++
+ 	for_each_sched_cluster(cluster) {
+ 		cpu = cluster_first_cpu(cluster);
+ 		cpu_np = of_cpu_device_node_get(cpu);
+@@ -135,8 +143,9 @@
+ 	return ret;
+ }
+ 
+-static void walt_cpufreq_cycle_cntr_driver_remove(struct platform_device *pdev)
++static int walt_cpufreq_cycle_cntr_driver_remove(struct platform_device *pdev)
+ {
++	return 0;
+ }
+ 
+ static const struct walt_cpufreq_soc_data hw_soc_data = {
+diff -ruN tmp/pristine/walt/walt_gclk_cycle_counter_driver.c patch/walt612/walt/walt_gclk_cycle_counter_driver.c
+--- a/walt/walt_gclk_cycle_counter_driver.c	2026-12-12 12:21:44.718363385 +0800
++++ b/walt/walt_gclk_cycle_counter_driver.c	2026-12-12 12:21:04.414640784 +0800
+@@ -73,6 +73,13 @@
+ 	int ret = -ENODEV, index;
+ 	struct walt_sched_cluster *cluster;
+ 
++	/*
++	 * 同 walt_cpufreq_cycle_cntr_driver：cluster topology 没建立时 probe
++	 * 会在空 cluster_head 上遍历并装出全零的回调，交给 deferred probe 重试。
++	 */
++	if (!num_sched_clusters)
++		return -EPROBE_DEFER;
++
+ 	for_each_sched_cluster(cluster) {
+ 		index = topology_cluster_id(cpumask_first(&cluster->cpus));
+ 		res = platform_get_resource(pdev, IORESOURCE_MEM, index);
+@@ -106,8 +113,9 @@
+ 	return ret;
+ }
+ 
+-static void walt_gclk_cycle_counter_driver_remove(struct platform_device *pdev)
++static int walt_gclk_cycle_counter_driver_remove(struct platform_device *pdev)
+ {
++	return 0;
+ }
+ 
+ static const struct of_device_id walt_gclk_cycle_counter_match[] = {
 diff -ruN tmp/pristine/walt/walt.h patch/walt612/walt/walt.h
---- a/walt/walt.h
-+++ b/walt/walt.h
+--- a/walt/walt.h	2026-12-12 12:21:44.719363378 +0800
++++ b/walt/walt.h	2026-12-12 14:36:03.462750551 +0800
 @@ -141,10 +141,11 @@
  struct walt_sched_stats {
  	int		nr_big_tasks;
@@ -1537,226 +1433,9 @@ diff -ruN tmp/pristine/walt/walt.h patch/walt612/walt/walt.h
  				void __user *buffer, size_t *lenp,
  				loff_t *ppos);
  
-diff -ruN tmp/pristine/walt/walt_cfs.c patch/walt612/walt/walt_cfs.c
---- a/walt/walt_cfs.c
-+++ b/walt/walt_cfs.c
-@@ -155,7 +155,7 @@
- 	 * clamp to the maximum CPU capacity to ensure consistency with
- 	 * the cpu_util call.
- 	 */
--	return min_t(unsigned long, util, capacity_orig_of(cpu));
-+	return min_t(unsigned long, util, walt_capacity_orig_of(cpu));
- }
- 
- static inline bool walt_task_skip_min_cpu(struct task_struct *p)
-@@ -450,7 +450,7 @@
- 		visited_clusters[cluster_id] = true;
- 
- 		for_each_cpu(i, &visit_cpus) {
--			unsigned long capacity_orig = capacity_orig_of(i);
-+			unsigned long capacity_orig = walt_capacity_orig_of(i);
- 			unsigned long wake_cpu_util, new_cpu_util, new_util_cuml;
- 			long spare_cap;
- 			unsigned int idle_exit_latency = UINT_MAX;
-@@ -671,7 +671,7 @@
- 		util += task_util(p);
- 	}
- 
--	return min_t(unsigned long, util, capacity_orig_of(cpu));
-+	return min_t(unsigned long, util, walt_capacity_orig_of(cpu));
- }
- 
- static inline u64
-@@ -944,7 +944,7 @@
- 
- static inline unsigned int capacity_spare_of(int cpu)
- {
--	return capacity_orig_of(cpu) - cpu_util(cpu);
-+	return walt_capacity_orig_of(cpu) - cpu_util(cpu);
- }
- 
- static DEFINE_PER_CPU(cpumask_t, energy_cpus);
-@@ -1552,7 +1552,8 @@
-  */
- static void walt_cfs_check_preempt_wakeup_fair(void *unused, struct rq *rq, struct task_struct *p,
- 					  bool *preempt, bool *nopreempt, int wake_flags,
--					  struct sched_entity *se, struct sched_entity *pse)
-+					  struct sched_entity *se, struct sched_entity *pse,
-+					  int next_buddy_marked)
- {
- 	struct walt_rq *wrq = &per_cpu(walt_rq, cpu_of(rq));
- 	struct walt_task_struct *wts_p = (struct walt_task_struct *)android_task_vendor_data(p);
-@@ -1625,12 +1626,14 @@
- 
- extern void set_next_entity(struct cfs_rq *cfs_rq, struct sched_entity *se);
- static void walt_cfs_replace_next_task_fair(void *unused, struct rq *rq, struct task_struct **p,
-+					    struct sched_entity **se, bool *repick, bool simple,
- 					    struct task_struct *prev)
- {
- #if (!IS_ENABLED(CONFIG_OPLUS_FEATURE_SCHED_ASSIST))
- 	struct walt_rq *wrq = &per_cpu(walt_rq, cpu_of(rq));
- 	struct walt_task_struct *wts;
- 	struct task_struct *mvp;
-+	struct cfs_rq *cfs_rq;
- 
- 	if (unlikely(walt_disabled))
- 		return;
-@@ -1658,6 +1661,8 @@
- 	mvp = wts_to_ts(wts);
- 
- 	*p = mvp;
-+	*se = &mvp->se;
-+	*repick = true;
- 
- 	/* Mark arrival of MVP task */
- 	if (!wrq->mvp_arrival_time) {
-@@ -1665,6 +1670,17 @@
- 		wrq->mvp_arrival_time = rq->clock;
- 	}
- 
-+	if (simple) {
-+		for_each_sched_entity((*se)) {
-+			/*
-+			 * TODO If CFS_BANDWIDTH is enabled, we might pick
-+			 * from a throttled cfs_rq
-+			 */
-+			cfs_rq = cfs_rq_of(*se);
-+			set_next_entity(cfs_rq, *se);
-+		}
-+	}
-+
- 	if ((*p) && (*p) != prev && ((*p)->on_cpu == 1 || (*p)->on_rq == 0 ||
- 				     (*p)->on_rq == TASK_ON_RQ_MIGRATING ||
- 				     task_thread_info(*p)->cpu != cpu_of(rq)))
-@@ -1676,9 +1692,7 @@
- 
- 	trace_walt_cfs_mvp_pick_next(mvp, wts, walt_cfs_mvp_task_limit(mvp));
- #else
--	bool repick = false;
--
--	android_rvh_replace_next_task_fair_handler(NULL, rq, p, &repick, prev);
-+	android_rvh_replace_next_task_fair_handler(NULL, rq, p, se, repick, simple, prev);
- #endif
- }
- 
-@@ -1731,7 +1745,7 @@
- 	register_trace_android_vh_binder_set_priority(binder_set_priority_hook, NULL);
- 	register_trace_android_vh_binder_restore_priority(binder_restore_priority_hook, NULL);
- 
--	register_trace_android_rvh_check_preempt_wakeup_fair(walt_cfs_check_preempt_wakeup_fair,
-+	register_trace_android_rvh_check_preempt_wakeup(walt_cfs_check_preempt_wakeup_fair,
- 			NULL);
- 	register_trace_android_rvh_replace_next_task_fair(walt_cfs_replace_next_task_fair, NULL);
- }
-diff -ruN tmp/pristine/walt/walt_config.c patch/walt612/walt/walt_config.c
---- a/walt/walt_config.c
-+++ b/walt/walt_config.c
-@@ -5,7 +5,7 @@
- 
- #include "walt.h"
- #include "trace.h"
--#include <soc/qcom/socinfo.h>
-+#include <linux/of.h>
- 
- unsigned long __read_mostly soc_flags;
- unsigned int trailblazer_floor_freq[MAX_CLUSTERS];
-@@ -21,10 +21,26 @@
- unsigned int soc_cluster_freq_table_size[MAX_CLUSTERS];
- unsigned int soc_cluster_freq_table[MAX_CLUSTERS][MAX_FREQ_TABLE_ENTRIES];
- 
-+/* 6.6.118 的 socinfo 驱动不导出 socinfo_get_id_string()；用 DT compatible 判定。 */
-+static const char *walt_soc_name(void)
-+{
-+	if (of_machine_is_compatible("qcom,sunp"))
-+		return "SUNP";
-+	if (of_machine_is_compatible("qcom,sun"))
-+		return "SUN";
-+	if (of_machine_is_compatible("qcom,pineapple"))
-+		return "PINEAPPLE";
-+	if (of_machine_is_compatible("qcom,tuna"))
-+		return "TUNA";
-+	if (of_machine_is_compatible("qcom,kera"))
-+		return "KERA";
-+	return "UNKNOWN";
-+}
-+
- void walt_config(void)
- {
- 	int i, j, cpu;
--	const char *name = socinfo_get_id_string();
-+	const char *name = walt_soc_name();
- 
- 	sysctl_sched_group_upmigrate_pct = 100;
- 	sysctl_sched_group_downmigrate_pct = 95;
-@@ -258,7 +274,7 @@
- 
- void early_walt_config(void)
- {
--	const char *name = socinfo_get_id_string();
-+	const char *name = walt_soc_name();
- 
- 	memset(soc_cluster_freq_table_size, 0, sizeof(soc_cluster_freq_table_size));
- 	memset(soc_cluster_freq_table, 0, sizeof(soc_cluster_freq_table));
-diff -ruN tmp/pristine/walt/walt_cpufreq_cycle_cntr_driver.c patch/walt612/walt/walt_cpufreq_cycle_cntr_driver.c
---- a/walt/walt_cpufreq_cycle_cntr_driver.c
-+++ b/walt/walt_cpufreq_cycle_cntr_driver.c
-@@ -86,6 +86,14 @@
- 	int ret = -ENODEV, index, cpu;
- 	struct walt_sched_cluster *cluster;
- 
-+	/*
-+	 * built-in WALT 的驱动注册早于 cluster topology 时，cluster_head 还是
-+	 * 空的：此时 probe 会把 cpufreq_data 全零的查表函数装成回调。让
-+	 * platform bus 延期重试，等 walt_update_cluster_topology() 之后再绑。
-+	 */
-+	if (!num_sched_clusters)
-+		return -EPROBE_DEFER;
-+
- 	for_each_sched_cluster(cluster) {
- 		cpu = cluster_first_cpu(cluster);
- 		cpu_np = of_cpu_device_node_get(cpu);
-@@ -135,8 +143,9 @@
- 	return ret;
- }
- 
--static void walt_cpufreq_cycle_cntr_driver_remove(struct platform_device *pdev)
-+static int walt_cpufreq_cycle_cntr_driver_remove(struct platform_device *pdev)
- {
-+	return 0;
- }
- 
- static const struct walt_cpufreq_soc_data hw_soc_data = {
-diff -ruN tmp/pristine/walt/walt_gclk_cycle_counter_driver.c patch/walt612/walt/walt_gclk_cycle_counter_driver.c
---- a/walt/walt_gclk_cycle_counter_driver.c
-+++ b/walt/walt_gclk_cycle_counter_driver.c
-@@ -73,6 +73,13 @@
- 	int ret = -ENODEV, index;
- 	struct walt_sched_cluster *cluster;
- 
-+	/*
-+	 * 同 walt_cpufreq_cycle_cntr_driver：cluster topology 没建立时 probe
-+	 * 会在空 cluster_head 上遍历并装出全零的回调，交给 deferred probe 重试。
-+	 */
-+	if (!num_sched_clusters)
-+		return -EPROBE_DEFER;
-+
- 	for_each_sched_cluster(cluster) {
- 		index = topology_cluster_id(cpumask_first(&cluster->cpus));
- 		res = platform_get_resource(pdev, IORESOURCE_MEM, index);
-@@ -106,8 +113,9 @@
- 	return ret;
- }
- 
--static void walt_gclk_cycle_counter_driver_remove(struct platform_device *pdev)
-+static int walt_gclk_cycle_counter_driver_remove(struct platform_device *pdev)
- {
-+	return 0;
- }
- 
- static const struct of_device_id walt_gclk_cycle_counter_match[] = {
 diff -ruN tmp/pristine/walt/walt_halt.c patch/walt612/walt/walt_halt.c
---- a/walt/walt_halt.c
-+++ b/walt/walt_halt.c
+--- a/walt/walt_halt.c	2026-12-12 12:21:44.720363371 +0800
++++ b/walt/walt_halt.c	2026-12-12 12:21:04.413640791 +0800
 @@ -129,7 +129,7 @@
  		if (rq->nr_running == 1)
  			break;
@@ -1767,8 +1446,8 @@ diff -ruN tmp/pristine/walt/walt_halt.c patch/walt612/walt/walt_halt.c
  		if (walt_is_idle_task(next))
  			break;
 diff -ruN tmp/pristine/walt/walt_lb.c patch/walt612/walt/walt_lb.c
---- a/walt/walt_lb.c
-+++ b/walt/walt_lb.c
+--- a/walt/walt_lb.c	2026-12-12 12:21:44.721363364 +0800
++++ b/walt/walt_lb.c	2026-12-12 12:21:04.413640791 +0800
 @@ -33,11 +33,6 @@
  {
  	//TODO can we just replace with detach_task in fair.c??
@@ -1867,8 +1546,8 @@ diff -ruN tmp/pristine/walt/walt_lb.c patch/walt612/walt/walt_lb.c
  
  			if (cpu == smp_processor_id())
 diff -ruN tmp/pristine/walt/walt_rt.c patch/walt612/walt/walt_rt.c
---- a/walt/walt_rt.c
-+++ b/walt/walt_rt.c
+--- a/walt/walt_rt.c	2026-12-12 12:21:44.723363351 +0800
++++ b/walt/walt_rt.c	2026-12-12 12:21:04.413640791 +0800
 @@ -74,7 +74,7 @@
  	}
  }
@@ -1947,8 +1626,8 @@ diff -ruN tmp/pristine/walt/walt_rt.c patch/walt612/walt/walt_rt.c
  
  void walt_rt_init(void)
 diff -ruN tmp/pristine/walt/walt_storage_lb.c patch/walt612/walt/walt_storage_lb.c
---- a/walt/walt_storage_lb.c
-+++ b/walt/walt_storage_lb.c
+--- a/walt/walt_storage_lb.c	2026-12-12 12:21:44.724363344 +0800
++++ b/walt/walt_storage_lb.c	2026-12-12 12:21:04.413640791 +0800
 @@ -77,9 +77,6 @@
  	}
  
@@ -1960,8 +1639,8 @@ diff -ruN tmp/pristine/walt/walt_storage_lb.c patch/walt612/walt/walt_storage_lb
  			continue;
  
 diff -ruN tmp/pristine/walt/walt_tp.c patch/walt612/walt/walt_tp.c
---- a/walt/walt_tp.c
-+++ b/walt/walt_tp.c
+--- a/walt/walt_tp.c	2026-12-12 12:21:44.725363337 +0800
++++ b/walt/walt_tp.c	2026-12-12 12:21:04.413640791 +0800
 @@ -137,7 +137,7 @@
  	unregister_sched_switch_ctrs();
  }
@@ -1971,9 +1650,8 @@ diff -ruN tmp/pristine/walt/walt_tp.c patch/walt612/walt/walt_tp.c
  			void __user *buffer, size_t *lenp, loff_t *ppos)
  {
  	static DEFINE_MUTEX(mutex);
-diff -ruN tmp/pristine/include_linux_sched_walt.h patch/walt612/linux_sched_walt.h
---- a/linux_sched_walt.h
-+++ b/linux_sched_walt.h
+--- a/linux_sched_walt.h	2026-12-12 12:21:44.726363330 +0800
++++ b/linux_sched_walt.h	2026-12-12 12:21:04.415640777 +0800
 @@ -12,6 +12,16 @@
  #include <linux/cpumask.h>
  #include <linux/sched/task.h>
