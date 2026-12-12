@@ -31,6 +31,46 @@ grep -nE 'kernel BUG at kernel/sched/walt|WALT-BUG|Oops|Kernel panic' SYSTEM_LAS
 kernel/sched/walt/walt.c:` 但栈里没有 `[sched_walt]`（没有模块名后缀）才是
 内核内 WALT 的 BUG，此时按第 6 节留证。
 
+## 0.1 首启判据（第一屏）：刷完这次内核先量这四个
+
+本轮（`out/rmx5010-hmbird-kit-walt3`，`walt_init_mode=full`）的目标只是
+“能过第一屏、adb 能起”。刷后 60–90 s 内按顺序确认，全部只读：
+
+| # | 判据 | 命令 | 期望 |
+|---|---|---|---|
+| 1 | 第一屏是否过 | 看屏幕 / `adb devices -l` | 60–90 s 内出现 `354cbb84 device`；屏幕不再停在一屏 |
+| 2 | UFS/LPM 是否加载（空心化没断依赖链） | `adb shell 'su -c "grep -E \"^(ufs_qcom|qcom_lpm) \" /proc/modules"'` | 两行都在；缺一行说明 `sched_walt` 空心化把 libmodprobe 硬依赖断了 |
+| 3 | WALT 早期初始化走到哪一步 | `adb shell 'su -c "dmesg | grep -E \"walt: (init registered|early init done|scheduler takeover done)\"'` | full 包三条都在：`init registered: ... init_only=0` → `early init done: clusters=<N> ... init_only=0` → `scheduler takeover done` |
+| 4 | WALT 已初始化并接管 | `adb shell 'su -c "ls /proc/sys/walt; cat /proc/sys/walt/sched_ravg_window; cat /sys/devices/system/cpu/cpufreq/policy0/scaling_available_governors"'` | `/proc/sys/walt` 在、窗口 20000000、available governors 里有 `walt` |
+
+`CONFIG_WALT_INIT_ONLY=y` 的对照包（`AK3_<ksuver>_realme_GT7pro_
+walt-init-only_BakaSU`）预期 1、2 过，第 3 项**只有前两条**（`init_only=1`，
+没有 `scheduler takeover done`），第 4 项 `/proc/sys/walt` 存在但
+`scaling_available_governors` 里**没有** `walt`：它只做早期初始化、不接管
+调度，不是可用版本。
+
+两个包的判定：
+
+| full | init-only | 结论 |
+|---|---|---|
+| 过第一屏 | 过第一屏 | 早期初始化与接管调度都不致首屏卡死，回 consumer/空心化侧复查 |
+| 卡第一屏 | 过第一屏 | 早期初始化正常，问题在 WALT 接管调度（hook / stop_machine / governor） |
+| 卡第一屏 | 卡第一屏 | 早期初始化（或空心化/consumer）就会把内核带死；按最后一条 `walt:` 日志定位 |
+
+对照包的构建（不刷机）：workflow_dispatch 传 `walt_init_mode=init-only`，
+产物名 `AK3_<ksuver>_realme_GT7pro_walt-init-only_BakaSU`。
+
+**最短回退**（已验证两次）：恢复 boot 分区即可开机，dtbo/vendor_boot 不用动。
+
+```bash
+adb reboot bootloader
+fastboot flash boot ./rmx5010-backup-boot.img
+fastboot reboot
+```
+
+60–90 s 没有 adb、屏幕 2 min 无变化、`ufs_qcom`/`qcom_lpm` 缺一，就按上面
+回退，不要再等；失败启动通常不留可读的 pstore/LAST_KMSG（见第 0 节）。
+
 ## 1. 刷入后先确认“换的是内核内 WALT”
 
 ```bash

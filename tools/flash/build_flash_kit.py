@@ -441,6 +441,30 @@ adb shell su -c 'lsmod | grep sched_walt; ls /proc/sys/walt; cat /sys/devices/sy
   本地 XML 合并到 `/my_product/etc/extension/sys_hummingbird_scene_config.xml`。
   RUS 返回非空时本地文件会被忽略；改 model/SoC 骗云控未验证，不要当确定方案。
 
+### 4.1 WALT 首启判据（第一屏，刷完第 2 步先只看这一节）
+
+本版把 6.12 WALT 编进 vmlinux（`CONFIG_SCHED_WALT=y`），厂商 `sched-walt.ko`
+只做空心化。**先确认能过第一屏，再谈 hmbird 是否生效**；刷后 60–90 s 内：
+
+| # | 判据 | 命令（只读） | 期望 |
+|---|---|---|---|
+| 1 | 第一屏是否过 | 看屏幕 / `adb devices -l` | 60–90 s 内出现设备；屏幕不再停在一屏 |
+| 2 | UFS/LPM 加载（空心化没断依赖链） | `adb shell su -c 'grep -E "^(ufs_qcom|qcom_lpm) " /proc/modules'` | 两行都在 |
+| 3 | WALT 早期初始化走到哪一步 | `adb shell su -c 'dmesg | grep -E "walt: (init registered|early init done|scheduler takeover done)"'` | full 包三条都在，且 `init_only=0` |
+| 4 | WALT 已接管调度 | `adb shell su -c 'ls /proc/sys/walt; cat /proc/sys/walt/sched_ravg_window; cat /sys/devices/system/cpu/cpufreq/policy0/scaling_available_governors'` | `/proc/sys/walt` 在、窗口 20000000、available governors 里有 `walt` |
+
+60–90 s 没有 adb、屏幕 2 min 无变化、第 2 项缺一行，按第 3 节回退，不要再等。
+**最短回退是恢复 boot 分区**（已验证两次）：`fastboot flash boot
+<备份>.img`，dtbo / vendor_boot 不用动。
+
+对照构建（可选实验，用来区分“WALT 早期初始化把内核带死”与“WALT 接管调度后
+挂死”）：用 workflow_dispatch 传 `walt_init_mode=init-only`，产物名是
+`AK3_<ksuver>_realme_GT7pro_walt-init-only_BakaSU`（默认 `full` 不带后缀）。
+它保留空心化与全部 WALT 导出，也做早期初始化，但不注册调度 hook、不跑
+stop_machine、不注册 walt governor：预期第 1、2 项过，第 3 项只有前两条
+（`init_only=1`，没有 `scheduler takeover done`），第 4 项 `/proc/sys/walt`
+存在但 available governors 里**没有** `walt` —— 它只做诊断，不是可用版本。
+
 ## 5. 已知边界
 
 - 内置 hmbird_II 用 late_initcall；如果开机早期 dmesg 出现

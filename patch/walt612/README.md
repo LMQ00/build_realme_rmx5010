@@ -132,6 +132,59 @@ IS_ENABLED(CONFIG_OPLUS_FEATURE_SCHED_EXT)`），本任务特别要求的点：
 - `uclamp_rq_util_with()`：6.6 的 `sched.h` 已有，删除 `cpufreq_walt.c`
   里的重复定义。
 
+## built-in 早期初始化（卡第一屏的修复）
+
+6.12 的 WALT 原本是 `sched-walt.ko`：`module_init()` 在 vendor_boot 的
+`modules.load` 第 2 行执行，`walt_init()` 是 topology hook 排的 work。
+编进 vmlinux 后 `module_init` 变成 device_initcall，initcall 顺序和平台设备
+probe 时机都与模块加载不同。本目录对 built-in 路径做了以下修正（`=m` 的
+模块路径仍走 6.12 原逻辑，用 `#ifdef MODULE` 分开）：
+
+1. `cluster_head` 改成静态 `LIST_HEAD(cluster_head)`（6.12 只有
+   `init_clusters()` 里才 `INIT_LIST_HEAD`）。BSS 里的 `list_head` 是零值，
+   `for_each_sched_cluster()` 会把 `NULL - offsetof(list)` 当 cluster 解引用；
+   built-in 时任何早于 `init_clusters()` 的遍历都是空指针。
+2. `walt_cpufreq_cycle_cntr_driver_register()` /
+   `walt_gclk_cycle_counter_driver_register()` 从 `walt_module_init()` 移到
+   `walt_init()` 里、`walt_update_cluster_topology()` 之后：probe 用
+   `for_each_sched_cluster()` 读 `cluster->id` 填 per-cluster 的
+   `cpufreq_data`，在空拓扑上会装出全零回调；两个 probe 另加
+   `if (!num_sched_clusters) return -EPROBE_DEFER;`，兜住设备早于 topology
+   出现的顺序。
+3. `walt_module_init()` 在 built-in 下改成 `late_initcall_sync`（6.6 的
+   `module_init` 等价 device_initcall，对 built-in 太早）。但**仍然注册
+   topology hook、仍然由 cpufreq policy 创建后 arch_topology 的那次
+   `android_vh_update_topology_flags_workfn` 触发 `walt_init()`**，与模块
+   路径共用一个入口：`walt_init()` 对取不到 policy 的 cluster 会
+   `WALT_PANIC`，还会等 EM perf-domain（本机由 vendor_boot 的
+   `qcom-cpufreq-hw.ko` 注册，`modules.load` 第 119 行），提前抢跑只会卡在
+   `rebuild_sd_workfn` 的“等 em_pd”自旋里并拿到没有 policy 的 cluster。
+   DT 的 `capacity-dmips-mhz` 会让 arch_topology 在 boot 早期就把
+   `topology_update_done` 置位，所以 built-in 补排队前还要确认**所有 CPU
+   的 cpufreq policy 都已注册**（`walt_cpufreq_policies_ready()`）；只有
+   “topology work 已经跑过、policy 也已就绪（cpufreq 内置的情形）”才自己
+   排队，否则等 hook。
+   `walt_init()` 本身只能跑在 work 里——它 `might_sleep()`、
+   `wait_for_completion_interruptible()`、`stop_machine()`；topology hook 是
+   tracepoint，调用者已 `preempt_disable()`，只能 `schedule_work()`。
+4. 厂商 KO 空心化不变，但加一个对照开关 `CONFIG_WALT_INIT_ONLY=y`
+   （CI 输入 `walt_init_mode=init-only`，产物名
+   `AK3_<ksuver>_realme_GT7pro_walt-init-only_BakaSU`）：WALT 仍编进
+   vmlinux、仍保留全部导出符号与空心化，`walt_init()` 仍做早期初始化
+   （cluster topology、per-cpu `walt_rq`、`/proc/sys/walt`、cycle counter、
+   `walt_config()`），但**不注册任何调度 hook、不跑 `stop_machine()` 的
+   task-load pass、不注册 walt governor**：`walt_disabled` 保持 true，WALT
+   不接管调度。用来把“built-in WALT 早期初始化把内核带死”与“WALT 真正
+   接管调度后挂死”分开。默认（`full`）不打开，apply 脚本会把 defconfig
+   里的这一行删掉。
+5. 导出面在两条路径下都成立：`walt_rq`、`waltgov_cb_data` 是
+   `EXPORT_PER_CPU_SYMBOL_GPL`（vmlinux 导出，厂商 consumer 按
+   `__per_cpu_offset[cpu] + 符号` 取址），`sched_ravg_window`、
+   `walt_cl_update_util_ops`、`walt_trig_cpufreq_update` 是
+   `EXPORT_SYMBOL_GPL`；`struct walt_rq` 的 152/160/168 偏移与 664 size
+   由 `walt_module_init()` 的 BUILD_BUG_ON 锁住，CI 再查 System.map 的
+   `__ksymtab_*`。
+
 ## 厂商 KO 的处置
 
 ### 让 insmod 成功，但让厂商副本“空心化”
@@ -234,11 +287,53 @@ CI 的 `enable_hmbird_ext=true` 路径在 `apply_sched_ext.sh` 之后执行本�
   `walt_update_task_ravg`、`fixup_walt_sched_stats_common`、
   `android_vh_scheduler_tick`、`android_rvh_account_irq` 四个函数体内都有；
 - `kernel/module/main.c`：有 `mod->init = NULL`、`mod->num_syms = 0` 与
-  `vendor copy loaded without init` 三处标记，且不再有 `info->mod->init`（早期清空）。
+  `vendor copy loaded without init` 三处标记，且不再有 `info->mod->init`（早期清空）；
+- `out/System.map` 的导出表：`__ksymtab_walt_rq`、
+  `__ksymtab_sched_ravg_window`、`__ksymtab_waltgov_cb_data`、
+  `__ksymtab_walt_cl_update_util_ops`、`__ksymtab_walt_trig_cpufreq_update`；
+- `kernel/sched/walt/walt.c`：`late_initcall_sync(walt_module_init);`、
+  `LIST_HEAD(cluster_head);`、`if (IS_ENABLED(CONFIG_WALT_INIT_ONLY))`；
+  `walt_module_init()` 里有 `register_trace_android_vh_update_topology_flags_workfn(`、
+  built-in 分支的 `if (topology_update_done && walt_cpufreq_policies_ready())`、
+  启动日志 `walt: init registered:`；`walt_init()` 里 cycle-counter 两个
+  register 在 `walt_update_cluster_topology()` 之后且在
+  `walt_init_cycle_counter()` 之前，并有 `walt: early init done:` /
+  `walt: scheduler takeover done`；**没有** `walt_init(NULL)`（不许在
+  hook/initcall 里同步调）；
+- `kernel/sched/walt/walt_{cpufreq_cycle_cntr,gclk_cycle_counter}_driver.c`：
+  probe 里有 `return -EPROBE_DEFER`；
+- `out/.config`：默认构建不能出现 `CONFIG_WALT_INIT_ONLY=y`；
+  `walt_init_mode=init-only` 的对照构建必须出现。
+
+对照变体的构建方式（不刷机的可选实验）：
+
+```bash
+gh workflow run Build_rmx5010.yml --ref <branch> \
+  -f device_name=realme_GT7pro -f enable_hmbird_ext=true \
+  -f enable_bbg=false -f enable_scx=false -f enable_release=false \
+  -f walt_init_mode=init-only
+```
+
+产物名是 `AK3_<ksuver>_realme_GT7pro_walt-init-only_BakaSU`（默认 full 不带
+后缀）。它保留空心化与全部 WALT 导出，也做早期初始化，但不接管调度：
+预期 `/proc/sys/walt` **存在**，`dmesg | grep 'walt:'` 只有
+`walt: init registered: ... init_only=1` 与 `walt: early init done: ...
+init_only=1`，**没有** `walt: scheduler takeover done`；
+`scaling_available_governors` 里没有 `walt`（vendor KO 也不注册 governor），
+`sched_walt` 的 `Used by` 仍为 0。
+
+两个包的上机判定：
+
+| full | init-only | 结论 |
+|---|---|---|
+| 过第一屏 | 过第一屏 | 早期初始化与接管调度都不是首屏卡死原因（回到 consumer/空心化侧复查） |
+| 卡第一屏 | 过第一屏 | 早期初始化正常，问题在 WALT 接管调度（hook/stop_machine/governor） |
+| 卡第一屏 | 卡第一屏 | 早期初始化（或空心化/consumer）就会把内核带死，按 `dmesg` 最后一条 `walt:` 日志定位 |
 
 ## 回退
 
-回退到上一版 AK3 即可；本改动不碰 dtbo/vendor_boot/vendor_dlkm，只改
-vmlinux 的 `kernel/sched/walt/`、`include/linux/sched/walt.h`、
-`kernel/module/main.c` 和 defconfig。厂商 `sched-walt.ko` 在旧内核上照常
-加载。
+最短回退是**恢复 boot 分区**（已验证：失败启动后 `fastboot flash boot
+<备份>.img` 即恢复开机，dtbo 不用动）；也可以回刷上一版 AK3。本改动不碰
+dtbo/vendor_boot/vendor_dlkm，只改 vmlinux 的 `kernel/sched/walt/`、
+`include/linux/sched/walt.h`、`kernel/module/main.c` 和 defconfig。厂商
+`sched-walt.ko` 在旧内核上照常加载。
