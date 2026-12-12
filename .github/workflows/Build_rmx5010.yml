@@ -1079,7 +1079,12 @@ jobs:
                   sys.exit(1)
           PY
           grep -n 'vendor copy loaded without init' kernel/module/main.c
+          grep -n 'mod->init = NULL' kernel/module/main.c
           grep -n 'mod->num_syms = 0' kernel/module/main.c
+          if grep -q 'info->mod->init' kernel/module/main.c; then
+            echo "::error::厂商 init 不能用 early_mod_check 清（会被 apply_relocations 写回）"
+            exit 1
+          fi
           if ! grep -q 'do_enqueue_task(rq, p, SCX_ENQ_LAST, -1)' kernel/sched/ext.c; then
             echo "::error::put_prev_task_scx 缺少 6.12 的 SCX_ENQ_LAST 分支"
             exit 1

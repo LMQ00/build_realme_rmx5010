@@ -4,9 +4,10 @@
 `oneplus/sm8850_b_16.0.0_oneplus_15`（sha
 `d56830f69fa7cdda22716d65c8a7c89848938cf2`，6.12）的
 `kernel/sched/walt/*` 按需并入本仓库的 6.6.118 源码树，编进 vmlinux
-（`CONFIG_SCHED_WALT=y`），并在模块加载阶段拒绝 vendor_boot 里的预编译
-`sched-walt.ko`。这样 WALT 与 sched_ext 的共存逻辑由我们编译的代码控制，
-不再依赖厂商 KO 的 hook 补丁兜底。
+（`CONFIG_SCHED_WALT=y`），并把 vendor_boot 里的预编译 `sched-walt.ko`
+**空心化**（insmod 成功、跳过厂商 init、摘掉导出；理由见下节）。这样
+WALT 与 sched_ext 的共存逻辑由我们编译的代码控制，不再依赖厂商 KO 的
+hook 补丁兜底。
 
 ## 为什么必须换掉厂商 KO
 
@@ -50,7 +51,7 @@ patch/walt612/
    `include/linux/sched/walt.h`；
 3. `kernel/sched/Makefile` 追加 `obj-$(CONFIG_SCHED_WALT) += walt/`，
    `init/Kconfig` 追加 `source "kernel/sched/walt/Kconfig"`；
-4. 应用 `vendor_walt_block.patch`；
+4. 应用 `vendor_walt_shim.patch`（厂商 `sched_walt` 空心化）；
 5. `gki_defconfig` 打开 `CONFIG_SCHED_WALT=y`、
    `CONFIG_OPLUS_FEATURE_SCHED_EXT=y`（6.12 WALT 的 `task_on_scx()` 过滤
    由这个配置开关控制，必须在 defconfig 里显式打开）。
@@ -139,21 +140,26 @@ vendor_boot 的 `lib/modules/modules.dep` 把 `ufs_qcom.ko`、`qcom_lpm.ko`、
 `libmodprobe::InsmodWithDeps()` 在任一硬依赖 insmod 失败时直接返回失败，
 `LoadListedModules(strict=true)` 会从那一项起中断整批加载。因此**直接拒绝
 加载会让 `ufs_qcom` 等模块也加载失败，有挂不上 UFS/开不了机的风险**。
-`vendor_walt_shim.patch` 改成：
+`vendor_walt_shim.patch` 在 `load_module()` 末尾
+（`apply_relocations()`/`post_relocation()`/`complete_formation()` 之后、
+`do_init_module()` 之前）匹配 module name `sched_walt`，做三件事：
 
-1. `early_mod_check()` 里匹配 module name `sched_walt`，只清空
-   `info->mod->init` / `exit` 并打印
-   `sched_walt: vendor copy loaded without init; in-tree WALT owns hooks/governor`。
-   `insmod` 返回 0，libmodprobe 认为硬依赖已满足，继续加载 `ufs_qcom` 等；
-2. `load_module()` 末尾（`complete_formation()` 之后、`do_init_module()` 之前）
-   把该模块的 `num_syms`/`num_gpl_syms` 置 0，摘掉厂商导出表。`find_symbol()`
-   先查内核导出再查模块，所以此后所有 consumer 都绑定到 vmlinux 里的 WALT。
+1. `mod->init = NULL; mod->exit = NULL;` —— 厂商 init 不执行，但 `insmod`
+   返回 0，libmodprobe 认为硬依赖已满足，继续加载 `ufs_qcom` 等；
+   **位置必须在重定位之后**：厂商 KO 的 `.gnu.linkonce.this_module` 里
+   init/exit 是 `R_AARCH64_ABS64` 重定位（指向 `init_module` /
+   `cleanup_module`），`apply_relocations()` 会把它们写回最终模块内存，
+   在 `early_mod_check()` 提前清会被覆盖；
+2. `mod->num_syms = 0; mod->num_gpl_syms = 0;` —— 摘掉厂商导出表；
+3. 打印 `sched_walt: vendor copy loaded without init; in-tree WALT owns hooks/governor`。
 
 结果：厂商副本的代码被载入内存但**初始化函数从不执行**，不注册 vendor hook、
 不注册 `walt` governor、不建 per-CPU `walt_rq`、不碰 `walt_task_struct`；
 `register_scx_sched_gki_ops` 也因此不可见，原厂 `oplus_bsp_sched_ext.ko`
 不会加载出第二套 hmbird。`lsmod` 里**会**看到 `sched_walt`（Used by 0），
 这是预期，不是厂商 WALT 在跑；判据是 dmesg 的上面那条日志 + Used by 为 0。
+`find_symbol()` 先查内核导出再查模块，所以 consumer 统一绑定到 vmlinux 的
+WALT 符号。
 
 - **对 vendor_boot 的影响**：不需要改 vendor_boot/ramdisk，也不需要重打
   `modules.load`/`modules.dep`；原厂 `insmod` 照常返回成功。
@@ -203,7 +209,8 @@ CI 的 `enable_hmbird_ext=true` 路径在 `apply_sched_ext.sh` 之后执行本�
 - `kernel/sched/walt/walt.c`：`task_on_scx` 至少 20 处，且
   `walt_update_task_ravg`、`fixup_walt_sched_stats_common`、
   `android_vh_scheduler_tick`、`android_rvh_account_irq` 四个函数体内都有；
-- `kernel/module/main.c`：有 `vendor copy loaded without init` 与 `mod->num_syms = 0` 两处标记。
+- `kernel/module/main.c`：有 `mod->init = NULL`、`mod->num_syms = 0` 与
+  `vendor copy loaded without init` 三处标记，且不再有 `info->mod->init`（早期清空）。
 
 ## 回退
 

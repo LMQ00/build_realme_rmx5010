@@ -1,41 +1,32 @@
 --- a/kernel/module/main.c
 +++ b/kernel/module/main.c
-@@ -2855,6 +2855,22 @@
- 		return -EPERM;
- 	}
- 
-+#if IS_ENABLED(CONFIG_SCHED_WALT)
-+	/*
-+	 * vendor_boot 的 modules.dep 把 ufs_qcom/qcom_lpm/bwmon 等硬挂在
-+	 * sched-walt.ko 上；libmodprobe 在硬依赖 insmod 失败时会拒绝加载目标
-+	 * 模块（会挂不上 UFS）。所以让 insmod 成功，但清空 init/exit：厂商
-+	 * 副本不再注册 vendor hook / governor / ravg 账本，WALT 完全由
-+	 * vmlinux 提供。它的导出符号表在 load_module() 末尾摘掉，保证依赖
-+	 * 模块绑定到内核内 WALT（find_symbol() 先查内核导出，再查模块）。
-+	 */
-+	if (!strcmp(info->name, "sched_walt")) {
-+		pr_info("sched_walt: vendor copy loaded without init; in-tree WALT owns hooks/governor\n");
-+		info->mod->init = NULL;
-+		info->mod->exit = NULL;
-+	}
-+#endif
-+
- 	err = rewrite_section_headers(info, flags);
- 	if (err)
- 		return err;
-@@ -3031,6 +3047,18 @@
+@@ -3031,6 +3031,32 @@
  	/* Done! */
  	trace_module_load(mod);
  
 +#if IS_ENABLED(CONFIG_SCHED_WALT)
 +	/*
-+	 * 摘掉厂商 sched_walt 的导出符号表：register_scx_sched_gki_ops 等
-+	 * 6.6 独有符号不能把原厂 oplus_bsp_sched_ext.ko 再引进来，其余消费者
-+	 * 统一绑定 vmlinux 的 WALT 符号。
++	 * 厂商 sched_walt 空心化：让 insmod 成功（vendor_boot 的 modules.dep
++	 * 把 ufs_qcom/qcom_lpm/bwmon 等硬挂在它上面，硬依赖失败会断掉整批
++	 * 模块加载），但不执行厂商 init、也不导出它的符号。
++	 *
++	 * 位置很关键：厂商 KO 的 .gnu.linkonce.this_module 里 init/exit 是
++	 * R_AARCH64_ABS64 重定位（指向 init_module/cleanup_module），
++	 * apply_relocations() 会把它们写回最终模块内存；所以必须在
++	 * apply_relocations()/post_relocation() 之后、do_init_module() 之前
++	 * 清零，提前在 early_mod_check() 里清会被重定位覆盖。
++	 *
++	 * 摘掉导出表（num_syms/num_gpl_syms）则让 find_symbol() 只命中内核
++	 * 导出（它先查 vmlinux 再查模块）：register_scx_sched_gki_ops 等 6.6
++	 * 独有符号不会把原厂 oplus_bsp_sched_ext.ko 再引进来，其余 consumer
++	 * 统一绑定 vmlinux 里的 WALT。
 +	 */
 +	if (!strcmp(mod->name, "sched_walt")) {
++		mod->init = NULL;
++		mod->exit = NULL;
 +		mod->num_syms = 0;
 +		mod->num_gpl_syms = 0;
++		pr_info("sched_walt: vendor copy loaded without init; in-tree WALT owns hooks/governor\n");
 +	}
 +#endif
 +

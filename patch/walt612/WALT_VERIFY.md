@@ -1,7 +1,8 @@
 # WALT × sched_ext 真机只读验证清单（内核内 WALT 版）
 
 适用内核：带 `patch/walt612` 的 `enable_hmbird_ext=true` 构建（内核内 WALT，
-厂商 `sched-walt.ko` 被模块加载器拒绝）。本仓库**不刷机、不重启、不写分区**；
+厂商 `sched-walt.ko` 被空心化：insmod 成功、厂商 init 跳过、导出摘掉）。
+本仓库**不刷机、不重启、不写分区**；
 刷入与重启由用户确认后执行。下面所有命令都是只读（`cat`/`dmesg`/`ps`/
 `lsmod`/`getprop`），不写 sysctl、不切 governor、不加载/卸载模块。
 
