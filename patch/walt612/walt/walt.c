@@ -1933,6 +1933,36 @@ static bool do_pl_notif(struct rq *rq)
 	return (pl > prev) && (load_to_freq(rq, pl - prev) > 400000);
 }
 
+#define CMD_ADD		(1)
+#define CMD_SET		(2)
+
+/*
+ * 厂商 6.6 WALT 的 per-CPU fixed runnable time 账本（见 struct walt_rq 注释）。
+ * public 6.6 分支里这三个 helper 是空实现；ColorOS 17 的 sched-walt.ko 里
+ * 它们是真实累加，hmbird/游戏调频通过 walt_rq 直接读取。这里按同样的
+ * 调用点维护，避免厂商模块读到旧值/0 值。
+ */
+static void curr_sum_fixed_set(struct walt_rq *wrq, int cmd, u64 val)
+{
+	if (cmd == CMD_ADD)
+		wrq->curr_runnable_sum_fixed += val;
+	else
+		wrq->curr_runnable_sum_fixed = val;
+}
+
+static void prev_sum_fixed_set(struct walt_rq *wrq, int cmd, u64 val)
+{
+	if (cmd == CMD_ADD)
+		wrq->prev_runnable_sum_fixed += val;
+	else
+		wrq->prev_runnable_sum_fixed = val;
+}
+
+static u64 curr_sum_fixed(struct walt_rq *wrq)
+{
+	return wrq->curr_runnable_sum_fixed;
+}
+
 static void rollover_cpu_window(struct rq *rq, bool full_window)
 {
 	struct walt_rq *wrq = &per_cpu(walt_rq, cpu_of(rq));
@@ -1946,13 +1976,16 @@ static void rollover_cpu_window(struct rq *rq, bool full_window)
 		nt_curr_sum = 0;
 		grp_curr_sum = 0;
 		grp_nt_curr_sum = 0;
+		curr_sum_fixed_set(wrq, CMD_SET, 0);
 	}
 
+	prev_sum_fixed_set(wrq, CMD_SET, curr_sum_fixed(wrq));
 	wrq->prev_runnable_sum = curr_sum;
 	wrq->nt_prev_runnable_sum = nt_curr_sum;
 	wrq->grp_time.prev_runnable_sum = grp_curr_sum;
 	wrq->grp_time.nt_prev_runnable_sum = grp_nt_curr_sum;
 
+	curr_sum_fixed_set(wrq, CMD_SET, 0);
 	wrq->curr_runnable_sum = 0;
 	wrq->nt_curr_runnable_sum = 0;
 	wrq->grp_time.curr_runnable_sum = 0;
@@ -2080,6 +2113,7 @@ static void update_cpu_busy_time(struct task_struct *p, struct rq *rq,
 			delta = irqtime;
 		delta = scale_exec_time(delta, rq, wts);
 		*curr_runnable_sum += delta;
+		curr_sum_fixed_set(wrq, CMD_ADD, delta);
 		if (new_task)
 			*nt_curr_runnable_sum += delta;
 
@@ -2135,12 +2169,14 @@ static void update_cpu_busy_time(struct task_struct *p, struct rq *rq,
 		}
 
 		*prev_runnable_sum += delta;
+		prev_sum_fixed_set(wrq, CMD_ADD, delta);
 		if (new_task)
 			*nt_prev_runnable_sum += delta;
 
 		/* Account piece of busy time in the current window. */
 		delta = scale_exec_time(wallclock - window_start, rq, wts);
 		*curr_runnable_sum += delta;
+		curr_sum_fixed_set(wrq, CMD_ADD, delta);
 		if (new_task)
 			*nt_curr_runnable_sum += delta;
 
@@ -2188,12 +2224,14 @@ static void update_cpu_busy_time(struct task_struct *p, struct rq *rq,
 		}
 
 		*prev_runnable_sum += delta;
+		prev_sum_fixed_set(wrq, CMD_ADD, delta);
 		if (new_task)
 			*nt_prev_runnable_sum += delta;
 
 		/* Account piece of busy time in the current window. */
 		delta = scale_exec_time(wallclock - window_start, rq, wts);
 		*curr_runnable_sum += delta;
+		curr_sum_fixed_set(wrq, CMD_ADD, delta);
 		if (new_task)
 			*nt_curr_runnable_sum += delta;
 
@@ -2228,6 +2266,7 @@ static void update_cpu_busy_time(struct task_struct *p, struct rq *rq,
 		 */
 		if (mark_start > window_start) {
 			*curr_runnable_sum += scale_exec_time(irqtime, rq, wts);
+			curr_sum_fixed_set(wrq, CMD_ADD, scale_exec_time(irqtime, rq, wts));
 			return;
 		}
 
@@ -2240,10 +2279,12 @@ static void update_cpu_busy_time(struct task_struct *p, struct rq *rq,
 			delta = window_size;
 		delta = scale_exec_time(delta, rq, wts);
 		*prev_runnable_sum += delta;
+		prev_sum_fixed_set(wrq, CMD_ADD, delta);
 
 		/* Process the remaining IRQ busy time in the current window. */
 		delta = wallclock - window_start;
 		wrq->curr_runnable_sum += scale_exec_time(delta, rq, wts);
+		curr_sum_fixed_set(wrq, CMD_ADD, scale_exec_time(delta, rq, wts));
 
 		return;
 	}
@@ -4531,7 +4572,7 @@ void update_cpu_capacity_helper(int cpu)
 	unsigned long thermal_pressure = arch_scale_hw_pressure(cpu);
 	unsigned long thermal_cap, old;
 	struct walt_sched_cluster *cluster;
-	struct walt_rq *wrq = &per_cpu(walt_rq, cpu);
+	struct rq *rq = cpu_rq(cpu);
 
 	if (unlikely(walt_disabled))
 		return;
@@ -4551,12 +4592,12 @@ void update_cpu_capacity_helper(int cpu)
 					min(cluster->walt_internal_freq_limit, cluster->max_freq),
 					cluster->max_possible_freq);
 
-	old = walt_capacity_orig_of(cpu);
-	wrq->cpu_capacity_orig = min(fmax_capacity, thermal_cap);
+	old = rq->cpu_capacity_orig;
+	rq->cpu_capacity_orig = min(fmax_capacity, thermal_cap);
 	cluster->pre_smart_freq_capacity = thermal_cap;
 
-	if (old != wrq->cpu_capacity_orig)
-		trace_update_cpu_capacity(cpu, fmax_capacity, wrq->cpu_capacity_orig);
+	if (old != rq->cpu_capacity_orig)
+		trace_update_cpu_capacity(cpu, fmax_capacity, rq->cpu_capacity_orig);
 
 }
 
@@ -4983,10 +5024,11 @@ static void walt_sched_init_rq(struct rq *rq)
 	wrq->high_irqload = false;
 	wrq->task_exec_scale = 1024;
 	wrq->push_task = NULL;
-	wrq->cpu_capacity_orig = arch_scale_cpu_capacity(cpu_of(rq));
 	wrq->lrb_pipeline_start_time = 0;
 
 	wrq->curr_runnable_sum = wrq->prev_runnable_sum = 0;
+	curr_sum_fixed_set(wrq, CMD_SET, 0);
+	prev_sum_fixed_set(wrq, CMD_SET, 0);
 	wrq->nt_curr_runnable_sum = wrq->nt_prev_runnable_sum = 0;
 	memset(&wrq->grp_time, 0, sizeof(struct group_cpu_time));
 	wrq->old_busy_time = 0;
@@ -6170,6 +6212,16 @@ static int walt_module_init(void)
 	/* compile time checks for vendor data size */
 	WALT_VENDOR_DATA_SIZE_TEST(struct walt_task_group, struct task_group);
 	BUILD_BUG_ON(sizeof(struct walt_task_struct) > sizeof(u64) * 64);
+	/*
+	 * ColorOS 17 厂商 sched-walt.ko 的 BTF：struct walt_rq 41 个成员、
+	 * size 664，curr/prev_runnable_sum_fixed 在 bit 1216/1280，
+	 * nt_curr_runnable_sum 在 1344。厂商 consumer（game_opt/schedinfo/
+	 * close_loop）按这些偏移直接读；改布局必须同步升这里。
+	 */
+	BUILD_BUG_ON(offsetof(struct walt_rq, curr_runnable_sum_fixed) != 152);
+	BUILD_BUG_ON(offsetof(struct walt_rq, prev_runnable_sum_fixed) != 160);
+	BUILD_BUG_ON(offsetof(struct walt_rq, nt_curr_runnable_sum) != 168);
+	BUILD_BUG_ON(sizeof(struct walt_rq) != 664);
 
 	register_trace_android_vh_update_topology_flags_workfn(
 			android_vh_update_topology_flags_workfn, NULL);

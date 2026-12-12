@@ -50,13 +50,17 @@ if ! grep -q '^source "kernel/sched/walt/Kconfig"$' "$KDIR/init/Kconfig"; then
 fi
 
 echo "==> 应用厂商 sched_walt 空心化补丁（insmod 成功、init 跳过、导出摘掉）"
-if grep -q 'vendor copy loaded without init' "$KDIR/kernel/module/main.c"; then
-	echo "    vendor_walt_shim.patch 已存在，跳过"
+# 幂等标记要同时看三处：旧版（early_mod_check 清 info->mod->init）也打印同一句
+# 日志，只看日志会漏掉“重定位把 init 写回”的修复。
+if grep -q 'vendor copy loaded without init' "$KDIR/kernel/module/main.c" && \
+   grep -q 'mod->init = NULL' "$KDIR/kernel/module/main.c" && \
+   ! grep -q 'info->mod->init' "$KDIR/kernel/module/main.c"; then
+	echo "    vendor_walt_shim.patch 已存在（重定位后清 init），跳过"
 elif patch -d "$KDIR" -p1 --dry-run --forward -s < "$HERE/vendor_walt_shim.patch" 2>/dev/null; then
 	patch -d "$KDIR" -p1 --forward -s < "$HERE/vendor_walt_shim.patch"
 	echo "    vendor_walt_shim.patch 已应用"
 else
-	die "vendor_walt_shim.patch 无法应用（源码树不匹配）"
+	die "vendor_walt_shim.patch 无法应用（源码树不匹配，或已有旧版 early_mod_check shim）"
 fi
 
 echo "==> 打开内核配置"

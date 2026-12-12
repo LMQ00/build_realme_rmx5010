@@ -1081,6 +1081,15 @@ jobs:
           grep -n 'vendor copy loaded without init' kernel/module/main.c
           grep -n 'mod->init = NULL' kernel/module/main.c
           grep -n 'mod->num_syms = 0' kernel/module/main.c
+          # struct walt_rq 的厂商 BTF 偏移（bit 1216/1280/1344）与 size 664 由
+          # walt_module_init() 的 BUILD_BUG_ON 在编译期锁定；这里显式回显。
+          for off in 152 160 168; do
+            grep -q "offsetof(struct walt_rq, .*) != $off" kernel/sched/walt/walt.c || {
+              echo "::error::缺少 walt_rq 偏移 $off 的 BUILD_BUG_ON"
+              exit 1
+            }
+          done
+          grep -n 'sizeof(struct walt_rq) != 664' kernel/sched/walt/walt.c
           if grep -q 'info->mod->init' kernel/module/main.c; then
             echo "::error::厂商 init 不能用 early_mod_check 清（会被 apply_relocations 写回）"
             exit 1

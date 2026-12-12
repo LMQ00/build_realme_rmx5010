@@ -109,7 +109,9 @@ IS_ENABLED(CONFIG_OPLUS_FEATURE_SCHED_EXT)`），本任务特别要求的点：
   `ENQUEUE_DELAYED`、`SCX_ENQ_LAST` 相关分支：6.6 没有 delayed dequeue，
   删除这些判断（`core/ext.c` 的 `SCX_ENQ_LAST` 回移保留）。
 - `capacity_orig_of()` / `capacity_curr_of()` 与 6.6 `sched.h` 重名 →
-  WALT 内部改名 `walt_capacity_*_of()`（仍用 per-CPU `walt_rq` 的容量）。
+  WALT 内部改名 `walt_capacity_*_of()`；实现回落到 6.6 core 的
+  `cpu_rq(cpu)->cpu_capacity_orig`（6.12 的 `wrq->cpu_capacity_orig` 字段
+  不存在于厂商 6.6 `walt_rq`，加进去会把后续字段整体顶掉 8 字节）。
 - `arch_scale_hw_pressure()` → 6.6 的 `arch_scale_thermal_pressure()`；
   `css_tg()` → `container_of(css, struct task_group, css)`。
 - 6.6 没有 `pick_task()` 的导出入口，`walt_halt.c` 改用本树已有的
@@ -192,10 +194,32 @@ WALT 符号。
 | `sched-penalty.ko` | 无（实机 KO 的 undefined 里没有 WALT 符号） | 不受影响 |
 | `oplus_bsp_sched_ext.ko`（原厂 hmbird） | `register_scx_sched_gki_ops`、`waltgov_cb_data`、`walt_rq` | 本仓库用 `CONFIG_OPLUS_BSP_SCHED_EXT=y` 的内置 hmbird_II 取代；`register_scx_sched_gki_ops` **故意不导出**，保证原厂 KO 不会在 bind-mount 失效时加载出第二套 hmbird |
 
-`struct walt_task_struct` / `struct walt_rq` / `struct walt_sched_stats` /
-`struct walt_sched_cluster` 的 6.6 字段前缀和偏移保持不变，6.12 新增字段
-一律追加在末尾（见 `walt/walt.h` 里的注释与 `6.6-compat.diff`），避免
-vendor KO 里编译死的字段偏移错位。
+### `struct walt_rq` 的厂商 ABI
+
+真机 OTA 的 `sched-walt.ko`（以及 `oplus_bsp_schedinfo.ko` /
+`oplus_bsp_close_loop.ko` 的 `.BTF`）里 `struct walt_rq` 是 **41 个成员、
+size 664**，`curr_runnable_sum` / `prev_runnable_sum` 之后依次是
+`curr_runnable_sum_fixed`（bit 1216）、`prev_runnable_sum_fixed`（1280）、
+`nt_curr_runnable_sum`（1344）。6.12 源码没有这两个 `*_fixed` 字段，
+直接搬会让 1216 之后的字段整体前移 16 字节（`oplus_bsp_game_opt.ko` 的
+`scxgov_update_freq` 读 `walt_rq+0xa0` 就是 `prev_runnable_sum_fixed`）。
+本目录按厂商位置补回这两个字段，并：
+
+- 用 `curr_sum_fixed_set()` / `prev_sum_fixed_set()` 在
+  `update_cpu_busy_time()` 与 `rollover_cpu_window()` 的同一批调用点
+  （与 public 6.6 分支的调用点一致）维护；任务带 related-thread-group 时
+  `curr/prev_runnable_sum` 会重定向到 `wrq->grp_time`，`*_fixed` 始终记
+  本 CPU 全部任务；
+- 迁移路径（`migrate_busy_time_addition/subtraction`）与 public 6.6 分支
+  一样不做 `*_fixed` 补偿，`game_opt` 的 util 在重迁移下可能有偏差，但
+  不会越界；
+- 在 `walt_module_init()` 里用 `BUILD_BUG_ON` 钉住 152/160/168 字节偏移
+  与 `sizeof(struct walt_rq) == 664`，改布局会编译失败。
+
+`struct walt_task_struct` / `struct walt_sched_stats` / `struct
+walt_sched_cluster` 的 6.6 字段前缀和偏移保持不变，6.12 新增字段一律追加
+在末尾（见 `walt/walt.h` 里的注释与 `6.6-compat.diff`），避免 vendor KO
+里编译死的字段偏移错位。
 
 ## 编译与断言
 

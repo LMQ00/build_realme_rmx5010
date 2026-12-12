@@ -547,7 +547,7 @@ diff -ruN tmp/pristine/walt/trace.h patch/walt612/walt/trace.h
  		__entry->val	= val;
 diff -ruN tmp/pristine/walt/walt.c patch/walt612/walt/walt.c
 --- a/walt/walt.c	2026-12-12 12:21:44.712363426 +0800
-+++ b/walt/walt.c	2026-12-12 12:21:04.413640791 +0800
++++ b/walt/walt.c	2026-12-12 14:37:55.624009907 +0800
 @@ -92,6 +92,8 @@
  bool plenty_giant_tasks;
  
@@ -592,7 +592,120 @@ diff -ruN tmp/pristine/walt/walt.c patch/walt612/walt/walt.c
  		return false;
  
  	prev = max(prev, wrq->old_estimated_time);
-@@ -2358,7 +2359,7 @@
+@@ -1932,6 +1933,36 @@
+ 	return (pl > prev) && (load_to_freq(rq, pl - prev) > 400000);
+ }
+ 
++#define CMD_ADD		(1)
++#define CMD_SET		(2)
++
++/*
++ * 厂商 6.6 WALT 的 per-CPU fixed runnable time 账本（见 struct walt_rq 注释）。
++ * public 6.6 分支里这三个 helper 是空实现；ColorOS 17 的 sched-walt.ko 里
++ * 它们是真实累加，hmbird/游戏调频通过 walt_rq 直接读取。这里按同样的
++ * 调用点维护，避免厂商模块读到旧值/0 值。
++ */
++static void curr_sum_fixed_set(struct walt_rq *wrq, int cmd, u64 val)
++{
++	if (cmd == CMD_ADD)
++		wrq->curr_runnable_sum_fixed += val;
++	else
++		wrq->curr_runnable_sum_fixed = val;
++}
++
++static void prev_sum_fixed_set(struct walt_rq *wrq, int cmd, u64 val)
++{
++	if (cmd == CMD_ADD)
++		wrq->prev_runnable_sum_fixed += val;
++	else
++		wrq->prev_runnable_sum_fixed = val;
++}
++
++static u64 curr_sum_fixed(struct walt_rq *wrq)
++{
++	return wrq->curr_runnable_sum_fixed;
++}
++
+ static void rollover_cpu_window(struct rq *rq, bool full_window)
+ {
+ 	struct walt_rq *wrq = &per_cpu(walt_rq, cpu_of(rq));
+@@ -1945,13 +1976,16 @@
+ 		nt_curr_sum = 0;
+ 		grp_curr_sum = 0;
+ 		grp_nt_curr_sum = 0;
++		curr_sum_fixed_set(wrq, CMD_SET, 0);
+ 	}
+ 
++	prev_sum_fixed_set(wrq, CMD_SET, curr_sum_fixed(wrq));
+ 	wrq->prev_runnable_sum = curr_sum;
+ 	wrq->nt_prev_runnable_sum = nt_curr_sum;
+ 	wrq->grp_time.prev_runnable_sum = grp_curr_sum;
+ 	wrq->grp_time.nt_prev_runnable_sum = grp_nt_curr_sum;
+ 
++	curr_sum_fixed_set(wrq, CMD_SET, 0);
+ 	wrq->curr_runnable_sum = 0;
+ 	wrq->nt_curr_runnable_sum = 0;
+ 	wrq->grp_time.curr_runnable_sum = 0;
+@@ -2079,6 +2113,7 @@
+ 			delta = irqtime;
+ 		delta = scale_exec_time(delta, rq, wts);
+ 		*curr_runnable_sum += delta;
++		curr_sum_fixed_set(wrq, CMD_ADD, delta);
+ 		if (new_task)
+ 			*nt_curr_runnable_sum += delta;
+ 
+@@ -2134,12 +2169,14 @@
+ 		}
+ 
+ 		*prev_runnable_sum += delta;
++		prev_sum_fixed_set(wrq, CMD_ADD, delta);
+ 		if (new_task)
+ 			*nt_prev_runnable_sum += delta;
+ 
+ 		/* Account piece of busy time in the current window. */
+ 		delta = scale_exec_time(wallclock - window_start, rq, wts);
+ 		*curr_runnable_sum += delta;
++		curr_sum_fixed_set(wrq, CMD_ADD, delta);
+ 		if (new_task)
+ 			*nt_curr_runnable_sum += delta;
+ 
+@@ -2187,12 +2224,14 @@
+ 		}
+ 
+ 		*prev_runnable_sum += delta;
++		prev_sum_fixed_set(wrq, CMD_ADD, delta);
+ 		if (new_task)
+ 			*nt_prev_runnable_sum += delta;
+ 
+ 		/* Account piece of busy time in the current window. */
+ 		delta = scale_exec_time(wallclock - window_start, rq, wts);
+ 		*curr_runnable_sum += delta;
++		curr_sum_fixed_set(wrq, CMD_ADD, delta);
+ 		if (new_task)
+ 			*nt_curr_runnable_sum += delta;
+ 
+@@ -2227,6 +2266,7 @@
+ 		 */
+ 		if (mark_start > window_start) {
+ 			*curr_runnable_sum += scale_exec_time(irqtime, rq, wts);
++			curr_sum_fixed_set(wrq, CMD_ADD, scale_exec_time(irqtime, rq, wts));
+ 			return;
+ 		}
+ 
+@@ -2239,10 +2279,12 @@
+ 			delta = window_size;
+ 		delta = scale_exec_time(delta, rq, wts);
+ 		*prev_runnable_sum += delta;
++		prev_sum_fixed_set(wrq, CMD_ADD, delta);
+ 
+ 		/* Process the remaining IRQ busy time in the current window. */
+ 		delta = wallclock - window_start;
+ 		wrq->curr_runnable_sum += scale_exec_time(delta, rq, wts);
++		curr_sum_fixed_set(wrq, CMD_ADD, scale_exec_time(delta, rq, wts));
+ 
+ 		return;
+ 	}
+@@ -2358,7 +2400,7 @@
  	 * as trailblazer worthy, it must be 87.5% or more of the prime CPU capacity.
  	 */
  	trailblazer_capacity =
@@ -601,16 +714,31 @@ diff -ruN tmp/pristine/walt/walt.c patch/walt612/walt/walt.c
  	trailblazer_capacity = trailblazer_capacity - (trailblazer_capacity >> 3);
  	if (runtime_scaled >= (u16)trailblazer_capacity) {
  		if (wts->high_util_history > U8_MAX - FINAL_BUCKET_STEP_UP)
-@@ -4550,7 +4551,7 @@
+@@ -4530,7 +4572,7 @@
+ 	unsigned long thermal_pressure = arch_scale_hw_pressure(cpu);
+ 	unsigned long thermal_cap, old;
+ 	struct walt_sched_cluster *cluster;
+-	struct walt_rq *wrq = &per_cpu(walt_rq, cpu);
++	struct rq *rq = cpu_rq(cpu);
+ 
+ 	if (unlikely(walt_disabled))
+ 		return;
+@@ -4550,25 +4592,25 @@
  					min(cluster->walt_internal_freq_limit, cluster->max_freq),
  					cluster->max_possible_freq);
  
 -	old = capacity_orig_of(cpu);
-+	old = walt_capacity_orig_of(cpu);
- 	wrq->cpu_capacity_orig = min(fmax_capacity, thermal_cap);
+-	wrq->cpu_capacity_orig = min(fmax_capacity, thermal_cap);
++	old = rq->cpu_capacity_orig;
++	rq->cpu_capacity_orig = min(fmax_capacity, thermal_cap);
  	cluster->pre_smart_freq_capacity = thermal_cap;
  
-@@ -4561,14 +4562,14 @@
+-	if (old != wrq->cpu_capacity_orig)
+-		trace_update_cpu_capacity(cpu, fmax_capacity, wrq->cpu_capacity_orig);
++	if (old != rq->cpu_capacity_orig)
++		trace_update_cpu_capacity(cpu, fmax_capacity, rq->cpu_capacity_orig);
+ 
+ }
  
  /*
   * The intention of this hook is to update cpu_capacity_orig as well as
@@ -627,7 +755,20 @@ diff -ruN tmp/pristine/walt/walt.c patch/walt612/walt/walt.c
  }
  
  /*
-@@ -5197,9 +5198,6 @@
+@@ -4982,10 +5024,11 @@
+ 	wrq->high_irqload = false;
+ 	wrq->task_exec_scale = 1024;
+ 	wrq->push_task = NULL;
+-	wrq->cpu_capacity_orig = arch_scale_cpu_capacity(cpu_of(rq));
+ 	wrq->lrb_pipeline_start_time = 0;
+ 
+ 	wrq->curr_runnable_sum = wrq->prev_runnable_sum = 0;
++	curr_sum_fixed_set(wrq, CMD_SET, 0);
++	prev_sum_fixed_set(wrq, CMD_SET, 0);
+ 	wrq->nt_curr_runnable_sum = wrq->nt_prev_runnable_sum = 0;
+ 	memset(&wrq->grp_time, 0, sizeof(struct group_cpu_time));
+ 	wrq->old_busy_time = 0;
+@@ -5197,9 +5240,6 @@
  	 * waking up. Therefore, ensure that tasks in a sched_delayed state are not
  	 * prematurely accounted for in WALT unless ENQUEUE_DELAYED is set.
  	 */
@@ -637,7 +778,7 @@ diff -ruN tmp/pristine/walt/walt.c patch/walt612/walt/walt.c
  	if (flags & ENQUEUE_WAKEUP)
  		per_cpu(wakeup_ctr, cpu_of(rq)) += 1;
  
-@@ -5301,16 +5299,6 @@
+@@ -5301,16 +5341,6 @@
  
  	walt_lockdep_assert_rq(rq, p);
  
@@ -654,11 +795,21 @@ diff -ruN tmp/pristine/walt/walt.c patch/walt612/walt/walt.c
  	/*
  	 * a task can be enqueued before walt is started, and dequeued after.
  	 * therefore the check to ensure that prev_on_rq_cpu is needed to prevent
-@@ -6181,6 +6169,7 @@
+@@ -6181,6 +6211,17 @@
  {
  	/* compile time checks for vendor data size */
  	WALT_VENDOR_DATA_SIZE_TEST(struct walt_task_group, struct task_group);
 +	BUILD_BUG_ON(sizeof(struct walt_task_struct) > sizeof(u64) * 64);
++	/*
++	 * ColorOS 17 厂商 sched-walt.ko 的 BTF：struct walt_rq 41 个成员、
++	 * size 664，curr/prev_runnable_sum_fixed 在 bit 1216/1280，
++	 * nt_curr_runnable_sum 在 1344。厂商 consumer（game_opt/schedinfo/
++	 * close_loop）按这些偏移直接读；改布局必须同步升这里。
++	 */
++	BUILD_BUG_ON(offsetof(struct walt_rq, curr_runnable_sum_fixed) != 152);
++	BUILD_BUG_ON(offsetof(struct walt_rq, prev_runnable_sum_fixed) != 160);
++	BUILD_BUG_ON(offsetof(struct walt_rq, nt_curr_runnable_sum) != 168);
++	BUILD_BUG_ON(sizeof(struct walt_rq) != 664);
  
  	register_trace_android_vh_update_topology_flags_workfn(
  			android_vh_update_topology_flags_workfn, NULL);
@@ -852,7 +1003,7 @@ diff -ruN tmp/pristine/walt/walt_gclk_cycle_counter_driver.c patch/walt612/walt/
  static const struct of_device_id walt_gclk_cycle_counter_match[] = {
 diff -ruN tmp/pristine/walt/walt.h patch/walt612/walt/walt.h
 --- a/walt/walt.h	2026-12-12 12:21:44.719363378 +0800
-+++ b/walt/walt.h	2026-12-12 12:21:04.413640791 +0800
++++ b/walt/walt.h	2026-12-12 14:36:03.462750551 +0800
 @@ -141,10 +141,11 @@
  struct walt_sched_stats {
  	int		nr_big_tasks;
@@ -885,7 +1036,24 @@ diff -ruN tmp/pristine/walt/walt.h patch/walt612/walt/walt.h
  	u64			cal_freq_begin[2];
  	bool			cal_freq_flag[2];
  };
-@@ -295,10 +298,11 @@
+@@ -271,6 +274,16 @@
+ 	u64			old_estimated_time;
+ 	u64			curr_runnable_sum;
+ 	u64			prev_runnable_sum;
++	/*
++	 * 6.6 厂商 sched-walt.ko（ColorOS 17）的 BTF 在这两个位置有
++	 * curr/prev_runnable_sum_fixed（bit 1216/1280，nt_curr 在 1344）。
++	 * OPLUS 用它们保存“本 CPU 全部任务”的 scaled runnable time：
++	 * curr/prev_runnable_sum 在有 related-thread-group 时会重定向到
++	 * wrq->grp_time，fixed 则始终在 per-CPU 上累加，供 hmbird/游戏
++	 * 调频读取。字段必须留在原位置，否则厂商模块的字段偏移整体错位。
++	 */
++	u64			curr_runnable_sum_fixed;
++	u64			prev_runnable_sum_fixed;
+ 	u64			nt_curr_runnable_sum;
+ 	u64			nt_prev_runnable_sum;
+ 	struct group_cpu_time	grp_time;
+@@ -295,7 +308,6 @@
  
  	u64			latest_clock;
  	u32			enqueue_counter;
@@ -893,12 +1061,7 @@ diff -ruN tmp/pristine/walt/walt.h patch/walt612/walt/walt.h
  	/* UCLAMP tracking */
  	unsigned long		uclamp_limit[UCLAMP_CNT];
  	u64			lrb_pipeline_start_time; /* lrb = long_running_boost */
-+	/* 6.12 新增；放在末尾，保持厂商模块编译时的 6.6 偏移不变 */
-+	unsigned long		cpu_capacity_orig;
- };
- 
- #define MAX_ZONES 10
-@@ -424,9 +428,9 @@
+@@ -424,9 +436,9 @@
  
  extern unsigned int sched_get_cpu_util_pct(int cpu);
  extern void sched_update_hyst_times(void);
@@ -910,7 +1073,7 @@ diff -ruN tmp/pristine/walt/walt.h patch/walt612/walt/walt.h
  			void __user *buffer, size_t *lenp, loff_t *ppos);
  extern u64 walt_sched_clock(void);
  extern void walt_init_tg(struct task_group *tg);
-@@ -527,7 +531,7 @@
+@@ -527,7 +539,7 @@
  #define walt_feat(feat)		(debugfs_walt_features & feat)
  #define sysctl_walt_feat(feat)	(sysctl_walt_features & feat)
  
@@ -919,16 +1082,21 @@ diff -ruN tmp/pristine/walt/walt.h patch/walt612/walt/walt.h
  			void __user *buffer, size_t *lenp, loff_t *ppos);
  
  extern struct list_head cluster_head;
-@@ -736,7 +740,7 @@
+@@ -736,20 +748,19 @@
  
  extern bool walt_is_idle_task(struct task_struct *p);
  
 -static inline unsigned long capacity_orig_of(int cpu)
 +static inline unsigned long walt_capacity_orig_of(int cpu)
  {
- 	struct walt_rq *wrq = &per_cpu(walt_rq, cpu);
+-	struct walt_rq *wrq = &per_cpu(walt_rq, cpu);
+-
+-	return wrq->cpu_capacity_orig;
++	/* 6.6 的 WALT 用 core 的 rq->cpu_capacity_orig（thermal/smart-freq 已折算） */
++	return cpu_rq(cpu)->cpu_capacity_orig;
+ }
  
-@@ -747,9 +751,9 @@
+ /*
   * Returns the current capacity of cpu after applying both
   * cpu and freq scaling.
   */
@@ -940,7 +1108,7 @@ diff -ruN tmp/pristine/walt/walt.h patch/walt612/walt/walt.h
  	unsigned long scale_freq = arch_scale_freq_capacity(cpu);
  
  	return cap_scale(max_cap, scale_freq);
-@@ -767,7 +771,7 @@
+@@ -767,7 +778,7 @@
  	struct walt_rq *wrq = &per_cpu(walt_rq, cpu);
  	u64 walt_cpu_util = wrq->walt_stats.cumulative_runnable_avg_scaled;
  
@@ -949,7 +1117,7 @@ diff -ruN tmp/pristine/walt/walt.h patch/walt612/walt/walt.h
  }
  
  static inline unsigned long cpu_util_cum(int cpu)
-@@ -938,7 +942,7 @@
+@@ -938,7 +949,7 @@
  
  static inline bool __cpu_overutilized(int cpu, int delta)
  {
@@ -958,7 +1126,7 @@ diff -ruN tmp/pristine/walt/walt.h patch/walt612/walt/walt.h
  		((cpu_util(cpu) + delta) * sched_capacity_margin_up[0][cpu_cluster(cpu)->id]);
  }
  
-@@ -1136,7 +1140,7 @@
+@@ -1136,7 +1147,7 @@
  	if (is_min_possible_cluster_cpu(cpu1) && cpu_partial_halted(cpu2))
  		return false;
  
@@ -967,7 +1135,7 @@ diff -ruN tmp/pristine/walt/walt.h patch/walt612/walt/walt.h
  }
  
  static inline bool task_fits_capacity(struct task_struct *p,
-@@ -1146,7 +1150,7 @@
+@@ -1146,7 +1157,7 @@
  	struct task_group *tg;
  	struct walt_task_group *wtg;
  	unsigned int margin;
@@ -976,7 +1144,7 @@ diff -ruN tmp/pristine/walt/walt.h patch/walt612/walt/walt.h
  	bool down = check_for_higher_capacity(task_cpu(p), dst_cpu);
  	int id, cgroup_type = 0;
  
-@@ -1248,7 +1252,7 @@
+@@ -1248,7 +1259,7 @@
  
  static inline unsigned int cpu_max_freq(int cpu)
  {
@@ -985,7 +1153,7 @@ diff -ruN tmp/pristine/walt/walt.h patch/walt612/walt/walt.h
  			 arch_scale_cpu_capacity(cpu));
  }
  
-@@ -1337,7 +1341,7 @@
+@@ -1337,7 +1348,7 @@
  #endif
  }
  
@@ -994,7 +1162,20 @@ diff -ruN tmp/pristine/walt/walt.h patch/walt612/walt/walt.h
  		void __user *buffer, size_t *lenp,
  		loff_t *ppos);
  
-@@ -1667,9 +1671,9 @@
+@@ -1504,10 +1515,9 @@
+ #define LARGE_CPU_THROTTLED_CAP_THRESH 700
+ static inline bool is_large_cpu_cap_low(void)
+ {
+-	struct walt_rq *wrq = &per_cpu(walt_rq,
+-			cpumask_first(&cpu_array[0][num_sched_clusters - 1]));
++	int cpu = cpumask_first(&cpu_array[0][num_sched_clusters - 1]);
+ 
+-	if (wrq->cpu_capacity_orig < LARGE_CPU_THROTTLED_CAP_THRESH)
++	if (cpu_rq(cpu)->cpu_capacity_orig < LARGE_CPU_THROTTLED_CAP_THRESH)
+ 		return true;
+ 
+ 	return false;
+@@ -1667,9 +1677,9 @@
  
  extern char reason_dump[1024];
  extern void update_smart_freq_capacities_one_cluster(struct walt_sched_cluster *cluster);
@@ -1006,7 +1187,7 @@ diff -ruN tmp/pristine/walt/walt.h patch/walt612/walt/walt.h
  					   void __user *buffer, size_t *lenp, loff_t *ppos);
  extern unsigned int sysctl_ipc_freq_levels_cluster0[SMART_FMAX_IPC_MAX];
  extern unsigned int sysctl_ipc_freq_levels_cluster1[SMART_FMAX_IPC_MAX];
-@@ -1683,14 +1687,14 @@
+@@ -1683,14 +1693,14 @@
  extern unsigned int sysctl_legacy_freq_levels_cluster1[LEGACY_SMART_FREQ*2];
  extern unsigned int sysctl_legacy_freq_levels_cluster2[LEGACY_SMART_FREQ*2];
  extern unsigned int sysctl_legacy_freq_levels_cluster3[LEGACY_SMART_FREQ*2];

@@ -274,6 +274,16 @@ struct walt_rq {
 	u64			old_estimated_time;
 	u64			curr_runnable_sum;
 	u64			prev_runnable_sum;
+	/*
+	 * 6.6 厂商 sched-walt.ko（ColorOS 17）的 BTF 在这两个位置有
+	 * curr/prev_runnable_sum_fixed（bit 1216/1280，nt_curr 在 1344）。
+	 * OPLUS 用它们保存“本 CPU 全部任务”的 scaled runnable time：
+	 * curr/prev_runnable_sum 在有 related-thread-group 时会重定向到
+	 * wrq->grp_time，fixed 则始终在 per-CPU 上累加，供 hmbird/游戏
+	 * 调频读取。字段必须留在原位置，否则厂商模块的字段偏移整体错位。
+	 */
+	u64			curr_runnable_sum_fixed;
+	u64			prev_runnable_sum_fixed;
 	u64			nt_curr_runnable_sum;
 	u64			nt_prev_runnable_sum;
 	struct group_cpu_time	grp_time;
@@ -301,8 +311,6 @@ struct walt_rq {
 	/* UCLAMP tracking */
 	unsigned long		uclamp_limit[UCLAMP_CNT];
 	u64			lrb_pipeline_start_time; /* lrb = long_running_boost */
-	/* 6.12 新增；放在末尾，保持厂商模块编译时的 6.6 偏移不变 */
-	unsigned long		cpu_capacity_orig;
 };
 
 #define MAX_ZONES 10
@@ -742,9 +750,8 @@ extern bool walt_is_idle_task(struct task_struct *p);
 
 static inline unsigned long walt_capacity_orig_of(int cpu)
 {
-	struct walt_rq *wrq = &per_cpu(walt_rq, cpu);
-
-	return wrq->cpu_capacity_orig;
+	/* 6.6 的 WALT 用 core 的 rq->cpu_capacity_orig（thermal/smart-freq 已折算） */
+	return cpu_rq(cpu)->cpu_capacity_orig;
 }
 
 /*
@@ -1508,10 +1515,9 @@ static inline int walt_find_and_choose_cluster_packing_cpu(int start_cpu, struct
 #define LARGE_CPU_THROTTLED_CAP_THRESH 700
 static inline bool is_large_cpu_cap_low(void)
 {
-	struct walt_rq *wrq = &per_cpu(walt_rq,
-			cpumask_first(&cpu_array[0][num_sched_clusters - 1]));
+	int cpu = cpumask_first(&cpu_array[0][num_sched_clusters - 1]);
 
-	if (wrq->cpu_capacity_orig < LARGE_CPU_THROTTLED_CAP_THRESH)
+	if (cpu_rq(cpu)->cpu_capacity_orig < LARGE_CPU_THROTTLED_CAP_THRESH)
 		return true;
 
 	return false;
