@@ -54,6 +54,11 @@ out/flash-kit/
 5. 用 `FLASH.md` 第 5 节的命令确认 `config_type=HMBIRD_EXT`、
   `/proc/sys/hmbird_II` 存在（内置 hmbird_II）、
    `scaling_governor=hmbird`。
+6. 确认 WALT 是内核内实现（不是厂商 KO）：`lsmod | grep sched_walt` 为空、
+   `/proc/sys/walt` 存在、dmesg 有
+   `sched_walt: in-tree WALT replaces the vendor module`。attach 后的
+   稳定/崩溃判据见 `patch/walt612/WALT_VERIFY.md`（用
+   `SYSTEM_LAST_KMSG.txt`，不要用 pstore 副本或 panic.count）。
 
 ## 已验证基线
 
