@@ -107,6 +107,7 @@ jobs:
           set -euo pipefail
           bash -n patch/fengchi/apply_ace6_hmbird.sh
           bash -n patch/sched_ext/apply_sched_ext.sh
+          bash -n patch/walt612/apply_walt612.sh
           python3 -m py_compile tools/dtbo/patch_hmbird_dtbo.py
           python3 -m py_compile tools/flash/build_flash_kit.py
           python3 -m py_compile tools/hmbird/build_userspace_module.py
@@ -456,6 +457,13 @@ jobs:
           set -euo pipefail
           cd kernel_workspace
           bash "$GITHUB_WORKSPACE/patch/sched_ext/apply_sched_ext.sh" "$(pwd)/common"
+
+      - name: 🔧 Port 6.12 WALT into tree (WALT × sched_ext 共存)
+        if: ${{ env.ENABLE_HMBIRD_EXT == 'true' }}
+        run: |
+          set -euo pipefail
+          cd kernel_workspace
+          bash "$GITHUB_WORKSPACE/patch/walt612/apply_walt612.sh" "$(pwd)/common"
 
       - name: 🔧 Add Re-Kernel Support (添加 Re-Kernel 支持)
         if: ${{ env.ENABLE_REKERNEL == 'true' }}
@@ -1034,16 +1042,36 @@ jobs:
             echo "::error::for_each_class() 没有在 scx_enabled() 前跳过 ext_sched_class"
             exit 1
           fi
-          # 6.12 的 WALT 在 enqueue/dequeue/schedule 等钩子开头用 task_on_scx()
-          # 早退；本机 WALT 是厂商预编译 sched-walt.ko，没有这些检查。
-          # walt_scx_guards.patch 在 vendor hook 调用点补齐同样的语义，缺了它
-          # ext 任务会继续进 WALT 的 prev_on_rq/CFS 账本并 panic。
-          GUARD_COUNT=$(grep -c 'WALT_SCX_GUARD' kernel/sched/core.c || true)
-          if [ "${GUARD_COUNT:-0}" -lt 9 ]; then
-            echo "::error::walt_scx_guards.patch 未完整应用（找到 ${GUARD_COUNT:-0} 处，期望 9 处）"
+          # 内核内 WALT：6.12 源码 + task_on_scx() 过滤编进 vmlinux，
+          # 厂商 sched_walt.ko 由 kernel/module/main.c 拒绝加载。
+          for cfg in "CONFIG_SCHED_WALT=y" "CONFIG_OPLUS_FEATURE_SCHED_EXT=y"; do
+            if ! grep -qx "$cfg" out/.config; then
+              echo "::error::out/.config 缺少 $cfg"
+              exit 1
+            fi
+            grep -x "$cfg" out/.config
+          done
+          for sym in walt_update_task_ravg fixup_cumulative_runnable_avg update_history \
+                     walt_irq_work walt_module_init sched_ravg_window waltgov_cb_data \
+                     walt_trig_cpufreq_update walt_cl_update_util_ops; do
+            if ! grep -q " $sym$" out/System.map; then
+              echo "::error::System.map 缺少 WALT 符号 $sym"
+              exit 1
+            fi
+            grep " $sym$" out/System.map
+          done
+          SCX_FILTERS=$(grep -c 'task_on_scx' kernel/sched/walt/walt.c || true)
+          if [ "${SCX_FILTERS:-0}" -lt 20 ]; then
+            echo "::error::kernel/sched/walt/walt.c 的 task_on_scx 过滤只有 ${SCX_FILTERS:-0} 处（期望 >=20）"
             exit 1
           fi
-          grep -n 'WALT_SCX_GUARD' kernel/sched/core.c
+          for fn in walt_update_task_ravg __walt_irq_work_locked fixup_walt_sched_stats_common android_vh_scheduler_tick android_rvh_account_irq; do
+            if ! awk "/^[a-zA-Z].*${fn}\(/{f=1} f&&/task_on_scx/{found=1} f&&/^\}/{if(found) ok=1; f=0; found=0} END{exit ok?0:1}" kernel/sched/walt/walt.c; then
+              echo "::error::${fn}() 里没有 task_on_scx() 过滤"
+              exit 1
+            fi
+          done
+          grep -n 'in-tree WALT replaces the vendor module' kernel/module/main.c
           if ! grep -q 'do_enqueue_task(rq, p, SCX_ENQ_LAST, -1)' kernel/sched/ext.c; then
             echo "::error::put_prev_task_scx 缺少 6.12 的 SCX_ENQ_LAST 分支"
             exit 1

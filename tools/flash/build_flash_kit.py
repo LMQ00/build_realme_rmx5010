@@ -389,9 +389,19 @@ adb shell su -c 'cat /proc/sys/hmbird_II/uclamp_ctrl; ls /proc/sys/hmbird_Camera
 adb shell su -c 'cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor'  # hmbird
 adb shell su -c 'cat /proc/sys/hmbird/common/hmbird_manager_register'           # 非 none
 adb shell su -c 'cat /data/adb/modules/hmbird_userspace/run.log'
-adb shell su -c 'dmesg | grep -Ei "hmbird|sched_ext|scx" | tail -50'
+adb shell su -c 'dmesg | grep -Ei "hmbird|sched_ext|scx|sched_walt|WALT" | tail -80'
+adb shell su -c 'lsmod | grep sched_walt; ls /proc/sys/walt; cat /sys/devices/system/cpu/cpufreq/policy0/scaling_available_governors'
 ```
 
+- **WALT 已换成内核内实现**：`lsmod` 里没有 `sched_walt`；
+  `dmesg` 有 `sched_walt: in-tree WALT replaces the vendor module`；
+  `/proc/sys/walt` 存在；`scaling_available_governors` 仍含 `walt`。
+  若 `lsmod` 仍列出 `sched_walt`，说明 AK3 不是本版（或
+  `CONFIG_SCHED_WALT` 没生效），不要继续 attach。
+- attach 后的崩溃判据用 `/data/persist_log/backup/SYSTEM_LAST_KMSG.txt`
+  （本机 pstore 的 `console-ramoops-0` 是损坏副本，`persist...panic.count`
+  对这条路径不自增）；稳定判据是 10 分钟内 `boot_id`/`uptime` 不重置。
+  窗口与下一步见 `patch/walt612/WALT_VERIFY.md`。
 - `/proc/sys/hmbird_II` 与 `busy_pct` 存在 = 内置 hmbird_II 已初始化；
   17.0 还要有 `hmbird_II/uclamp_ctrl`、`hmbird_Camera/camera_sub_scene`、
   `hmbird_Camera/kswapd0_boost`、`oplus_hmbird/params_backup`，缺一个说明

@@ -89,6 +89,11 @@ class BuilderTests(unittest.TestCase):
             self.assertIn("libhmbird_v1.so", custom)
             self.assertIn("libhmbird_v2.so", custom)
             self.assertIn("hb_bpf_task_prio_type", custom)
+            self.assertIn("sepolicy.rule", names)
+            sepolicy = z.read("sepolicy.rule").decode()
+            self.assertIn("allow ksu sysfs_devices_system_cpu:file", sepolicy)
+            run = z.read("run.sh").decode()
+            self.assertIn("scaling_governor", run)
 
     def test_v1_selection_keeps_both_libs(self):
         self.run_builder("--version", "1")
@@ -134,6 +139,10 @@ class BuilderTests(unittest.TestCase):
             run = z.read("run.sh").decode()
             self.assertIn("17.0 libhmbirdm.so", run)
             self.assertIn("/data/adb/hm/libhmbirdm.so", run)
+            self.assertIn("scaling_governor", run)
+            self.assertIn("sepolicy.rule", names)
+            sepolicy = z.read("sepolicy.rule").decode()
+            self.assertIn("allow ksu sysfs_devices_system_cpu:file", sepolicy)
 
     def test_17_rejects_stub_without_fixed_path(self):
         self.manager17.write_bytes(fake_elf([b"hmbird_plugin_main"]))

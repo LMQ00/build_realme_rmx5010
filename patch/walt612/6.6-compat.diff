@@ -1,0 +1,1294 @@
+diff -ruN tmp/pristine/walt/boost.c patch/walt612/walt/boost.c
+--- a/walt/boost.c	2026-12-12 12:21:44.691363571 +0800
++++ b/walt/boost.c	2026-12-12 12:21:04.413640791 +0800
+@@ -322,7 +322,7 @@
+ }
+ EXPORT_SYMBOL_GPL(sched_set_boost);
+ 
+-int sched_boost_handler(const struct ctl_table *table, int write,
++int sched_boost_handler(struct ctl_table *table, int write,
+ 		void __user *buffer, size_t *lenp,
+ 		loff_t *ppos)
+ {
+diff -ruN tmp/pristine/walt/core_ctl.c patch/walt612/walt/core_ctl.c
+--- a/walt/core_ctl.c	2026-12-12 12:21:44.692363564 +0800
++++ b/walt/core_ctl.c	2026-12-12 12:21:04.413640791 +0800
+@@ -1101,10 +1101,11 @@
+ static unsigned int apply_limits(const struct cluster_data *cluster,
+ 				 unsigned int need_cpus)
+ {
+-#if (!IS_ENABLED(CONFIG_OPLUS_FEATURE_SCHED_EXT))
+ 	if (!cluster->enable)
+-#else
+-	if (!cluster->enable || scx_enabled())
++		return cluster->num_cpus;
++
++#if IS_ENABLED(CONFIG_OPLUS_FEATURE_SCHED_EXT)
++	if (scx_enabled())
+ 		return cluster->num_cpus;
+ #endif
+ 
+diff -ruN tmp/pristine/walt/cpufreq_walt.c patch/walt612/walt/cpufreq_walt.c
+--- a/walt/cpufreq_walt.c	2026-12-12 12:21:44.693363557 +0800
++++ b/walt/cpufreq_walt.c	2026-12-12 12:27:01.734593521 +0800
+@@ -28,6 +28,7 @@
+ #endif
+ 
+ DEFINE_PER_CPU(struct waltgov_callback *, waltgov_cb_data);
++EXPORT_PER_CPU_SYMBOL_GPL(waltgov_cb_data);
+ DEFINE_PER_CPU(struct waltgov_cpu, waltgov_cpu);
+ DEFINE_PER_CPU(struct waltgov_tunables *, cached_tunables);
+ 
+@@ -472,41 +473,63 @@
+ 	return final_freq;
+ }
+ 
+-static __always_inline
+-unsigned long uclamp_rq_util_with(struct rq *rq, unsigned long util,
+-				  struct task_struct *p)
+-{
+-	unsigned long min_util = 0;
+-	unsigned long max_util = 0;
+-
+-	if (!static_branch_likely(&sched_uclamp_used))
+-		return util;
+-
+-	if (p) {
+-		min_util = uclamp_eff_value(p, UCLAMP_MIN);
+-		max_util = uclamp_eff_value(p, UCLAMP_MAX);
+-
+-		/*
+-		 * Ignore last runnable task's max clamp, as this task will
+-		 * reset it. Similarly, no need to read the rq's min clamp.
+-		 */
+-		if (uclamp_rq_is_idle(rq))
+-			goto out;
+-	}
++/* 6.6.118 的 kernel/sched/sched.h 已提供 uclamp_rq_util_with()，不再重复定义。 */
+ 
+-	min_util = max_t(unsigned long, min_util, uclamp_rq_get(rq, UCLAMP_MIN));
+-	max_util = max_t(unsigned long, max_util, uclamp_rq_get(rq, UCLAMP_MAX));
+-out:
+-	/*
+-	 * Since CPU's {min,max}_util clamps are MAX aggregated considering
+-	 * RUNNABLE tasks with _different_ clamps, we can end up with an
+-	 * inversion. Fix it now when the clamps are applied.
+-	 */
+-	if (unlikely(min_util >= max_util))
+-		return min_util;
++/*
++ * 6.6.118 vendor_boot 里的 oplus_bsp_close_loop.ko 仍然 import 这两个符号；
++ * 6.12 把它们收进了 CONFIG_OPLUS_FEATURE_CPU_CLOSE_LOOP，这里保留
++ * 无条件导出，否则该 KO 会因缺符号加载失败（WALT 本身不依赖 close loop）。
++ */
++static unsigned long walt_cl_util_dummy(int cpu, unsigned long orig, bool ed_active)
++{
++	return orig;
++}
+ 
+-	return clamp(util, min_util, max_util);
++static unsigned long walt_cl_boost_util_dummy(int cpu, unsigned long orig, bool ed_active)
++{
++	return orig;
++}
++
++static unsigned long (*walt_cl_util)(int cpu, unsigned long orig, bool ed_active) = walt_cl_util_dummy;
++static unsigned long (*walt_cl_boost_util)(int cpu, unsigned long orig, bool ed_active) = walt_cl_boost_util_dummy;
++
++void walt_cl_update_util_ops(
++	unsigned long (*cl_util)(int cpu, unsigned long orig, bool ed_active),
++	unsigned long (*cl_boost_util)(int cpu, unsigned long orig, bool ed_active))
++{
++	walt_cl_util = cl_util;
++	walt_cl_boost_util = cl_boost_util;
++	pr_info("%s updated\n", __func__);
+ }
++EXPORT_SYMBOL_GPL(walt_cl_update_util_ops);
++
++void walt_trig_cpufreq_update(int cpu)
++{
++	if (cpu == -1) {
++		struct walt_sched_cluster *cluster;
++
++		for_each_sched_cluster(cluster) {
++			cpumask_t cluster_online_cpus;
++			unsigned int num_cpus, i = 1;
++			int wflag = WALT_CPUFREQ_BOOST_UPDATE_BIT;
++
++			cpumask_and(&cluster_online_cpus, &cluster->cpus, cpu_online_mask);
++			num_cpus = cpumask_weight(&cluster_online_cpus);
++
++			for_each_cpu(cpu, &cluster_online_cpus) {
++				if (i == num_cpus)
++					waltgov_run_callback(cpu_rq(cpu), wflag);
++				else
++					waltgov_run_callback(cpu_rq(cpu),
++						wflag | WALT_CPUFREQ_CONTINUE_BIT);
++				++i;
++			}
++		}
++	} else {
++		waltgov_run_callback(cpu_rq(cpu), WALT_CPUFREQ_BOOST_UPDATE_BIT);
++	}
++}
++EXPORT_SYMBOL_GPL(walt_trig_cpufreq_update);
+ 
+ static unsigned long waltgov_get_util(struct waltgov_cpu *wg_cpu)
+ {
+@@ -516,9 +539,13 @@
+ 	wg_cpu->reasons = 0;
+ 	util = cpu_util_freq_walt(wg_cpu->cpu, &wg_cpu->walt_load, &wg_cpu->reasons);
+ 
+-#if IS_ENABLED(CONFIG_OPLUS_FEATURE_CPU_CLOSE_LOOP)
++	/*
++	 * 6.6 的 close_loop 是独立 KO，运行时用 walt_cl_update_util_ops() 注册；
++	 * 本树没有 CONFIG_OPLUS_FEATURE_CPU_CLOSE_LOOP，所以这里无条件调用，
++	 * 未注册时是返回原值的 dummy（不能按 6.12 的配置门控，否则 KO 注册了
++	 * 也永远不会被调到）。
++	 */
+ 	util = walt_cl_util(wg_cpu->cpu, util, wg_cpu->walt_load.ed_active);
+-#endif
+ 
+ 	return uclamp_rq_util_with(rq, util, NULL);
+ }
+diff -ruN tmp/pristine/walt/Kconfig patch/walt612/walt/Kconfig
+--- a/walt/Kconfig	2026-12-12 12:21:44.698363523 +0800
++++ b/walt/Kconfig	2026-12-12 12:21:04.414640784 +0800
+@@ -48,3 +48,11 @@
+ 	  will not enter low power mode for a hysteresis time period,
+ 	  which can be configured from userspace.
+ endmenu
++
++config OPLUS_FEATURE_SCHED_EXT
++	bool "WALT/sched_ext coexistence filters"
++	depends on SCHED_CLASS_EXT
++	default y
++	help
++	  Apply the 6.12 WALT task_on_scx() filters so sched_ext tasks stay out
++	  of WALT's ravg/placement bookkeeping when both schedulers coexist.
+diff -ruN tmp/pristine/walt/Makefile patch/walt612/walt/Makefile
+--- a/walt/Makefile	1970-01-01 08:00:00.000000000 +0800
++++ b/walt/Makefile	2026-12-12 12:21:04.414640784 +0800
+@@ -0,0 +1,8 @@
++# SPDX-License-Identifier: GPL-2.0-only
++ccflags-y += -I$(srctree)
++KCOV_INSTRUMENT := n
++KCSAN_SANITIZE := n
++
++obj-$(CONFIG_SCHED_WALT) += sched-walt.o
++sched-walt-$(CONFIG_SCHED_WALT) := walt.o boost.o sched_avg.o walt_halt.o core_ctl.o trace.o sysctl.o cpufreq_walt.o fixup.o walt_lb.o walt_rt.o walt_cfs.o walt_tp.o walt_config.o walt_cpufreq_cycle_cntr_driver.o walt_gclk_cycle_counter_driver.o walt_cycles.o debugfs.o smart_freq.o mvp_locking.o walt_storage_lb.o voter.o pipeline.o input-boost.o
++sched-walt-$(CONFIG_SCHED_WALT_STATS) += sysctl_walt_stats.o
+diff -ruN tmp/pristine/walt/sched_avg.c patch/walt612/walt/sched_avg.c
+--- a/walt/sched_avg.c	2026-12-12 12:21:44.702363495 +0800
++++ b/walt/sched_avg.c	2026-12-12 12:21:04.413640791 +0800
+@@ -250,7 +250,7 @@
+ 		nr_run_trigger = true;
+ 
+ 	if (dequeue && (cpu_util(cpu) * BUSY_LOAD_FACTOR) >
+-			capacity_orig_of(cpu))
++			walt_capacity_orig_of(cpu))
+ 		load_trigger = true;
+ 
+ 	if (dequeue && cpu_util(cpu) > per_cpu(coloc_hyst_busy, cpu))
+@@ -289,7 +289,7 @@
+ 	}
+ }
+ 
+-int sched_busy_hyst_handler(const struct ctl_table *table, int write,
++int sched_busy_hyst_handler(struct ctl_table *table, int write,
+ 				void __user *buffer, size_t *lenp, loff_t *ppos)
+ {
+ 	int ret;
+@@ -360,7 +360,7 @@
+ 
+ 	raw_spin_lock_irqsave(&rq->__lock, flags);
+ 
+-	capacity = capacity_orig_of(cpu);
++	capacity = walt_capacity_orig_of(cpu);
+ 
+ 	util = wrq->prev_runnable_sum + wrq->grp_time.prev_runnable_sum;
+ 	util = scale_time_to_util(util);
+diff -ruN tmp/pristine/walt/smart_freq.c patch/walt612/walt/smart_freq.c
+--- a/walt/smart_freq.c	2026-12-12 12:21:44.704363481 +0800
++++ b/walt/smart_freq.c	2026-12-12 12:21:04.414640784 +0800
+@@ -30,7 +30,7 @@
+ }
+ 
+ 
+-int sched_smart_freq_legacy_dump_handler(const struct ctl_table *table, int write,
++int sched_smart_freq_legacy_dump_handler(struct ctl_table *table, int write,
+ 					 void __user *buffer, size_t *lenp,
+ 					 loff_t *ppos)
+ {
+@@ -56,7 +56,7 @@
+ 	return ret;
+ }
+ 
+-int sched_smart_freq_ipc_dump_handler(const struct ctl_table *table, int write,
++int sched_smart_freq_ipc_dump_handler(struct ctl_table *table, int write,
+ 					 void __user *buffer, size_t *lenp,
+ 					 loff_t *ppos)
+ {
+@@ -84,7 +84,7 @@
+ 	return ret;
+ }
+ 
+-int sched_smart_freq_legacy_freq_handler(const struct ctl_table *table, int write,
++int sched_smart_freq_legacy_freq_handler(struct ctl_table *table, int write,
+ 		void __user *buffer, size_t *lenp,
+ 		loff_t *ppos)
+ {
+@@ -182,7 +182,7 @@
+ 	return ret;
+ }
+ 
+-int sched_smart_freq_ipc_levels_handler(const struct ctl_table *table, int write,
++int sched_smart_freq_ipc_levels_handler(struct ctl_table *table, int write,
+ 				      void __user *buffer, size_t *lenp,
+ 				      loff_t *ppos)
+ {
+@@ -254,7 +254,7 @@
+ 	return ret;
+ }
+ 
+-int sched_smart_freq_ipc_handler(const struct ctl_table *table, int write,
++int sched_smart_freq_ipc_handler(struct ctl_table *table, int write,
+ 				      void __user *buffer, size_t *lenp,
+ 				      loff_t *ppos)
+ {
+diff -ruN tmp/pristine/walt/sysctl.c patch/walt612/walt/sysctl.c
+--- a/walt/sysctl.c	2026-12-12 12:21:44.705363474 +0800
++++ b/walt/sysctl.c	2026-12-12 12:21:04.414640784 +0800
+@@ -166,7 +166,7 @@
+ /* range is [1 .. INT_MAX] */
+ static int sysctl_task_read_pid = 1;
+ 
+-static int walt_proc_group_thresholds_handler(const struct ctl_table *table, int write,
++static int walt_proc_group_thresholds_handler(struct ctl_table *table, int write,
+ 				       void __user *buffer, size_t *lenp,
+ 				       loff_t *ppos)
+ {
+@@ -232,7 +232,7 @@
+ 	return ret;
+ }
+ 
+-static int walt_proc_user_hint_handler(const struct ctl_table *table,
++static int walt_proc_user_hint_handler(struct ctl_table *table,
+ 				int write, void __user *buffer, size_t *lenp,
+ 				loff_t *ppos)
+ {
+@@ -257,7 +257,7 @@
+ 
+ DECLARE_BITMAP(sysctl_bitmap, WALT_NR_CPUS);
+ 
+-static int walt_proc_sbt_pause_handler(const struct ctl_table *table,
++static int walt_proc_sbt_pause_handler(struct ctl_table *table,
+ 				       int write, void __user *buffer, size_t *lenp,
+ 				       loff_t *ppos)
+ {
+@@ -292,7 +292,7 @@
+ }
+ 
+ /* pipeline cpus are non-prime cpus chosen to handle pipeline tasks, e.g. golds */
+-static int walt_proc_pipeline_cpus_handler(const struct ctl_table *table,
++static int walt_proc_pipeline_cpus_handler(struct ctl_table *table,
+ 					   int write, void __user *buffer, size_t *lenp,
+ 					   loff_t *ppos)
+ {
+@@ -326,7 +326,7 @@
+ 	return ret;
+ }
+ 
+-static int walt_features_handler(const struct ctl_table *table,
++static int walt_features_handler(struct ctl_table *table,
+ 		int write, void __user *buffer, size_t *lenp,
+ 		loff_t *ppos)
+ 
+@@ -355,7 +355,7 @@
+ }
+ 
+ struct task_struct *pipeline_special_task;
+-static int sched_pipeline_special_handler(const struct ctl_table *table,
++static int sched_pipeline_special_handler(struct ctl_table *table,
+ 					   int write, void __user *buffer, size_t *lenp,
+ 					   loff_t *ppos)
+ {
+@@ -390,7 +390,7 @@
+ 	return ret;
+ }
+ 
+-static int walt_single_thread_pipeline_handler(const struct ctl_table *table,
++static int walt_single_thread_pipeline_handler(struct ctl_table *table,
+ 					   int write, void __user *buffer, size_t *lenp,
+ 					   loff_t *ppos)
+ {
+@@ -417,7 +417,7 @@
+ 	return ret;
+ }
+ 
+-static int sched_ravg_window_handler(const struct ctl_table *table,
++static int sched_ravg_window_handler(struct ctl_table *table,
+ 				int write, void __user *buffer, size_t *lenp,
+ 				loff_t *ppos)
+ {
+@@ -455,7 +455,7 @@
+ }
+ 
+ static DEFINE_MUTEX(sysctl_pid_mutex);
+-static int sched_task_read_pid_handler(const struct ctl_table *table, int write,
++static int sched_task_read_pid_handler(struct ctl_table *table, int write,
+ 				       void __user *buffer, size_t *lenp,
+ 				       loff_t *ppos)
+ {
+@@ -483,7 +483,7 @@
+ 	MPAM_PART_ID,
+ };
+ 
+-static int sched_task_handler(const struct ctl_table *table, int write,
++static int sched_task_handler(struct ctl_table *table, int write,
+ 				void __user *buffer, size_t *lenp,
+ 				loff_t *ppos)
+ {
+@@ -695,7 +695,7 @@
+ }
+ 
+ static DEFINE_MUTEX(sysctl_cgroup_mutex);
+-int sched_updown_migrate_handler(const struct ctl_table *table, int write,
++int sched_updown_migrate_handler(struct ctl_table *table, int write,
+ 				void __user *buffer, size_t *lenp,
+ 				loff_t *ppos)
+ {
+@@ -770,7 +770,7 @@
+ }
+ 
+ 
+-int sched_cgroup_updown_migrate_handler(const struct ctl_table *table, int write,
++int sched_cgroup_updown_migrate_handler(struct ctl_table *table, int write,
+ 				void __user *buffer, size_t *lenp,
+ 				loff_t *ppos)
+ {
+@@ -900,7 +900,7 @@
+ 	}
+ }
+ 
+-int sched_updown_early_migrate_handler(const struct ctl_table *table, int write,
++int sched_updown_early_migrate_handler(struct ctl_table *table, int write,
+ 				void __user *buffer, size_t *lenp,
+ 				loff_t *ppos)
+ {
+@@ -972,7 +972,7 @@
+ 	return ret;
+ }
+ 
+-int sched_freq_cap_handler(const struct ctl_table *table, int write,
++int sched_freq_cap_handler(struct ctl_table *table, int write,
+ 		void __user *buffer, size_t *lenp,
+ 		loff_t *ppos)
+ {
+@@ -1017,7 +1017,7 @@
+ 
+ static DEFINE_MUTEX(idle_enough_mutex);
+ 
+-int sched_idle_enough_handler(const struct ctl_table *table, int write,
++int sched_idle_enough_handler(struct ctl_table *table, int write,
+ 			      void __user *buffer, size_t *lenp,
+ 			      loff_t *ppos)
+ {
+@@ -1040,7 +1040,7 @@
+ 	return ret;
+ }
+ 
+-int sched_idle_enough_clust_handler(const struct ctl_table *table, int write,
++int sched_idle_enough_clust_handler(struct ctl_table *table, int write,
+ 				    void __user *buffer, size_t *lenp,
+ 				    loff_t *ppos)
+ {
+@@ -1080,7 +1080,7 @@
+ 
+ static DEFINE_MUTEX(util_thres_mutex);
+ 
+-int sched_cluster_util_thres_pct_handler(const struct ctl_table *table, int write,
++int sched_cluster_util_thres_pct_handler(struct ctl_table *table, int write,
+ 					 void __user *buffer, size_t *lenp,
+ 					 loff_t *ppos)
+ {
+@@ -1103,7 +1103,7 @@
+ 	return ret;
+ }
+ 
+-int sched_cluster_util_thres_pct_clust_handler(const struct ctl_table *table, int write,
++int sched_cluster_util_thres_pct_clust_handler(struct ctl_table *table, int write,
+ 					       void __user *buffer, size_t *lenp,
+ 					       loff_t *ppos)
+ {
+@@ -1142,7 +1142,7 @@
+ }
+ 
+ static DEFINE_MUTEX(load_sync_mutex);
+-int sched_load_sync_handler(const struct ctl_table *table, int write,
++int sched_load_sync_handler(struct ctl_table *table, int write,
+ 					       void __user *buffer, size_t *lenp,
+ 					       loff_t *ppos)
+ {
+@@ -1224,7 +1224,7 @@
+ #endif /* CONFIG_PROC_SYSCTL */
+ 
+ static int sysctl_sched_sibling_cluster_map[4] = {-1, -1, -1, -1};
+-static int sched_sibling_cluster_handler(const struct ctl_table *table, int write,
++static int sched_sibling_cluster_handler(struct ctl_table *table, int write,
+ 				       void __user *buffer, size_t *lenp,
+ 				       loff_t *ppos)
+ {
+@@ -1241,7 +1241,7 @@
+ }
+ 
+ static unsigned int sysctl_frame_rate;
+-static int walt_frame_rate_handler(const struct ctl_table *table, int write,
++static int walt_frame_rate_handler(struct ctl_table *table, int write,
+ 				       void __user *buffer, size_t *lenp,
+ 				       loff_t *ppos)
+ {
+@@ -1259,7 +1259,7 @@
+ }
+ 
+ unsigned long sysctl_frame_boundary_us;
+-static int walt_frame_boundary_handler(const struct ctl_table *table, int write,
++static int walt_frame_boundary_handler(struct ctl_table *table, int write,
+ 				       void __user *buffer, size_t *lenp,
+ 				       loff_t *ppos)
+ {
+diff -ruN tmp/pristine/walt/sysctl_walt_stats.c patch/walt612/walt/sysctl_walt_stats.c
+--- a/walt/sysctl_walt_stats.c	2026-12-12 12:21:44.706363468 +0800
++++ b/walt/sysctl_walt_stats.c	2026-12-12 12:21:04.414640784 +0800
+@@ -295,7 +295,7 @@
+ 		cpufreq_free_table(cpu);
+ }
+ 
+-static int cpufreq_time_statistic_dump_handler(const struct ctl_table *table,
++static int cpufreq_time_statistic_dump_handler(struct ctl_table *table,
+ 					       int write, void *buffer,
+ 					       size_t *lenp, loff_t *ppos)
+ {
+@@ -385,7 +385,7 @@
+ 	}
+ }
+ 
+-static int cpufreq_reasons_dump_handler(const struct ctl_table *table,
++static int cpufreq_reasons_dump_handler(struct ctl_table *table,
+ 					int write, void *buffer, size_t *lenp,
+ 					loff_t *ppos)
+ {
+@@ -578,7 +578,7 @@
+ atomic64_t walt_active_balance_migration_counter[WALT_NR_CPUS];
+ atomic64_t walt_idle_balance_migration_counter[WALT_NR_CPUS];
+ 
+-static int debug_counter_dump_handler(const struct ctl_table *table, int write,
++static int debug_counter_dump_handler(struct ctl_table *table, int write,
+ 				      void *buffer, size_t *lenp, loff_t *ppos)
+ {
+ 	int len = 0;
+@@ -690,7 +690,7 @@
+ 	}
+ }
+ 
+-static int cal_freq_dump_handler(const struct ctl_table *table, int write,
++static int cal_freq_dump_handler(struct ctl_table *table, int write,
+ 				 void *buffer, size_t *lenp, loff_t *ppos)
+ {
+ 	struct walt_sched_cluster *cluster;
+diff -ruN tmp/pristine/walt/trace.h patch/walt612/walt/trace.h
+--- a/walt/trace.h	2026-12-12 12:21:44.709363447 +0800
++++ b/walt/trace.h	2026-12-12 12:21:04.414640784 +0800
+@@ -984,7 +984,7 @@
+ 		__entry->help_min_cap	= help_min_cap;
+ 		__entry->avg_idle	= cpu_rq(this_cpu)->avg_idle;
+ 		__entry->enough_idle	= enough_idle;
+-		__entry->overloaded	= cpu_rq(this_cpu)->rd->overloaded;
++		__entry->overloaded	= cpu_rq(this_cpu)->rd->overload;
+ 		__entry->pid		= p ? p->pid : -1;
+ 	),
+ 
+@@ -1019,7 +1019,7 @@
+ 		__entry->nr_big			= wrq->walt_stats.nr_big_tasks;
+ 		__entry->nr_rtg_high_prio_tasks	= walt_nr_rtg_high_prio(cpu);
+ 		__entry->cpu_util		= cpu_util(cpu);
+-		__entry->capacity_orig		= capacity_orig_of(cpu);
++		__entry->capacity_orig		= walt_capacity_orig_of(cpu);
+ 	),
+ 
+ 	TP_printk("cpu=%d nr_running=%u cfs_nr_running=%u nr_big=%u nr_rtg_hp=%u cpu_util=%u capacity_orig=%u",
+@@ -1064,9 +1064,9 @@
+ 		__entry->nr_running	= cpu_rq(cpu)->nr_running;
+ 		__entry->cpu_util	= cpu_util(cpu);
+ 		__entry->cpu_util_cum	= cpu_util_cum(cpu);
+-		__entry->capacity_curr	= capacity_curr_of(cpu);
++		__entry->capacity_curr	= walt_capacity_curr_of(cpu);
+ 		__entry->capacity	= capacity_of(cpu);
+-		__entry->capacity_orig	= capacity_orig_of(cpu);
++		__entry->capacity_orig	= walt_capacity_orig_of(cpu);
+ 		__entry->idle_exit_latency	= walt_get_idle_exit_latency(cpu_rq(cpu));
+ 		__entry->irqload		= sched_irqload(cpu);
+ 		__entry->online			= cpu_online(cpu);
+@@ -2173,14 +2173,13 @@
+ 
+ 	TP_STRUCT__entry(
+ 		__string(variation, variation)
+-		__array(char,		variation, TASK_COMM_LEN)
+ 		__field(void *,		addr)
+ 		__field(int,		type)
+ 		__field(int,		val)
+ 		),
+ 
+ 	TP_fast_assign(
+-		__assign_str(variation);
++		__assign_str(variation, variation);
+ 		__entry->addr	= addr;
+ 		__entry->type	= type;
+ 		__entry->val	= val;
+diff -ruN tmp/pristine/walt/walt.c patch/walt612/walt/walt.c
+--- a/walt/walt.c	2026-12-12 12:21:44.712363426 +0800
++++ b/walt/walt.c	2026-12-12 12:21:04.413640791 +0800
+@@ -92,6 +92,8 @@
+ bool plenty_giant_tasks;
+ 
+ unsigned int __read_mostly sched_ravg_window = 20000000;
++/* oplus_bsp_game_opt.ko / schedinfo 等厂商模块直接引用 ravg 窗口 */
++EXPORT_SYMBOL_GPL(sched_ravg_window);
+ int min_possible_cluster_id;
+ int max_possible_cluster_id;
+ /* Initial task load. Newly created tasks are assigned this load. */
+@@ -285,7 +287,6 @@
+ 	SCHED_PRINT(wts->grp);
+ 	SCHED_PRINT(p->on_cpu);
+ 	SCHED_PRINT(p->on_rq);
+-	SCHED_PRINT(p->se.sched_delayed);
+ }
+ 
+ void walt_rq_dump(int cpu)
+@@ -802,7 +803,7 @@
+ 	struct rq *rq = cpu_rq(cpu);
+ 	struct walt_sched_cluster *cluster = cpu_cluster(cpu);
+ 	unsigned long capacity = cluster_in_smart_lrpb(cluster) ?
+-					cluster->pre_smart_freq_capacity : capacity_orig_of(cpu);
++					cluster->pre_smart_freq_capacity : walt_capacity_orig_of(cpu);
+ 	struct walt_rq *wrq = &per_cpu(walt_rq, cpu_of(rq));
+ 
+ 	util = scale_time_to_util(freq_policy_load(rq, reason, trace, &non_boosted_load));
+@@ -898,7 +899,7 @@
+ 	unsigned long max_nl_prime = 0, max_pl_prime = 0;
+ 	struct walt_sched_cluster *cluster = cpu_cluster(cpu);
+ 	unsigned long capacity = cluster_in_smart_lrpb(cluster) ?
+-					cluster->pre_smart_freq_capacity : capacity_orig_of(cpu);
++					cluster->pre_smart_freq_capacity : walt_capacity_orig_of(cpu);
+ 
+ 	util =  __cpu_util_freq_walt(cpu, walt_load, reason, true);
+ 
+@@ -1923,7 +1924,7 @@
+ 	int cpu = cpu_of(rq);
+ 
+ 	/* If already at max freq, bail out */
+-	if (capacity_orig_of(cpu) == capacity_curr_of(cpu))
++	if (walt_capacity_orig_of(cpu) == walt_capacity_curr_of(cpu))
+ 		return false;
+ 
+ 	prev = max(prev, wrq->old_estimated_time);
+@@ -2358,7 +2359,7 @@
+ 	 * as trailblazer worthy, it must be 87.5% or more of the prime CPU capacity.
+ 	 */
+ 	trailblazer_capacity =
+-		capacity_orig_of(cpumask_first(&cpu_array[0][num_sched_clusters - 1]));
++		walt_capacity_orig_of(cpumask_first(&cpu_array[0][num_sched_clusters - 1]));
+ 	trailblazer_capacity = trailblazer_capacity - (trailblazer_capacity >> 3);
+ 	if (runtime_scaled >= (u16)trailblazer_capacity) {
+ 		if (wts->high_util_history > U8_MAX - FINAL_BUCKET_STEP_UP)
+@@ -4550,7 +4551,7 @@
+ 					min(cluster->walt_internal_freq_limit, cluster->max_freq),
+ 					cluster->max_possible_freq);
+ 
+-	old = capacity_orig_of(cpu);
++	old = walt_capacity_orig_of(cpu);
+ 	wrq->cpu_capacity_orig = min(fmax_capacity, thermal_cap);
+ 	cluster->pre_smart_freq_capacity = thermal_cap;
+ 
+@@ -4561,14 +4562,14 @@
+ 
+ /*
+  * The intention of this hook is to update cpu_capacity_orig as well as
+- * (*capacity), otherwise we will end up capacity_of() > capacity_orig_of().
++ * (*capacity), otherwise we will end up capacity_of() > walt_capacity_orig_of().
+  */
+ static void android_rvh_update_cpu_capacity(void *unused, int cpu, unsigned long *capacity)
+ {
+ 	unsigned long rt_pressure = arch_scale_cpu_capacity(cpu) - *capacity;
+ 
+ 	update_cpu_capacity_helper(cpu);
+-	*capacity = max((int)(capacity_orig_of(cpu) - rt_pressure), 0);
++	*capacity = max((int)(walt_capacity_orig_of(cpu) - rt_pressure), 0);
+ }
+ 
+ /*
+@@ -5197,9 +5198,6 @@
+ 	 * waking up. Therefore, ensure that tasks in a sched_delayed state are not
+ 	 * prematurely accounted for in WALT unless ENQUEUE_DELAYED is set.
+ 	 */
+-	if (p->se.sched_delayed && !(flags & ENQUEUE_DELAYED))
+-		return;
+-
+ 	if (flags & ENQUEUE_WAKEUP)
+ 		per_cpu(wakeup_ctr, cpu_of(rq)) += 1;
+ 
+@@ -5301,16 +5299,6 @@
+ 
+ 	walt_lockdep_assert_rq(rq, p);
+ 
+-	if ((p->se.sched_delayed && wts->prev_on_rq == 1)) {
+-		WALT_BUG(WALT_BUG_UPSTREAM, p,
+-			"missed the delayed dequeue: task_cpu=%d deq_cpu=%d\n",
+-			task_cpu(p), cpu_of(rq));
+-	}
+-
+-	/* Ignoring dequeue as previous delayed dequeue was already accounted */
+-	if (p->se.sched_delayed && wts->prev_on_rq == 2)
+-		return;
+-
+ 	/*
+ 	 * a task can be enqueued before walt is started, and dequeued after.
+ 	 * therefore the check to ensure that prev_on_rq_cpu is needed to prevent
+@@ -6181,6 +6169,7 @@
+ {
+ 	/* compile time checks for vendor data size */
+ 	WALT_VENDOR_DATA_SIZE_TEST(struct walt_task_group, struct task_group);
++	BUILD_BUG_ON(sizeof(struct walt_task_struct) > sizeof(u64) * 64);
+ 
+ 	register_trace_android_vh_update_topology_flags_workfn(
+ 			android_vh_update_topology_flags_workfn, NULL);
+diff -ruN tmp/pristine/walt/walt_cfs.c patch/walt612/walt/walt_cfs.c
+--- a/walt/walt_cfs.c	2026-12-12 12:21:44.713363419 +0800
++++ b/walt/walt_cfs.c	2026-12-12 12:21:04.413640791 +0800
+@@ -155,7 +155,7 @@
+ 	 * clamp to the maximum CPU capacity to ensure consistency with
+ 	 * the cpu_util call.
+ 	 */
+-	return min_t(unsigned long, util, capacity_orig_of(cpu));
++	return min_t(unsigned long, util, walt_capacity_orig_of(cpu));
+ }
+ 
+ static inline bool walt_task_skip_min_cpu(struct task_struct *p)
+@@ -450,7 +450,7 @@
+ 		visited_clusters[cluster_id] = true;
+ 
+ 		for_each_cpu(i, &visit_cpus) {
+-			unsigned long capacity_orig = capacity_orig_of(i);
++			unsigned long capacity_orig = walt_capacity_orig_of(i);
+ 			unsigned long wake_cpu_util, new_cpu_util, new_util_cuml;
+ 			long spare_cap;
+ 			unsigned int idle_exit_latency = UINT_MAX;
+@@ -671,7 +671,7 @@
+ 		util += task_util(p);
+ 	}
+ 
+-	return min_t(unsigned long, util, capacity_orig_of(cpu));
++	return min_t(unsigned long, util, walt_capacity_orig_of(cpu));
+ }
+ 
+ static inline u64
+@@ -944,7 +944,7 @@
+ 
+ static inline unsigned int capacity_spare_of(int cpu)
+ {
+-	return capacity_orig_of(cpu) - cpu_util(cpu);
++	return walt_capacity_orig_of(cpu) - cpu_util(cpu);
+ }
+ 
+ static DEFINE_PER_CPU(cpumask_t, energy_cpus);
+@@ -1552,7 +1552,8 @@
+  */
+ static void walt_cfs_check_preempt_wakeup_fair(void *unused, struct rq *rq, struct task_struct *p,
+ 					  bool *preempt, bool *nopreempt, int wake_flags,
+-					  struct sched_entity *se, struct sched_entity *pse)
++					  struct sched_entity *se, struct sched_entity *pse,
++					  int next_buddy_marked)
+ {
+ 	struct walt_rq *wrq = &per_cpu(walt_rq, cpu_of(rq));
+ 	struct walt_task_struct *wts_p = (struct walt_task_struct *)android_task_vendor_data(p);
+@@ -1625,12 +1626,14 @@
+ 
+ extern void set_next_entity(struct cfs_rq *cfs_rq, struct sched_entity *se);
+ static void walt_cfs_replace_next_task_fair(void *unused, struct rq *rq, struct task_struct **p,
++					    struct sched_entity **se, bool *repick, bool simple,
+ 					    struct task_struct *prev)
+ {
+ #if (!IS_ENABLED(CONFIG_OPLUS_FEATURE_SCHED_ASSIST))
+ 	struct walt_rq *wrq = &per_cpu(walt_rq, cpu_of(rq));
+ 	struct walt_task_struct *wts;
+ 	struct task_struct *mvp;
++	struct cfs_rq *cfs_rq;
+ 
+ 	if (unlikely(walt_disabled))
+ 		return;
+@@ -1658,6 +1661,8 @@
+ 	mvp = wts_to_ts(wts);
+ 
+ 	*p = mvp;
++	*se = &mvp->se;
++	*repick = true;
+ 
+ 	/* Mark arrival of MVP task */
+ 	if (!wrq->mvp_arrival_time) {
+@@ -1665,6 +1670,17 @@
+ 		wrq->mvp_arrival_time = rq->clock;
+ 	}
+ 
++	if (simple) {
++		for_each_sched_entity((*se)) {
++			/*
++			 * TODO If CFS_BANDWIDTH is enabled, we might pick
++			 * from a throttled cfs_rq
++			 */
++			cfs_rq = cfs_rq_of(*se);
++			set_next_entity(cfs_rq, *se);
++		}
++	}
++
+ 	if ((*p) && (*p) != prev && ((*p)->on_cpu == 1 || (*p)->on_rq == 0 ||
+ 				     (*p)->on_rq == TASK_ON_RQ_MIGRATING ||
+ 				     task_thread_info(*p)->cpu != cpu_of(rq)))
+@@ -1676,9 +1692,7 @@
+ 
+ 	trace_walt_cfs_mvp_pick_next(mvp, wts, walt_cfs_mvp_task_limit(mvp));
+ #else
+-	bool repick = false;
+-
+-	android_rvh_replace_next_task_fair_handler(NULL, rq, p, &repick, prev);
++	android_rvh_replace_next_task_fair_handler(NULL, rq, p, se, repick, simple, prev);
+ #endif
+ }
+ 
+@@ -1731,7 +1745,7 @@
+ 	register_trace_android_vh_binder_set_priority(binder_set_priority_hook, NULL);
+ 	register_trace_android_vh_binder_restore_priority(binder_restore_priority_hook, NULL);
+ 
+-	register_trace_android_rvh_check_preempt_wakeup_fair(walt_cfs_check_preempt_wakeup_fair,
++	register_trace_android_rvh_check_preempt_wakeup(walt_cfs_check_preempt_wakeup_fair,
+ 			NULL);
+ 	register_trace_android_rvh_replace_next_task_fair(walt_cfs_replace_next_task_fair, NULL);
+ }
+diff -ruN tmp/pristine/walt/walt_config.c patch/walt612/walt/walt_config.c
+--- a/walt/walt_config.c	2026-12-12 12:21:44.715363406 +0800
++++ b/walt/walt_config.c	2026-12-12 12:21:04.413640791 +0800
+@@ -5,7 +5,7 @@
+ 
+ #include "walt.h"
+ #include "trace.h"
+-#include <soc/qcom/socinfo.h>
++#include <linux/of.h>
+ 
+ unsigned long __read_mostly soc_flags;
+ unsigned int trailblazer_floor_freq[MAX_CLUSTERS];
+@@ -21,10 +21,26 @@
+ unsigned int soc_cluster_freq_table_size[MAX_CLUSTERS];
+ unsigned int soc_cluster_freq_table[MAX_CLUSTERS][MAX_FREQ_TABLE_ENTRIES];
+ 
++/* 6.6.118 的 socinfo 驱动不导出 socinfo_get_id_string()；用 DT compatible 判定。 */
++static const char *walt_soc_name(void)
++{
++	if (of_machine_is_compatible("qcom,sunp"))
++		return "SUNP";
++	if (of_machine_is_compatible("qcom,sun"))
++		return "SUN";
++	if (of_machine_is_compatible("qcom,pineapple"))
++		return "PINEAPPLE";
++	if (of_machine_is_compatible("qcom,tuna"))
++		return "TUNA";
++	if (of_machine_is_compatible("qcom,kera"))
++		return "KERA";
++	return "UNKNOWN";
++}
++
+ void walt_config(void)
+ {
+ 	int i, j, cpu;
+-	const char *name = socinfo_get_id_string();
++	const char *name = walt_soc_name();
+ 
+ 	sysctl_sched_group_upmigrate_pct = 100;
+ 	sysctl_sched_group_downmigrate_pct = 95;
+@@ -258,7 +274,7 @@
+ 
+ void early_walt_config(void)
+ {
+-	const char *name = socinfo_get_id_string();
++	const char *name = walt_soc_name();
+ 
+ 	memset(soc_cluster_freq_table_size, 0, sizeof(soc_cluster_freq_table_size));
+ 	memset(soc_cluster_freq_table, 0, sizeof(soc_cluster_freq_table));
+diff -ruN tmp/pristine/walt/walt_cpufreq_cycle_cntr_driver.c patch/walt612/walt/walt_cpufreq_cycle_cntr_driver.c
+--- a/walt/walt_cpufreq_cycle_cntr_driver.c	2026-12-12 12:21:44.716363399 +0800
++++ b/walt/walt_cpufreq_cycle_cntr_driver.c	2026-12-12 12:21:04.414640784 +0800
+@@ -135,8 +135,9 @@
+ 	return ret;
+ }
+ 
+-static void walt_cpufreq_cycle_cntr_driver_remove(struct platform_device *pdev)
++static int walt_cpufreq_cycle_cntr_driver_remove(struct platform_device *pdev)
+ {
++	return 0;
+ }
+ 
+ static const struct walt_cpufreq_soc_data hw_soc_data = {
+diff -ruN tmp/pristine/walt/walt_gclk_cycle_counter_driver.c patch/walt612/walt/walt_gclk_cycle_counter_driver.c
+--- a/walt/walt_gclk_cycle_counter_driver.c	2026-12-12 12:21:44.718363385 +0800
++++ b/walt/walt_gclk_cycle_counter_driver.c	2026-12-12 12:21:04.414640784 +0800
+@@ -106,8 +106,9 @@
+ 	return ret;
+ }
+ 
+-static void walt_gclk_cycle_counter_driver_remove(struct platform_device *pdev)
++static int walt_gclk_cycle_counter_driver_remove(struct platform_device *pdev)
+ {
++	return 0;
+ }
+ 
+ static const struct of_device_id walt_gclk_cycle_counter_match[] = {
+diff -ruN tmp/pristine/walt/walt.h patch/walt612/walt/walt.h
+--- a/walt/walt.h	2026-12-12 12:21:44.719363378 +0800
++++ b/walt/walt.h	2026-12-12 12:21:04.413640791 +0800
+@@ -141,10 +141,11 @@
+ struct walt_sched_stats {
+ 	int		nr_big_tasks;
+ 	int		nr_trailblazer_tasks;
+-	int		nr_giant_tasks;
+ 	u64		cumulative_runnable_avg_scaled;
+ 	u64		pred_demands_sum_scaled;
+ 	unsigned int	nr_rtg_high_prio_tasks;
++	/* 6.12 新增；放在末尾，保持厂商模块编译时的 6.6 偏移不变 */
++	int		nr_giant_tasks;
+ };
+ 
+ #define NUM_TRACKED_WINDOWS 2
+@@ -241,13 +242,15 @@
+ 	unsigned int		max_possible_freq;
+ 	unsigned int		max_freq;
+ 	unsigned int		walt_internal_freq_limit;
+-	unsigned long		pre_smart_freq_capacity;
+ 	u64			aggr_grp_load;
+-	/* Assume at most 100 frequency states per cluster */
+-	unsigned int		freq_to_cost[MAX_FREQ_TABLE_ENTRIES];
++	unsigned long		util_to_cost[1024];
+ 	u64			found_ts;
+ 	struct smart_freq_cluster_info *smart_freq_info;
+ 	int8_t			sibling_cluster;
++	/* 6.12 新增；放在末尾，保持厂商模块编译时的 6.6 偏移不变 */
++	unsigned long		pre_smart_freq_capacity;
++	/* Assume at most 100 frequency states per cluster */
++	unsigned int		freq_to_cost[MAX_FREQ_TABLE_ENTRIES];
+ 	u64			cal_freq_begin[2];
+ 	bool			cal_freq_flag[2];
+ };
+@@ -295,10 +298,11 @@
+ 
+ 	u64			latest_clock;
+ 	u32			enqueue_counter;
+-	unsigned long	cpu_capacity_orig;
+ 	/* UCLAMP tracking */
+ 	unsigned long		uclamp_limit[UCLAMP_CNT];
+ 	u64			lrb_pipeline_start_time; /* lrb = long_running_boost */
++	/* 6.12 新增；放在末尾，保持厂商模块编译时的 6.6 偏移不变 */
++	unsigned long		cpu_capacity_orig;
+ };
+ 
+ #define MAX_ZONES 10
+@@ -424,9 +428,9 @@
+ 
+ extern unsigned int sched_get_cpu_util_pct(int cpu);
+ extern void sched_update_hyst_times(void);
+-extern int sched_boost_handler(const struct ctl_table *table, int write,
++extern int sched_boost_handler(struct ctl_table *table, int write,
+ 			void __user *buffer, size_t *lenp, loff_t *ppos);
+-extern int sched_busy_hyst_handler(const struct ctl_table *table, int write,
++extern int sched_busy_hyst_handler(struct ctl_table *table, int write,
+ 			void __user *buffer, size_t *lenp, loff_t *ppos);
+ extern u64 walt_sched_clock(void);
+ extern void walt_init_tg(struct task_group *tg);
+@@ -527,7 +531,7 @@
+ #define walt_feat(feat)		(debugfs_walt_features & feat)
+ #define sysctl_walt_feat(feat)	(sysctl_walt_features & feat)
+ 
+-extern int sched_dynamic_tp_handler(const struct ctl_table *table, int write,
++extern int sched_dynamic_tp_handler(struct ctl_table *table, int write,
+ 			void __user *buffer, size_t *lenp, loff_t *ppos);
+ 
+ extern struct list_head cluster_head;
+@@ -736,7 +740,7 @@
+ 
+ extern bool walt_is_idle_task(struct task_struct *p);
+ 
+-static inline unsigned long capacity_orig_of(int cpu)
++static inline unsigned long walt_capacity_orig_of(int cpu)
+ {
+ 	struct walt_rq *wrq = &per_cpu(walt_rq, cpu);
+ 
+@@ -747,9 +751,9 @@
+  * Returns the current capacity of cpu after applying both
+  * cpu and freq scaling.
+  */
+-static inline unsigned long capacity_curr_of(int cpu)
++static inline unsigned long walt_capacity_curr_of(int cpu)
+ {
+-	unsigned long max_cap = capacity_orig_of(cpu);
++	unsigned long max_cap = walt_capacity_orig_of(cpu);
+ 	unsigned long scale_freq = arch_scale_freq_capacity(cpu);
+ 
+ 	return cap_scale(max_cap, scale_freq);
+@@ -767,7 +771,7 @@
+ 	struct walt_rq *wrq = &per_cpu(walt_rq, cpu);
+ 	u64 walt_cpu_util = wrq->walt_stats.cumulative_runnable_avg_scaled;
+ 
+-	return min_t(unsigned long, walt_cpu_util, capacity_orig_of(cpu));
++	return min_t(unsigned long, walt_cpu_util, walt_capacity_orig_of(cpu));
+ }
+ 
+ static inline unsigned long cpu_util_cum(int cpu)
+@@ -938,7 +942,7 @@
+ 
+ static inline bool __cpu_overutilized(int cpu, int delta)
+ {
+-	return (capacity_orig_of(cpu) * 1024) <
++	return (walt_capacity_orig_of(cpu) * 1024) <
+ 		((cpu_util(cpu) + delta) * sched_capacity_margin_up[0][cpu_cluster(cpu)->id]);
+ }
+ 
+@@ -1136,7 +1140,7 @@
+ 	if (is_min_possible_cluster_cpu(cpu1) && cpu_partial_halted(cpu2))
+ 		return false;
+ 
+-	return capacity_orig_of(cpu1) > capacity_orig_of(cpu2);
++	return walt_capacity_orig_of(cpu1) > walt_capacity_orig_of(cpu2);
+ }
+ 
+ static inline bool task_fits_capacity(struct task_struct *p,
+@@ -1146,7 +1150,7 @@
+ 	struct task_group *tg;
+ 	struct walt_task_group *wtg;
+ 	unsigned int margin;
+-	unsigned long capacity = capacity_orig_of(dst_cpu);
++	unsigned long capacity = walt_capacity_orig_of(dst_cpu);
+ 	bool down = check_for_higher_capacity(task_cpu(p), dst_cpu);
+ 	int id, cgroup_type = 0;
+ 
+@@ -1248,7 +1252,7 @@
+ 
+ static inline unsigned int cpu_max_freq(int cpu)
+ {
+-	return mult_frac(cpu_max_possible_freq(cpu), capacity_orig_of(cpu),
++	return mult_frac(cpu_max_possible_freq(cpu), walt_capacity_orig_of(cpu),
+ 			 arch_scale_cpu_capacity(cpu));
+ }
+ 
+@@ -1337,7 +1341,7 @@
+ #endif
+ }
+ 
+-extern int sched_long_running_rt_task_ms_handler(const struct ctl_table *table, int write,
++extern int sched_long_running_rt_task_ms_handler(struct ctl_table *table, int write,
+ 		void __user *buffer, size_t *lenp,
+ 		loff_t *ppos);
+ 
+@@ -1667,9 +1671,9 @@
+ 
+ extern char reason_dump[1024];
+ extern void update_smart_freq_capacities_one_cluster(struct walt_sched_cluster *cluster);
+-extern int sched_smart_freq_legacy_dump_handler(const struct ctl_table *table, int write,
++extern int sched_smart_freq_legacy_dump_handler(struct ctl_table *table, int write,
+ 					      void __user *buffer, size_t *lenp, loff_t *ppos);
+-extern int sched_smart_freq_ipc_dump_handler(const struct ctl_table *table, int write,
++extern int sched_smart_freq_ipc_dump_handler(struct ctl_table *table, int write,
+ 					   void __user *buffer, size_t *lenp, loff_t *ppos);
+ extern unsigned int sysctl_ipc_freq_levels_cluster0[SMART_FMAX_IPC_MAX];
+ extern unsigned int sysctl_ipc_freq_levels_cluster1[SMART_FMAX_IPC_MAX];
+@@ -1683,14 +1687,14 @@
+ extern unsigned int sysctl_legacy_freq_levels_cluster1[LEGACY_SMART_FREQ*2];
+ extern unsigned int sysctl_legacy_freq_levels_cluster2[LEGACY_SMART_FREQ*2];
+ extern unsigned int sysctl_legacy_freq_levels_cluster3[LEGACY_SMART_FREQ*2];
+-extern int sched_smart_freq_ipc_handler(const struct ctl_table *table, int write,
++extern int sched_smart_freq_ipc_handler(struct ctl_table *table, int write,
+ 				      void __user *buffer, size_t *lenp,
+ 				      loff_t *ppos);
+-extern int sched_smart_freq_ipc_levels_handler(const struct ctl_table *table, int write,
++extern int sched_smart_freq_ipc_levels_handler(struct ctl_table *table, int write,
+ 				      void __user *buffer, size_t *lenp,
+ 				      loff_t *ppos);
+ 
+-extern int sched_smart_freq_legacy_freq_handler(const struct ctl_table *table, int write,
++extern int sched_smart_freq_legacy_freq_handler(struct ctl_table *table, int write,
+ 				void __user *buffer, size_t *lenp,
+ 				loff_t *ppos);
+ 
+diff -ruN tmp/pristine/walt/walt_halt.c patch/walt612/walt/walt_halt.c
+--- a/walt/walt_halt.c	2026-12-12 12:21:44.720363371 +0800
++++ b/walt/walt_halt.c	2026-12-12 12:21:04.413640791 +0800
+@@ -129,7 +129,7 @@
+ 		if (rq->nr_running == 1)
+ 			break;
+ 
+-		next = pick_task(rq);
++		next = pick_migrate_task(rq);
+ 
+ 		if (walt_is_idle_task(next))
+ 			break;
+diff -ruN tmp/pristine/walt/walt_lb.c patch/walt612/walt/walt_lb.c
+--- a/walt/walt_lb.c	2026-12-12 12:21:44.721363364 +0800
++++ b/walt/walt_lb.c	2026-12-12 12:21:04.413640791 +0800
+@@ -33,11 +33,6 @@
+ {
+ 	//TODO can we just replace with detach_task in fair.c??
+ 
+-	if (p->se.sched_delayed)
+-		WALT_BUG(WALT_BUG_WALT, p,
+-			"Dequeuing when task is delayed: src_cpu=%d dst_cpu=%d\n",
+-			cpu_of(src_rq), cpu_of(dst_rq));
+-
+ 	deactivate_task(src_rq, p, 0);
+ 	set_task_cpu(p, dst_rq->cpu);
+ }
+@@ -45,7 +40,7 @@
+ void walt_attach_task(struct task_struct *p, struct rq *rq)
+ {
+ 	activate_task(rq, p, 0);
+-	wakeup_preempt(rq, p, 0);
++	check_preempt_curr(rq, p, 0);
+ }
+ 
+ int stop_walt_lb_active_migration(void *data)
+@@ -261,9 +256,6 @@
+ 	struct walt_rq *wrq = &per_cpu(walt_rq, task_cpu(p));
+ 	struct walt_task_struct *wts = (struct walt_task_struct *)android_task_vendor_data(p);
+ 
+-	if (p->se.sched_delayed)
+-		return false;
+-
+ 	/* Don't detach task if it is under active migration */
+ 	if (wrq->push_task == p)
+ 		return false;
+@@ -417,7 +409,6 @@
+ 
+ 		if (task_on_cpu(src_rq, p)) {
+ 			if (cpumask_test_cpu(dst_cpu, p->cpus_ptr) &&
+-					!p->se.sched_delayed &&
+ 					need_active_lb(p, dst_cpu, src_cpu)) {
+ 				bool success;
+ 
+@@ -586,7 +577,7 @@
+ 		util = walt_lb_cpu_util(i);
+ 		total_cpus += 1;
+ 		total_util += util;
+-		total_capacity += capacity_orig_of(i);
++		total_capacity += walt_capacity_orig_of(i);
+ 		total_nr += cpu_rq(i)->cfs.h_nr_running;
+ 
+ 		if (cpu_rq(i)->cfs.h_nr_running < 2)
+@@ -655,7 +646,7 @@
+ 		util = walt_lb_cpu_util(i);
+ 		total_cpus += 1;
+ 		total_util += util;
+-		total_capacity += capacity_orig_of(i);
++		total_capacity += walt_capacity_orig_of(i);
+ 		total_nr += cpu_rq(i)->cfs.h_nr_running;
+ 
+ 		/*
+@@ -987,7 +978,7 @@
+ 	if (walt_balance_rt(this_rq) || this_rq->nr_running)
+ 		goto rt_pulled;
+ 
+-	if (!force_overload && !READ_ONCE(this_rq->rd->overloaded))
++	if (!force_overload && !READ_ONCE(this_rq->rd->overload))
+ 		goto repin;
+ 
+ 	if (atomic_read(&this_rq->nr_iowait) && !enough_idle)
+@@ -1019,8 +1010,8 @@
+ 		 *   Same capacity cpus should help each other
+ 		 */
+ 		if (!enough_idle &&
+-			(capacity_orig_of(this_cpu) < capacity_orig_of(busy_cpu) ||
+-			(capacity_orig_of(this_cpu) > capacity_orig_of(busy_cpu) &&
++			(walt_capacity_orig_of(this_cpu) < walt_capacity_orig_of(busy_cpu) ||
++			(walt_capacity_orig_of(this_cpu) > walt_capacity_orig_of(busy_cpu) &&
+ 			 !has_misfit)))
+ 			continue;
+ 
+@@ -1033,8 +1024,8 @@
+ 				walt_kick_cpu(first_idle);
+ 			} else {
+ 				if (walt_rotation_enabled &&
+-					capacity_orig_of(this_cpu) >
+-					capacity_orig_of(busy_cpu)) {
++					walt_capacity_orig_of(this_cpu) >
++					walt_capacity_orig_of(busy_cpu)) {
+ 					/*
+ 					 * When BTR active help
+ 					 * smallest immediately
+@@ -1337,7 +1328,7 @@
+ 			if (!paused) {
+ 				paused = cpu_halted(cpu) || cpu_partial_halted(cpu);
+ 				total_util += walt_lb_cpu_util(cpu);
+-				total_capacity += capacity_orig_of(cpu);
++				total_capacity += walt_capacity_orig_of(cpu);
+ 			}
+ 
+ 			if (cpu == smp_processor_id())
+diff -ruN tmp/pristine/walt/walt_rt.c patch/walt612/walt/walt_rt.c
+--- a/walt/walt_rt.c	2026-12-12 12:21:44.723363351 +0800
++++ b/walt/walt_rt.c	2026-12-12 12:21:04.413640791 +0800
+@@ -74,7 +74,7 @@
+ 	}
+ }
+ 
+-int sched_long_running_rt_task_ms_handler(const struct ctl_table *table, int write,
++int sched_long_running_rt_task_ms_handler(struct ctl_table *table, int write,
+ 				       void __user *buffer, size_t *lenp,
+ 				       loff_t *ppos)
+ {
+@@ -265,7 +265,7 @@
+ 	min_cap = uclamp_eff_value(p, UCLAMP_MIN);
+ 	max_cap = uclamp_eff_value(p, UCLAMP_MAX);
+ 
+-	cpu_cap = capacity_orig_of(cpu);
++	cpu_cap = walt_capacity_orig_of(cpu);
+ 
+ 	return cpu_cap >= min(min_cap, max_cap);
+ }
+@@ -376,7 +376,7 @@
+ 	 * If we're on asym system ensure we consider the different capacities
+ 	 * of the CPUs when searching for the lowest_mask.
+ 	 */
+-	ret = cpupri_find_fitness(&task_rq(task)->rd->cpupri, task, task,
++	ret = cpupri_find_fitness(&task_rq(task)->rd->cpupri, task,
+ 				lowest_mask, walt_rt_task_fits_capacity);
+ 
+ 	packing_cpu = walt_find_and_choose_cluster_packing_cpu(0, task);
+@@ -434,9 +434,8 @@
+ }
+ 
+ 
+-static void walt_rt_find_lowest_rq(void *unused, struct task_struct *sched_ctx,
+-				   struct task_struct *exec_ctx, struct cpumask *lowest_mask,
+-				   int ret, int *best_cpu)
++static void walt_rt_find_lowest_rq(void *unused, struct task_struct *task,
++				   struct cpumask *lowest_mask, int ret, int *best_cpu)
+ 
+ {
+ 	int packing_cpu = -1;
+@@ -447,13 +446,13 @@
+ 	if (unlikely(walt_disabled))
+ 		return;
+ 
+-	wts = (struct walt_task_struct *)android_task_vendor_data(sched_ctx);
++	wts = (struct walt_task_struct *)android_task_vendor_data(task);
+ 
+-	packing_cpu = walt_find_and_choose_cluster_packing_cpu(0, sched_ctx);
++	packing_cpu = walt_find_and_choose_cluster_packing_cpu(0, task);
+ 	if (packing_cpu >= 0) {
+ 		while (packing_cpu < WALT_NR_CPUS) {
+ 			if (cpumask_test_cpu(packing_cpu, &wts->reduce_mask) &&
+-				cpumask_test_cpu(packing_cpu, sched_ctx->cpus_ptr) &&
++				cpumask_test_cpu(packing_cpu, task->cpus_ptr) &&
+ 				cpu_active(packing_cpu) &&
+ 				!cpu_halted(packing_cpu) &&
+ #if IS_ENABLED(CONFIG_OPLUS_FEATURE_PIPELINE)
+@@ -473,9 +472,9 @@
+ 
+ 	cpumask_and(&lowest_mask_reduced, lowest_mask, &wts->reduce_mask);
+ 	if (!cpumask_empty(&lowest_mask_reduced))
+-		walt_rt_energy_aware_wake_cpu(sched_ctx, &lowest_mask_reduced, ret, best_cpu);
++		walt_rt_energy_aware_wake_cpu(task, &lowest_mask_reduced, ret, best_cpu);
+ 	if (*best_cpu == -1)
+-		walt_rt_energy_aware_wake_cpu(sched_ctx, lowest_mask, ret, best_cpu);
++		walt_rt_energy_aware_wake_cpu(task, lowest_mask, ret, best_cpu);
+ 
+ 	/*
+ 	 * Walt was not able to find a non-halted best cpu. Ensure that
+@@ -485,7 +484,7 @@
+ 	if (*best_cpu == -1)
+ 		cpumask_andnot(lowest_mask, lowest_mask, cpu_halt_mask);
+ out:
+-	trace_sched_rt_find_lowest_rq(sched_ctx, fastpath, *best_cpu, lowest_mask);
++	trace_sched_rt_find_lowest_rq(task, fastpath, *best_cpu, lowest_mask);
+ }
+ 
+ void walt_rt_init(void)
+diff -ruN tmp/pristine/walt/walt_storage_lb.c patch/walt612/walt/walt_storage_lb.c
+--- a/walt/walt_storage_lb.c	2026-12-12 12:21:44.724363344 +0800
++++ b/walt/walt_storage_lb.c	2026-12-12 12:21:04.413640791 +0800
+@@ -77,9 +77,6 @@
+ 	}
+ 
+ 	list_for_each_entry_reverse(p, &src_rq->cfs_tasks, se.group_node) {
+-		if (p->se.sched_delayed)
+-			continue;
+-
+ 		if (!walt_fair_task(p))
+ 			continue;
+ 
+diff -ruN tmp/pristine/walt/walt_tp.c patch/walt612/walt/walt_tp.c
+--- a/walt/walt_tp.c	2026-12-12 12:21:44.725363337 +0800
++++ b/walt/walt_tp.c	2026-12-12 12:21:04.413640791 +0800
+@@ -137,7 +137,7 @@
+ 	unregister_sched_switch_ctrs();
+ }
+ 
+-int sched_dynamic_tp_handler(const struct ctl_table *table, int write,
++int sched_dynamic_tp_handler(struct ctl_table *table, int write,
+ 			void __user *buffer, size_t *lenp, loff_t *ppos)
+ {
+ 	static DEFINE_MUTEX(mutex);
+--- a/linux_sched_walt.h	2026-12-12 12:21:44.726363330 +0800
++++ b/linux_sched_walt.h	2026-12-12 12:21:04.415640777 +0800
+@@ -12,6 +12,16 @@
+ #include <linux/cpumask.h>
+ #include <linux/sched/task.h>
+ 
++/*
++ * 6.6.118 的 GKI task_struct 用 ANDROID_VENDOR_DATA_ARRAY(1, 64) 预留
++ * android_vendor_data1[64]；6.12 的 OPLUS 内核把它包成
++ * android_task_vendor_data()。WALT 的 struct walt_task_struct 就落在这块
++ * 512 字节里（与厂商 sched-walt.ko 的落点一致），这里补一个等价的取址宏。
++ */
++#ifndef android_task_vendor_data
++#define android_task_vendor_data(p) ((void *)(p)->android_vendor_data1)
++#endif
++
+ enum pause_client {
+ 	PAUSE_CORE_CTL	= 0x01,
+ 	PAUSE_THERMAL	= 0x02,
+@@ -172,11 +182,29 @@
+ 	atomic_t			event_windows;
+ };
+ 
++/*
++ * 6.6.118 把 wts 放在 task_struct.android_vendor_data1（结构体尾部），
++ * 所以用 offsetof 反推任务指针；6.12 的 vendor_data_pad 相对寻址不适用。
++ */
+ #define wts_to_ts(wts) ({ \
+ 		void *__mptr = (void *)(wts); \
+-		(u64 *)wts == &vendor_data_pad[0] ? &init_task :\
+ 		((struct task_struct *)(__mptr - \
+-			sizeof(struct task_struct))); })
++			offsetof(struct task_struct, android_vendor_data1))); })
++
++/* 6.6 没有 delayed dequeue：on_rq 就是“可运行”。 */
++#ifndef task_is_runnable
++#define task_is_runnable(p) ((p)->on_rq)
++#endif
++
++/* 6.6 的 cgroup css 转 task_group 写法。 */
++#ifndef css_tg
++#define css_tg(css) container_of(css, struct task_group, css)
++#endif
++
++/* 6.12 把 thermal pressure 改名为 hw pressure；6.6 仍叫 thermal。 */
++#ifndef arch_scale_hw_pressure
++#define arch_scale_hw_pressure(cpu) arch_scale_thermal_pressure(cpu)
++#endif
+ 
+ static inline bool sched_get_wake_up_idle(struct task_struct *p)
+ {

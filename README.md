@@ -82,12 +82,13 @@ CI 里用 `enable_hmbird_ext=true` 走这条路径（同时跳过 Ace 6）。
 
 为了让这条路径能开机、并能加载一加 15 的 BPF 调度器，脚本额外做了这些事：
 
-- `walt_scx_guards.patch` 在 vendor hook 调用点复刻 6.12 WALT 的
-  `task_on_scx()` 早退：本机 `scaling_governor=walt` 和 `[sched_walt]`
-  都来自厂商预编译 `sched-walt.ko`，它没有 6.12 的 ext 检查，attach 后会把
-  ext 任务记进自己的 `prev_on_rq`/CFS 账本并 panic；同时
-  `core/ext.c` 的 `put_prev_task_scx()` 补回 6.12 的 `SCX_ENQ_LAST` 分支。
-  详见 `patch/sched_ext/README.md` 的“与 6.6 预编译 WALT 的集成”；
+- `patch/walt612/apply_walt612.sh` 把 6.12 的 `kernel/sched/walt` 按需并入
+  6.6.118 并编进 vmlinux（`CONFIG_SCHED_WALT=y`），保留 6.12 的
+  `task_on_scx()` 过滤；厂商预编译 `sched-walt.ko` 由
+  `kernel/module/main.c` 拒绝加载（`-ENOENT`）。旧的 hook guard
+  （`walt_scx_guards.patch`）盖不到 KO 内部 `walt_irq_work → ravg` 的路径，
+  已被删除。同时 `core/ext.c` 的 `put_prev_task_scx()` 补回 6.12 的
+  `SCX_ENQ_LAST` 分支。详见 `patch/walt612/README.md`；
 - `sched_ext_layout.patch` 把 `task_struct.scx` / `struct rq.scx` 放到结构体
   末尾，原厂 vendor KO 读到的既有字段偏移不变；
 - `bpf_core_kfuncs.patch` 给 6.6.118 补 `bpf_iter_bits_{new,next,destroy}` 和

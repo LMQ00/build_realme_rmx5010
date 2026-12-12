@@ -15,8 +15,6 @@ patch/sched_ext/
 ├── vendor_ko_force_load.patch      # check_version() 的 CRC mismatch 改为强制加载（taint）
 ├── bpf_core_kfuncs.patch           # 6.6 补 bpf_iter_bits*/bpf_cpumask_weight（hmbird BPF 调度器要用）
 ├── verifier_subprog_args.patch     # 6.6 补 6.12 的静态子程序指针参数 / 子程序 RCU 退出语义
-├── walt_scx_guards.patch           # 复刻 6.12 WALT 的 task_on_scx() 早退（厂商 KO 用）
-├── WALT_VERIFY.md                  # WALT × sched_ext 只读取证/回退清单
 ├── core/                           # 新增的 6.12 文件
 │   ├── ext.c                       # 6.12 kernel/sched/ext.c
 │   ├── kernel_sched_ext.h          # 6.12 kernel/sched/ext.h
@@ -26,6 +24,11 @@ patch/sched_ext/
 ├── module/                         # hmbird_II 源码（编进 drivers/oplus/sched_ext）
 ├── RUNTIME.md                      # 运行期调用链 / 场景 / 真机生效判定与差距
 └── SHA256SUMS
+
+# WALT 共存（独立目录）
+patch/walt612/                      # 6.12 kernel/sched/walt 进树，取代厂商 sched-walt.ko
+├── README.md                       # 移植口径 / 厂商 KO 处置 / 6.6 适配
+└── WALT_VERIFY.md                  # 真机只读取证（SYSTEM_LAST_KMSG + bootreason）
 ```
 
 `apply_sched_ext.sh <内核树>` 做的事：
@@ -51,9 +54,11 @@ patch/sched_ext/
 7.1 用 `verifier_subprog_args.patch` 补 6.12 的两条 verifier 语义：静态
    子程序可按 BTF 类型接收指针参数；RCU/spin lock 只在最外层退出检查。
    v2 的 `multimedia_select_cpu` 和 `hmbird_II` 子程序缺这两条会 -22。
-7.2 用 `walt_scx_guards.patch` 在 vendor hook 调用点复刻 6.12 WALT 的
-   `task_on_scx()` 早退（9 处 `WALT_SCX_GUARD`），见下文“与 6.6 预编译
-   WALT 的集成”；
+7.2 WALT 共存不再走 hook guard，改为把 6.12 WALT 源码并进内核：
+   `patch/walt612/apply_walt612.sh` 在 `apply_sched_ext.sh` 之后执行，
+   安装 `kernel/sched/walt/`、打开 `CONFIG_SCHED_WALT=y` 与
+   `CONFIG_OPLUS_FEATURE_SCHED_EXT=y`，并拒绝加载厂商 `sched_walt.ko`；
+   详见 [../walt612/README.md](../walt612/README.md)；
 8. 把 `module/` 拷到 `drivers/oplus/sched_ext/`，并在 `gki_defconfig` 打开
    `CONFIG_SCHED_CLASS_EXT=y`、`CONFIG_OPLUS_BSP_SCHED_EXT=y`（编进
    vmlinux，`late_initcall`）、`CONFIG_MODULE_FORCE_LOAD=y`，关闭
@@ -61,8 +66,8 @@ patch/sched_ext/
    再注册会 `-EEXIST`）。
 
 第二次运行时靠 `sched_cancel_fork` / `pre_forked __maybe_unused` /
-结构体末尾位置 / `RMX5010 sched_ext path` / `WALT_SCX_GUARD` 注释判断
-已应用，不会重复打补丁。
+结构体末尾位置 / `RMX5010 sched_ext path` 注释判断已应用，不会重复打补丁。
+WALT 目录由 `patch/walt612/apply_walt612.sh` 单独幂等安装。
 
 ## 回移的 sched_ext 核心
 
@@ -306,122 +311,26 @@ CI 已加源码断言；QEMU 复现记录见
 adb shell su -c 'sh -s' < tools/hmbird/verify_hmbird.sh
 ```
 
-## 与 6.6 预编译 WALT 的集成（walt_scx_guards.patch）
+## 与 WALT 的共存（patch/walt612，取代旧的 hook guard）
 
-### 本机 WALT 是谁
+6.12 的 `kernel/sched/walt` 在 ravg/放置路径上有 21 处 `task_on_scx()` 过滤。
+2026-12-12 的真机 panic（`fixup_cumulative_runnable_avg ← update_history ←
+walt_update_task_ravg ← walt_irq_work`）证明厂商预编译 `sched-walt.ko`
+的 irq_work 内部路径盖不到，所以本仓库改为：
 
-RMX5010 上的 `scaling_governor=walt` 和 panic 栈里的 `[sched_walt]` 是**同一个
-厂商预编译模块** `sched-walt.ko`（vendor_boot ramdisk 的
-`lib/modules/sched-walt.ko`，module name `sched_walt`）。它包含
-`kernel/sched/walt/` 的 WALT 调度器与 `cpufreq_walt.c` 的 `walt` governor；
-本仓库的 6.6.118 源码树（cctv18 `android_kernel_common_oneplus_sm8750`）里
-没有 `kernel/sched/walt/`，所以 panic 栈里的 WALT 不能靠改本树源码修。它靠
-`register_trace_android_rvh_*()` 挂进调度热路径，并由
-`CONFIG_MODULE_FORCE_LOAD=y` 强制加载（CRC 不匹配，taint 是预期）。
+1. 把 6.12 WALT 源码按需并入 `kernel/sched/walt/`，编进 vmlinux
+   （`CONFIG_SCHED_WALT=y`），过滤用 6.12 原样的
+   `CONFIG_OPLUS_FEATURE_SCHED_EXT`；
+2. `kernel/module/main.c` 拒绝加载厂商 `sched_walt`（`-ENOENT`），避免两套
+   WALT 共用 `walt_task_struct`/`walt_rq`/`walt` governor；
+3. 结构体布局按“6.6 前缀不动、6.12 新字段追加到末尾”适配，导出
+   `sched_ravg_window`/`waltgov_cb_data`/`walt_trig_cpufreq_update` 等厂商
+   KO 依赖的符号。
 
-参考源（6.12/一加15）：`OnePlusOSS/android_kernel_oneplus_sm8850`
-`oneplus/sm8850_b_16.0.0_oneplus_15`，sha
-`d56830f69fa7cdda22716d65c8a7c89848938cf2`。6.6.118 的同代参考是
-`OnePlusOSS/android_kernel_oneplus_sm8750`
-`oneplus/sm8750_b_16.0.0_oneplus_13`（`kernel/sched/ext.c` 的
-`put_prev_task_scx()` 已按 6.6 的 put-before-pick 顺序适配）。
-
-### 6.12 WALT 的 task_on_scx() 早退与移植口径
-
-6.12 的 `kernel/sched/walt/walt.c` 在 21 处用
-`#if IS_ENABLED(CONFIG_OPLUS_FEATURE_SCHED_EXT) if (task_on_scx(p)) return;`
-（或 `if (!task_on_scx(p))`）把 ext 任务从 WALT 的账本里排除，覆盖
-enqueue/dequeue、schedule、tick、try_to_wake_up、set_task_cpu、
-new_task_stats、account_irq、WALT related-thread-group 等路径。6.12 的
-sched_assist 也在 enqueue 路径用 `CONFIG_HMBIRD_SCHED_BPF` +
-`task_on_scx()` 早退。
-
-本机的 `sched-walt.ko` 是 6.6 预编译产物，没有这些检查（模块 undefined
-symbol 里没有 `ext_sched_class`/`scx_enabled`/任何 scx 符号）。不能改二进制，
-也不能整目录搬运 6.12 的 `kernel/sched/walt/`：6.12 目录有 37 个文件，强依赖
-本树没有的 sched_assist/frame_boost/task_overload/pipeline 源码，搬进来会
-把整个 OPLUS vendor sched 栈拖进内核。因此 `walt_scx_guards.patch` 在
-**vendor hook 调用点**实现同一语义（`WALT_SCX_GUARD`，9 处）：
-
-| 调用点 | 6.12 WALT 对应行为 | 本机为什么必须跳过 |
-|---|---|---|
-| `android_rvh_enqueue_task` | `android_rvh_enqueue_task()` 开头 `task_on_scx(p)` 早退 | 本机唯一消费者是 sched-walt；否则 ext 任务进 `prev_on_rq`/CFS 账本 |
-| `android_rvh_after_enqueue_task` | 6.12 sched_assist 在 `enqueue_ux_thread()` 里 `task_on_scx()` 早退 | 本机 sched_assist 的 `test_task_is_fair()` 只看 prio，会把 ext 任务当 fair 插进 ux rbtree |
-| `android_rvh_dequeue_task` | 同上，dequeue 开头早退 | panic #1 的直接触发点；见下 |
-| `android_rvh_after_dequeue_task` | 6.12 sched_assist 在 dequeue 清理 ux 树；本机 schedtune 靠 after_enqueue/after_dequeue 成对 ±1 | 与 `after_enqueue_task` 对称跳过；fair→ext 的清理发生在 class 切换前的 fair dequeue，不会漏 |
-| `android_rvh_schedule` | 只有 prev/next 都在 ext 才整体早退，否则逐任务跳过 | 6.6 hook 没有逐回调过滤，任一侧 ext 就跳过整个事件 |
-| `android_rvh_set_task_cpu` | `android_rvh_set_task_cpu()` 早退 | WALT 的 busy-time 迁移账本 |
-| `android_rvh_try_to_wake_up` | `android_rvh_try_to_wake_up()` 早退 | WALT related-thread-group 账本 |
-| `android_rvh_new_task_stats` | `android_rvh_new_task_stats()` 早退 | fork 后 WALT 统计 |
-| `android_rvh_tick_entry` | 只对 `rq->curr` 跳过 `walt_update_task_ravg()` | 本机 tick_entry 的唯一消费者是 sched-walt |
-
-`android_vh_scheduler_tick` 不跳过：它同时被 memlat/close_loop/sched_assist/
-schedinfo 使用，无法只跳过 WALT；6.12 WALT 在该 handler 里也只跳过 ravg
-子路径。`android_rvh_account_irq` 的早退暂未加（`cputime.c` 不在
-`sched.h` 的包含上下文里，直接 include 会破坏 `sched_clock_cpu()`/
-`acct_account_cputime()` 的声明），列入后续。
-
-### 三条 panic 栈的静态走查
-
-1. **`android_rvh_dequeue_task+0x50c/0x524 [sched_walt]`**
-   （`walt_sched_newidle_balance → walt_newidle_balance →
-   walt_lb_pull_tasks → deactivate_task → dequeue_task →
-   __traceiter_android_rvh_dequeue_task → android_rvh_dequeue_task`）。
-   `android_rvh_dequeue_task` 是 WALT 注册的 callback（6.6 源码
-   `walt.c:5439`）。反汇编本机 `sched-walt.ko` 可见 `+0x50c` 是
-   `walt_dump(); in_sched_bug = 1; brk #0x800`，即 `WALT_BUG` 的
-   `WALT_PANIC` 路径，不是随机野指针：WALT 的 `prev_on_rq` 账本把 ext 任务
-   的 dequeue 记成 `prev_on_rq == 2`（double dequeue），触发 BUG。
-   `walt_lb_pull_tasks` 在 newidle balance 里 `deactivate_task()` 一个
-   已经被 ext class 换过账的任务时就会命中。打上 guard 后 ext 任务的
-   enqueue/dequeue 不再进入 WALT callback，`prev_on_rq` 只记 fair 任务，
-   不会再出现 double dequeue；fair 任务的 LB pull 仍走原来的账本。
-2. **`update_blocked_averages+0x604/0x67c` ←
-   `pm_qos_update_request` ← `hmbird_qos_update_handler`（CPU0），
-   同时 CPU5 在 `__list_add_valid_or_report`。**
-   `update_blocked_averages()` 遍历 CFS 的 `leaf_cfs_rq_list`/阻塞负载。
-   WALT 的 `walt_fair_task(p)` 只看 `p->prio >= MAX_RT_PRIO` 且非 idle，
-   所以 ext 任务也被当成 fair；`android_rvh_enqueue_task`/`dequeue_task`
-   回调会对 ext 任务调 `walt_cfs_enqueue_task()`/`walt_cfs_dequeue_task()`
-   （MVP list、exec time、CFS 账本），把 ext 任务塞进/拔出 CFS 侧的状态。
-   一旦 hmbird_II attach 后 ext task 大量换类，CFS blocked load 链表被
-   WALT 以错误的 `cfs_rq` 上下文修改，`update_blocked_averages()` 就命中
-   链表损坏。guard 让这两个 callback 对 ext 任务不再执行，WALT 不再改
-   ext 任务的 CFS 账本；CFS 链表只由 fair class 自己的 enqueue/dequeue
-   维护。
-3. **`__list_add_valid_or_report+0x88/0xdc` ← `put_prev_task_scx+0x160` ←
-   `__schedule`。**
-   6.12 的 `put_prev_task_scx(rq, p, next)` 在 `next` 的 class 低于 ext 时用
-   `SCX_ENQ_LAST`，让 BPF `ops.enqueue()` 把“最后一个任务”放到 local DSQ；
-   本回移此前砍成 `(rq, p)` 且无条件 `do_enqueue_task(..., 0, -1)`，
-   `SCX_ENQ_LAST` 定义了却没有使用点，BPF 侧可能把已经在 local DSQ 上的
-   prev 再投递一次，`dispatch_enqueue()` 的 `list_add` 命中已链接节点。
-   现在 `core/ext.c` 按 6.12 / OPLUS 6.6.118 回移的写法，在 local DSQ
-   为空时传 `SCX_ENQ_LAST`（6.6 没有 next，这是 `next` 低于 ext 的等价
-   判据），非空时保持普通 enqueue；`dispatch_enqueue()` 的
-   `WARN_ON_ONCE(p->scx.dsq || !list_empty(&p->scx.dsq_list.node))`
-   前置条件不再被打破。
-
-### 没有采纳的路线
-
-- 不伪装 `oplusboot.prjname`/整机身份：会连带换掉相机/充电/热/OTA 云控，
-  而且本机用手动 scene 投喂已验证可行。
-- 不移植一加15 的用户态 HAL：`libhmbirdm.so` 已是 17.0 同源
-  （sha256 `4e2c63bd…`），HAL 不解决节点/verifier 问题。
-- 不为凑 `/proc/hmbird_sched` 重开 `CONFIG_HMBIRD_SCHED`：会和 hmbird_II
-  抢 `hmbird` governor 与 `/proc/sys/hmbird_II`。
-- 不重建/整目录搬运 WALT：见上，预编译 KO 的完整源码（含 sched_assist/
-  frame_boost/pipeline 依赖）不在本树，重建会改 OPLUS vendor 调度栈的
-  ABI，超出“只做 walt 重写必需改动”的范围。
-
-### 回退
-
-`walt_scx_guards.patch` 与 `core/ext.c` 的 `SCX_ENQ_LAST` 改动都不改
-`task_struct`/`struct rq` 布局，也不新增/删除导出符号；回退只需重新刷入
-上一版 AK3（`out/rmx5010-hmbird-kit-17` 的 AK3，或 16.0 的上一版内核），
-dtbo/vendor_boot 不用动。若只想关掉 WALT 集成而保留新内核，可把
-`walt_scx_guards.patch` 从 `apply_sched_ext.sh` 摘掉重编；不推荐，因为
-panic 会回来。
+旧的 `walt_scx_guards.patch` 已删除（它只盖内核核心的 vendor hook 调用点，
+对 KO 内部的 `walt_irq_work` 路径无效）；`WALT_VERIFY.md` 也移到
+[../walt612/WALT_VERIFY.md](../walt612/WALT_VERIFY.md)。移植口径、逐文件
+6.6 适配、厂商 KO 影响面见 [../walt612/README.md](../walt612/README.md)。
 
 ## 风险（必读）
 
@@ -460,12 +369,12 @@ panic 会回来。
    `tools/dtbo/README.md`），否则内置 `hmbird_common_init()` 直接返回
    `-1`，不会注册 kfunc。
 6. **用户态**：`libhmbirdm.so`/APEX 的管理器与云控不在本目录范围内。
-7. **WALT guard 的行为差异**：`after_enqueue_task`/`after_dequeue_task`/
-   `try_to_wake_up` 被整体跳过时，close_loop/schedtune/frame_boost 这些
-   6.12 里仍会处理 ext 任务的模块在本机也看不到 ext 任务；schedtune 的
-   每 CPU 计数靠这对 hook 成对 ±1，所以两边必须一起跳过，否则会单边
-   压低 boost 计数。`schedule` 在任一侧是 ext 时整事件跳过，fair 那一侧的
-   WALT ravg 会少记一次；`android_vh_scheduler_tick` 没有过滤，WALT 的
-   tick 路径仍会看到 ext `rq->curr`。这些是 hook 层无法按回调粒度过滤
-   造成的，静态上不再触碰 CFS list/`prev_on_rq`，但真机上 jank/提频行为
-   需要按 `WALT_VERIFY.md` 的只读取证清单复核。
+7. **WALT 进树后的行为差异**：WALT 不再由厂商 KO 提供，而是 vmlinux 里的
+   6.12 代码；`walt_task_struct`/`walt_rq`/`walt_sched_stats`/
+   `walt_sched_cluster` 的 6.6 字段前缀保持原偏移，6.12 新字段追加在末尾。
+   真机 vendor_boot 里只有原厂 `oplus_bsp_sched_ext.ko` 依赖未导出的
+   `register_scx_sched_gki_ops`（预期由内置 hmbird_II 取代），其余 consumer
+   的符号都已导出，见
+   [../walt612/README.md](../walt612/README.md)。真机 jank/提频行为要按
+   [../walt612/WALT_VERIFY.md](../walt612/WALT_VERIFY.md) 复核，不要用
+   pstore/panic.count 判崩溃。

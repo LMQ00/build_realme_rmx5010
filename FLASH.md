@@ -24,6 +24,24 @@ python3 tools/flash/build_flash_kit.py \
   `hmbird_userspace_ksu-*.zip`。17.0 模块用 `-17.zip`，16.0 模块保持原文件名。
 - 生成的 `FLASH.md` 会带本次产物的 sha256 与逐分区步骤；以生成版为准。
 
+## WALT：内核内实现，厂商 KO 不再加载
+
+`enable_hmbird_ext=true` 的 AK3 里 WALT 已换成 6.12 源码进树
+（`CONFIG_SCHED_WALT=y`，见 `patch/walt612/README.md`）。开机后应满足：
+
+```bash
+adb shell 'su -c "lsmod | grep sched_walt"'            # 空
+adb shell 'su -c "ls /proc/sys/walt"'                    # 存在
+adb shell 'su -c "cat /sys/devices/system/cpu/cpufreq/policy0/scaling_available_governors"'  # 含 walt
+adb shell 'su -c "dmesg | grep \"in-tree WALT replaces\""'
+```
+
+若 `lsmod` 仍有 `sched_walt`，说明刷的不是这版内核（或 `CONFIG_SCHED_WALT`
+没生效），不要继续 attach。attach 后的稳定/崩溃判据、观察窗口与下一步见
+`patch/walt612/WALT_VERIFY.md`：崩溃看
+`/data/persist_log/backup/SYSTEM_LAST_KMSG.txt`，**不要**用 pstore 的损坏
+副本和 `persist...panic.count`。
+
 ## 17.0 manager 与 16.0 回退
 
 这一版把用户态从一加15 **16.0** 的 `libhmbird_v1/v2.so` 切到 **17.0** 的

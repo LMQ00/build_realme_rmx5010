@@ -196,6 +196,14 @@ setprop persist.sys.oplus.hmbird.force_version_num 0 2>/dev/null
 exit 0
 """
 
+SEPOLICY = """# manager 以 u:r:ksu:s0 root 运行；Android 策略默认没有让 ksu 写 cpufreq
+# sysfs 的 allow（而且对这类访问是 dontaudit，logcat/dmesg 里看不到 avc），
+# open(O_WRONLY) 直接 EACCES。这里只放开 cpufreq sysfs 的读写，不放宽整个
+# sysfs。scaling_governor 的 type 是 sysfs_devices_system_cpu。
+allow ksu sysfs_devices_system_cpu:dir search;
+allow ksu sysfs_devices_system_cpu:file { open read write getattr setattr };
+"""
+
 RUN_16 = """#!/system/bin/sh
 # 以 root 跑 manager：LD_LIBRARY_PATH 让 dlopen("libhmbird_v__VERSION__.so") 命中
 # 模块目录里的插件，其余 NEEDED（libbpf_full/libostatslog/libbase...）走系统。
@@ -209,6 +217,8 @@ setprop sys.oplus.hmbird.manager.enable 1 2>/dev/null
 for p in policy0 policy6; do
 	f=/sys/devices/system/cpu/cpufreq/$p/hmbird/soft_freq_min
 	[ -e "$f" ] && chmod 0666 "$f" 2>/dev/null
+	g=/sys/devices/system/cpu/cpufreq/$p/scaling_governor
+	[ -e "$g" ] && chmod 0666 "$g" 2>/dev/null
 done
 export LD_LIBRARY_PATH="$MODDIR/lib"
 exec "$MODDIR/bin/oplusHmbirdBpfManager"
@@ -236,6 +246,10 @@ for p in policy0 policy4 policy6 policy7; do
 		a=/sys/devices/system/cpu/cpufreq/$p/hmbird/$f
 		[ -e "$a" ] && chmod 0666 "$a" 2>/dev/null
 	done
+	# manager 的 setGovernor 写 scaling_governor；SELinux 放行见 sepolicy.rule，
+	# 这里顺手把 DAC 权限也放开（原厂是 0644 root）。
+	g=/sys/devices/system/cpu/cpufreq/$p/scaling_governor
+	[ -e "$g" ] && chmod 0666 "$g" 2>/dev/null
 done
 export LD_LIBRARY_PATH="$MODDIR/lib"
 exec "$MODDIR/bin/oplusHmbirdBpfManager"
@@ -387,8 +401,10 @@ def build16(manager, libs, version, out):
         RUN_16.replace("__VERSION__", str(version)), encoding="utf-8")
     (stage / "initrc" / "hmbird_userspace.rc").write_text(INITRC, encoding="utf-8")
     (stage / "uninstall.sh").write_text(UNINSTALL_16, encoding="utf-8")
+    (stage / "sepolicy.rule").write_text(SEPOLICY, encoding="utf-8")
     for f in ("customize.sh", "post-fs-data.sh", "run.sh", "uninstall.sh"):
         (stage / f).chmod(0o755)
+    (stage / "sepolicy.rule").chmod(0o644)
     (stage / "bin" / "oplusHmbirdBpfManager").chmod(0o755)
     for name in ALL_PLUGINS:
         (stage / "lib" / name).chmod(0o644)
@@ -423,8 +439,10 @@ def build17(manager17, libhmbirdm, out):
     (stage / "run.sh").write_text(RUN_17, encoding="utf-8")
     (stage / "initrc" / "hmbird_userspace.rc").write_text(INITRC, encoding="utf-8")
     (stage / "uninstall.sh").write_text(UNINSTALL_17, encoding="utf-8")
+    (stage / "sepolicy.rule").write_text(SEPOLICY, encoding="utf-8")
     for f in ("customize.sh", "post-fs-data.sh", "run.sh", "uninstall.sh"):
         (stage / f).chmod(0o755)
+    (stage / "sepolicy.rule").chmod(0o644)
     (stage / "bin" / "oplusHmbirdBpfManager").chmod(0o755)
     (stage / "lib" / "libhmbirdm.so").chmod(0o644)
 

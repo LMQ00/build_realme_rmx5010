@@ -30,6 +30,22 @@ cgroup_init 之前的旧 AK3；`not found in kernel or module BTFs` 则说明还
 
 判定依据和真机实测记录见 `patch/sched_ext/RUNTIME.md`。
 
+### governor 权限（2026-12-12）
+
+真机上 manager 的 `setGovernor` 在 `policy0/scaling_governor` 报
+`Permission denied`（manager 以 `u:r:ksu:s0` root 运行）。模块模板现在带两处
+修复：
+
+- `run.sh` 启动 manager 前把 `policy*/scaling_governor` `chmod 0666`；
+- 模块根目录 `sepolicy.rule`：
+  `allow ksu sysfs_devices_system_cpu:file { open read write getattr setattr };`
+  （只放开 cpufreq sysfs，不放宽整个 sysfs；这类访问在 Android 策略里常是
+  `dontaudit`，所以 logcat 里看不到 avc）。
+
+`sepolicy.rule` 由 KernelSU/BakaSU 在 post-fs-data 阶段合并，manager 在
+`sys.boot_completed=1` 才启动，时序上够。若仍 `Permission denied`，先确认
+设备上装的是新版 `hmbird_userspace` 模块并重启，不要手改 sysfs 权限。
+
 ## build_userspace_module.py
 
 把一加 15 固件里的 hmbird 用户态插件打成 KernelSU 模块。支持两代：
