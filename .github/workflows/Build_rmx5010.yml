@@ -77,6 +77,15 @@ on:
         default: true
         type: boolean
 
+      walt_init_mode:
+        description: "WALT 初始化（full=完整；init-only=只做早期初始化、不接管调度的对照变体）"
+        required: false
+        default: 'full'
+        type: choice
+        options:
+          - full
+          - init-only
+
 
 jobs:
   build:
@@ -96,6 +105,8 @@ jobs:
       ENABLE_SCX:             ${{ github.event_name == 'push' && 'false' || github.event.inputs.enable_scx }}
       ENABLE_HMBIRD_EXT:      ${{ github.event_name == 'push' && 'true' || github.event.inputs.enable_hmbird_ext }}
       ENABLE_BBG:             ${{ github.event_name == 'push' && 'false' || github.event.inputs.enable_bbg }}
+      WALT_INIT_MODE:         ${{ github.event_name == 'push' && 'full' || github.event.inputs.walt_init_mode }}
+      WALT_VARIANT_SUFFIX:    ${{ github.event_name != 'push' && github.event.inputs.walt_init_mode == 'init-only' && '_walt-init-only' || '' }}
     outputs:
       ksuver: ${{ steps.ksu_step.outputs.ksuver }}
     steps:
@@ -460,6 +471,8 @@ jobs:
 
       - name: 🔧 Port 6.12 WALT into tree (WALT × sched_ext 共存)
         if: ${{ env.ENABLE_HMBIRD_EXT == 'true' }}
+        env:
+          WALT_INIT_ONLY: ${{ env.WALT_INIT_MODE == 'init-only' && '1' || '0' }}
         run: |
           set -euo pipefail
           cd kernel_workspace
@@ -1098,6 +1111,81 @@ jobs:
             echo "::error::put_prev_task_scx 缺少 6.12 的 SCX_ENQ_LAST 分支"
             exit 1
           fi
+          # 导出表：厂商 consumer 统一绑定 vmlinux 的 ksymtab，built-in 与
+          # module 两条路径都必须保留这些符号，不能被厂商 KO 空心化连坐。
+          for sym in walt_rq sched_ravg_window waltgov_cb_data \
+                     walt_cl_update_util_ops walt_trig_cpufreq_update; do
+            if ! grep -q " __ksymtab_$sym$" out/System.map; then
+              echo "::error::System.map 缺少导出 __ksymtab_$sym"
+              exit 1
+            fi
+            grep " __ksymtab_$sym$" out/System.map
+          done
+          # built-in 早期初始化：同步 initcall、静态 cluster 链表、cycle-counter
+          # 驱动在 topology 建立后注册且 probe 在空拓扑上 -EPROBE_DEFER。
+          grep -n '^late_initcall_sync(walt_module_init);$' kernel/sched/walt/walt.c
+          grep -n '^LIST_HEAD(cluster_head);$' kernel/sched/walt/walt.c
+          grep -n 'return -EPROBE_DEFER' kernel/sched/walt/walt_cpufreq_cycle_cntr_driver.c
+          grep -n 'return -EPROBE_DEFER' kernel/sched/walt/walt_gclk_cycle_counter_driver.c
+          grep -n 'if (IS_ENABLED(CONFIG_WALT_INIT_ONLY))' kernel/sched/walt/walt.c
+          python3 - <<'PY' || exit 1
+          import re, sys
+          src = open("kernel/sched/walt/walt.c", encoding="utf-8").read()
+          m = re.search(r"static void walt_init\(struct work_struct \*work\)\s*\{(.*?)\n\}", src, re.S)
+          if not m:
+              print("::error::找不到 walt_init() 函数体")
+              sys.exit(1)
+          body = m.group(1)
+          order = [body.find(x) for x in (
+              "walt_update_cluster_topology()",
+              "walt_cpufreq_cycle_cntr_driver_register()",
+              "walt_gclk_cycle_counter_driver_register()",
+              "walt_init_cycle_counter()")]
+          if -1 in order or order != sorted(order):
+              print("::error::cycle-counter 驱动必须在 walt_update_cluster_topology() 之后、walt_init_cycle_counter() 之前注册")
+              sys.exit(1)
+          # walt_init() 会睡眠（might_sleep/wait_for_completion/stop_machine），
+          # 只能跑在 work 里；tracepoint hook 是 preempt_disable 上下文。
+          h = re.search(r"static void android_vh_update_topology_flags_workfn\([^)]*\)\s*\{(.*?)\n\}", src, re.S)
+          if not h:
+              print("::error::找不到 topology hook 回调")
+              sys.exit(1)
+          if "walt_init(NULL)" in src or "walt_init(NULL)" in h.group(1):
+              print("::error::topology hook/initcall 不能同步调用 walt_init()（scheduling while atomic / 等用户态加载 cpufreq）")
+              sys.exit(1)
+          if "schedule_work(&walt_init_work);" not in h.group(1):
+              print("::error::topology hook 没有排队 walt_init_work")
+              sys.exit(1)
+          mi = re.search(r"static int walt_module_init\(void\)\s*\{(.*?)\n\}", src, re.S)
+          if not mi:
+              print("::error::找不到 walt_module_init() 函数体")
+              sys.exit(1)
+          # built-in 仍然必须注册 topology hook，否则 walt_init() 永远不会
+          # 被 cpufreq policy 创建后的 arch_topology 回调触发。
+          if "register_trace_android_vh_update_topology_flags_workfn(" not in mi.group(1):
+              print("::error::walt_module_init() 没有注册 topology hook")
+              sys.exit(1)
+          if "if (topology_update_done && walt_cpufreq_policies_ready())" not in mi.group(1):
+              print("::error::built-in 补排队缺少 cpufreq policy 就绪判据（policy 未就绪时 WALT_PANIC）")
+              sys.exit(1)
+          if "walt_cpufreq_policies_ready(void)" not in src:
+              print("::error::缺少 walt_cpufreq_policies_ready() 实现")
+              sys.exit(1)
+          # 对照变体只跳过“接管调度”，不能把 hook 注册/initcall 也跳过。
+          if "walt: init registered:" not in mi.group(1):
+              print("::error::walt_module_init() 缺少可观测的启动日志")
+              sys.exit(1)
+          PY
+          if [ "${WALT_INIT_MODE:-full}" = "init-only" ]; then
+            grep -qx 'CONFIG_WALT_INIT_ONLY=y' out/.config || {
+              echo "::error::对照变体缺少 CONFIG_WALT_INIT_ONLY=y"
+              exit 1
+            }
+            grep -qx 'CONFIG_SCHED_WALT=y' out/.config
+          elif grep -qx 'CONFIG_WALT_INIT_ONLY=y' out/.config; then
+            echo "::error::默认构建误开了 CONFIG_WALT_INIT_ONLY"
+            exit 1
+          fi
 
       - name: 🧪 ABI precheck (刷机前 ABI 预检)
         if: ${{ env.ENABLE_HMBIRD_EXT != 'true' }}
@@ -1221,12 +1309,16 @@ jobs:
           # 所以标记文件直接放进目录，不要试图找内层 zip。
           printf 'hmbird_builtin=CONFIG_OPLUS_BSP_SCHED_EXT=y\n' \
             > AnyKernel3/hmbird_builtin.txt
+          printf 'walt_init_mode=%s\n' "${WALT_INIT_MODE:-full}" \
+            >> AnyKernel3/hmbird_builtin.txt
+          printf 'walt_init_only=%s\n' "$([[ "${WALT_INIT_MODE:-full}" == "init-only" ]] && echo y || echo n)" \
+            >> AnyKernel3/hmbird_builtin.txt
           cat AnyKernel3/hmbird_builtin.txt
 
       - name: 📤 Upload AnyKernel3 (上传 Anykernel3)
         uses: actions/upload-artifact@v6
         with:
-         name: AK3_${{ env.KSUVER }}_${{ env.DEVICES_NAME }}_BakaSU
+         name: AK3_${{ env.KSUVER }}_${{ env.DEVICES_NAME }}${{ env.WALT_VARIANT_SUFFIX }}_BakaSU
          path: ./AnyKernel3/*
 
   upload_rekernel:
