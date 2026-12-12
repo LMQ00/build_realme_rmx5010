@@ -156,9 +156,8 @@ IS_ENABLED(CONFIG_OPLUS_FEATURE_SCHED_EXT)`），本任务特别要求的点：
 ### 会受影响的厂商模块
 
 用 `llvm-nm -u` 对**真机 RMX5010 OTA（RMX5010_17.0.1.200）的 vendor_boot**
-里的 KO 逐个核对（解包在 `./tmp/vbreal/root/lib/modules`；与一加 15 的
-vendor_boot 模块集合同样，30 个 export 里只有 `register_scx_sched_gki_ops`
-不导出）：
+里的 KO 逐个核对（本地临时解包，未入库；与一加 15 的 vendor_boot 模块集合
+相同，厂商 WALT 的 30 个 export 里只有 `register_scx_sched_gki_ops` 不导出）：
 
 | 厂商 KO | 依赖的 WALT 符号 | 处置 |
 |---|---|---|
