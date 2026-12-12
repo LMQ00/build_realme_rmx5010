@@ -73,7 +73,9 @@ def inspect_ak3(path):
         die("%s 里没有 AK3 后端（tools/ak3-core.sh 或 tools/ak3-loader）" % path)
     if "do.devicecheck=0" not in script:
         print("warning: AK3 没关 devicecheck，刷入时可能被机型校验拦住", file=sys.stderr)
-    return {"path": str(path), "sha256": sha256(path), "bytes": path.stat().st_size}
+    walt_mode = "init-only" if "walt_init_mode=init-only" in marker else "full"
+    return {"path": str(path), "sha256": sha256(path), "bytes": path.stat().st_size,
+            "walt_init_mode": walt_mode}
 
 
 def inspect_userspace_ksu(path):
@@ -491,6 +493,27 @@ stop_machine、不注册 walt governor：预期第 1、2 项过，第 3 项只�
     )
 
 
+def apply_walt_variant(manifest, variant):
+    """按当前 AK3 的 walt_init_mode 改写 FLASH.md 的 WALT 首启预期。"""
+    if variant != "init-only":
+        return manifest
+    manifest = manifest.replace(
+        "不再有独立 KO |",
+        "不再有独立 KO；**本包是 WALT init-only 对照包，不接管调度** |", 1)
+    manifest = manifest.replace(
+        "full 包三条都在，且 `init_only=0`",
+        "**本包是 init-only 对照包**：只有 `walt: init registered` 与 "
+        "`walt: early init done`（`init_only=1`），**没有** "
+        "`walt: scheduler takeover done`")
+    manifest = manifest.replace(
+        "WALT 已接管调度",
+        "调度是否被接管（本包预期**不**接管）")
+    manifest = manifest.replace(
+        "`/proc/sys/walt` 在、窗口 20000000、available governors 里有 `walt`",
+        "`/proc/sys/walt` 在、窗口 20000000，但 available governors 里**没有** `walt`")
+    return manifest
+
+
 def build(args):
     stock = pathlib.Path(args.stock_dtbo)
     ak3 = pathlib.Path(args.ak3)
@@ -532,7 +555,7 @@ def build(args):
         "dtbo": dtbo_info,
         "stock": {"path": str(stock), "sha256": sha256(stock)},
     }
-    manifest = render_manifest(ctx)
+    manifest = apply_walt_variant(render_manifest(ctx), ak3_info["walt_init_mode"])
     (out / "FLASH.md").write_text(manifest, encoding="utf-8")
 
     lines = [
