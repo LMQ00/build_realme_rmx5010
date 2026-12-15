@@ -91,6 +91,12 @@ grep -q '^config MEMCOMP$' mm/Kconfig || fail "mm/Kconfig 未包含 CONFIG_MEMCO
 grep -q 'depends on MMU && 64BIT && CRYPTO && SWAP && ZRAM=n && !ZSWAP' mm/Kconfig || \
 	fail "CONFIG_MEMCOMP 依赖约束缺失"
 grep -q '__setup("memcomp.compressor="' mm/memcomp.c || fail "缺少 memcomp.compressor 启动参数"
+# 6.6 在 setup_swap_map_and_extents() 里才定 p->max；bitmap 必须在那之后分配，
+# 否则按 p->max=0 分配到 0 大小对象，之后 set_bit/clear_bit 会写越界。
+setup_line=$(grep -n 'nr_extents = setup_swap_map_and_extents(p, swap_header, swap_map,' mm/swapfile.c | head -1 | cut -d: -f1)
+alloc_line=$(grep -n 'error = swap_memcomp_transport_alloc(p);' mm/swapfile.c | head -1 | cut -d: -f1)
+[ -n "$setup_line" ] && [ -n "$alloc_line" ] && [ "$alloc_line" -gt "$setup_line" ] || \
+	fail "swap_memcomp_transport_alloc 必须在 setup_swap_map_and_extents 之后（p->max 已确定）"
 grep -q 'mm_kobj, &memcomp_attr_group' mm/memcomp.c || fail "缺少 /sys/kernel/mm/memcomp sysfs 注册"
 grep -qx 'CONFIG_MEMCOMP=y' "$DEFCONFIG" || fail "gki_defconfig 缺少 CONFIG_MEMCOMP=y"
 grep -qx 'CONFIG_SWAP=y' "$DEFCONFIG" || fail "gki_defconfig 缺少 CONFIG_SWAP=y"

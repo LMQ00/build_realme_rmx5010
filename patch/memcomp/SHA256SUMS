@@ -1,4 +1,4 @@
-0097aef4a7260e7f7aea2a347e05a6d7bd01d787c1b910b3a86aabccb43813c0  memcomp_6.6.patch
+1b8db83ee75f67aace8b91ec80a051a4737ed618f18965e0cac5b770b84bd64a  memcomp_6.6.patch
 1365a547861a36f57f80989b72bd9bff1969df3ed74f73b6eedba1d14bcd90f6  src/Documentation/ABI/testing/sysfs-kernel-mm-memcomp
 d0519e71721dd332c92fd962b847c0076679e838b280c741542718019c409484  src/Documentation/admin-guide/mm/memcomp.rst
 c8b0f8b2ab82004a721245590902abb4beb58dabb0ac9cabb19158de6accbec6  src/Documentation/mm/memcomp.rst

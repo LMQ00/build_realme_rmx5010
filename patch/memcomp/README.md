@@ -72,6 +72,11 @@ ANDROID 补丁）。本目录保存回移到 RMX5010 6.6.118
   非 static（测试用）。
 - `mm/memcomp_rmap.h`：`set_tlb_ubc_flush_pending()` 按 6.6 的
   `(mm, pteval, start, end)` 参数传入每个 PTE。
+- `mm/swapfile.c`：6.6 的 `p->max` 在 `setup_swap_map_and_extents()` 内才赋值
+  （6.12 更早）；`swap_memcomp_transport_alloc()` 必须移到该调用成功之后、
+  `enable_swap_info()` 发布设备之前。否则按 `p->max=0` 分配到 0 大小对象，
+  之后 `swap_range_free()`/写回按 offset 位操作会写越界，内存压力下崩死。
+  `apply_memcomp.sh` 已加源码顺序自检。
 - KUnit 测试回移：`kunit_vm_mmap()` 回移到 `lib/kunit/user_alloc.c`；
   `shmem_get_folio()` 改 4 参、`reclaim_pages()` 改 2 参、`swap_cache_index()`
   改 `swp_offset()`、删除 6.12 才有的 `memcontrol-v1.h` include。

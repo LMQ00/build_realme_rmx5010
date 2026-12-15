@@ -1634,7 +1634,7 @@ index d12dedc52..9297d821c 100644
  	if (non_swap_entry(swp))
  		return ERR_PTR(-ENOENT);
 diff --git a/mm/swapfile.c b/mm/swapfile.c
-index 5a8c7cd45..2a5e8ec23 100644
+index 5a8c7cd45..c7ff39375 100644
 --- a/mm/swapfile.c
 +++ b/mm/swapfile.c
 @@ -42,6 +42,7 @@
@@ -1724,21 +1724,25 @@ index 5a8c7cd45..2a5e8ec23 100644
  	kvfree(cluster_info);
  	/* Destroy swap account information */
  	swap_cgroup_swapoff(p->type);
-@@ -3491,6 +3529,13 @@ SYSCALL_DEFINE2(swapon, const char __user *, specialfile, int, swap_flags)
+@@ -3555,6 +3593,17 @@ SYSCALL_DEFINE2(swapon, const char __user *, specialfile, int, swap_flags)
  		goto bad_swap_unlock_inode;
  	}
  
 +#ifdef CONFIG_MEMCOMP
-+	/* si->max is final; allocate before enable_swap_info publishes the device. */
++	/*
++	 * 6.6 assigns p->max inside setup_swap_map_and_extents(); allocate the
++	 * transport bitmap only after that and before enable_swap_info() publishes
++	 * the device.  The bitmap is indexed by swap offset.
++	 */
 +	error = swap_memcomp_transport_alloc(p);
 +	if (error)
 +		goto bad_swap_unlock_inode;
 +#endif
 +
- 	if (p->bdev && bdev_stable_writes(p->bdev))
- 		p->flags |= SWP_STABLE_WRITES;
- 
-@@ -3659,6 +3704,10 @@ SYSCALL_DEFINE2(swapon, const char __user *, specialfile, int, swap_flags)
+ 	if ((swap_flags & SWAP_FLAG_DISCARD) &&
+ 	    p->bdev && bdev_max_discard_sectors(p->bdev)) {
+ 		/*
+@@ -3659,6 +3708,10 @@ SYSCALL_DEFINE2(swapon, const char __user *, specialfile, int, swap_flags)
  	inode = NULL;
  	destroy_swap_extents(p);
  	swap_cgroup_swapoff(p->type);
@@ -1749,6 +1753,7 @@ index 5a8c7cd45..2a5e8ec23 100644
  	spin_lock(&swap_lock);
  	p->swap_file = NULL;
  	p->flags = 0;
+
 diff --git a/mm/userfaultfd.c b/mm/userfaultfd.c
 index 222b9b452..ed91319aa 100644
 --- a/mm/userfaultfd.c
