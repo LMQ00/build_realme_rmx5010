@@ -27,8 +27,8 @@ ZIP_NAME = "hmbird_feeder_ksu-6.6.118.zip"
 
 MODULE_PROP = """id=hmbird_feeder
 name=风驰 hmbird 场景投喂（验证工具）
-version=0.3-r0
-versionCode=3
+version=0.3-r1
+versionCode=4
 author=LMQ00
 description=手动给 17.0 manager 先起 type=9 场景心跳再发 HMBIRD_II_ENTER（type=1）；不自动运行，安装后手动执行 feeder.sh attach/exit。配合 D+ 验收包使用。
 """

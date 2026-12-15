@@ -1140,7 +1140,18 @@ jobs:
           if not m or "scx_kick_cpu_if_idle(cpu)" not in m.group(1):
               print("::error::hb_bpf_kick_cpu_if_idle() 没有调用 scx_kick_cpu_if_idle(cpu)（idle kick 退回空实现？）")
               sys.exit(1)
-          print("scx idle kick 闸门：scx_kick_cpu_if_idle -> SCX_KICK_IDLE 在位")
+          # 6.6 core 的 balance 范围漏 ext：prev 为 idle 时 put_prev_task_balance()
+          # 循环为空，balance_scx()->ops.dispatch() 不执行；且 scx_switched_all()
+          # 后不跳过 fair 时 balance_fair() 返回 1 会截断 balance_scx()。普通
+          # SCHED_OTHER 任务因此卡在 per-cluster DSQ。
+          core = open("kernel/sched/core.c", encoding="utf-8").read()
+          m = re.search(r"static void put_prev_task_balance\(.*?\n\}", core, re.S)
+          if (not m or "prev->sched_class > &ext_sched_class" not in m.group(0)
+                  or "&ext_sched_class : prev->sched_class" not in m.group(0)
+                  or "class == &fair_sched_class && scx_switched_all()" not in m.group(0)):
+              print("::error::put_prev_task_balance() 缺少 ext 类起点钳位或 scx_switched_all 跳过 fair（idle 唤醒/RT 退出后不会 balance_scx）")
+              sys.exit(1)
+          print("scx idle kick 闸门与 ext balance 范围闸门在位")
           PY
           # 让 stock vendor_boot 的首阶段 KO 能过 check_version()；缺了这两项，
           # ufs/iommu/clk/pinctrl 会被 module_layout 拒绝，/data 挂不上。

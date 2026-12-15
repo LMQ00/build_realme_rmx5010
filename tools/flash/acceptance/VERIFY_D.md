@@ -171,23 +171,24 @@ manager 自动 detach，`attach` 会明确 `[FAIL]` 并返回非 0，不会把 5
 | E6 | 没崩 | `boot_id`/`uptime` 不重置；dmesg 无 `BUG:`/`panic` | 连续 60 s 成立 |
 | E7 | 回滚路径没崩 | `dmesg \| grep -i "list_add double add"`；`boot_id`/`uptime` | 空；不重置 |
 | E8 | 客户端场景心跳续期 | `sh .../feeder.sh status` 的“客户端心跳”块 | `count_ok` 持续增长、`last_ok` ≤2 s、`last_status=status=0`；超过 5 s 仍 `attach_ret=1`、`scx_enabled=1`、`governor=hmbird`、`bpf_status` 未回 `4 (detach)` |
-| E9 | attach 窗口内普通任务可调度（idle-kick 修复） | 窗口内并发跑普通 shell `while true; do date; sleep 0.5; done`、`logcat -b all -d`、`cat /proc/oplus_hmbird/manager_hb_stat`、`dmesg \| grep TIMEOUT` | 普通 shell 约每 0.5 s 输出、logcat 每秒持续有条目（无整段空档）；`manager_hb_stat` 的 `feed_count` 递增；attach 后 2.5 s 内 dmesg 无新增 `heartbeat - oplusHmbirdBpfManager TIMEOUT`；`attach 60` 全程不自动 detach（不再约 5.01 s detach） |
+| E9 | attach 窗口内普通任务可调度（6.6 ext balance 范围 + idle-kick 修复） | 窗口内并发跑普通 shell `while true; do date; sleep 0.5; done`、`logcat -b all -d`、`cat /proc/oplus_hmbird/manager_hb_stat`、`dmesg \| grep TIMEOUT` | 普通 shell 约每 0.5 s 输出、logcat 每秒持续有条目（无整段空档）；`manager_hb_stat` 的 `feed_count` 递增；attach 后 2.5 s 内 dmesg 无新增 `heartbeat - oplusHmbirdBpfManager TIMEOUT`；`attach 60` 全程不自动 detach（不再约 5.01 s detach） |
 
 > 注意：E1/E2 是“BPF 调度器 attach 成功”的硬判据；E3 是“manager 把 governor
 > 切过去”的硬判据；E8 是“5 s 场景看门狗被续上”的硬判据；E9 是“scx 窗口内
-> 普通 `SCHED_OTHER` 任务能被 idle kick 派发、不再饿死”的硬判据（本包内核
-> idle-kick 修复的核心回归点）。全部成立才进入阶段 F。
+> 普通 `SCHED_OTHER` 任务能被 `balance_scx()` 派发、不再饿死”的硬判据（本包
+> 内核 balance 范围修复 + idle-kick 修复的核心回归点）。全部成立才进入阶段 F。
 
 > **如果仍在约 5 s 自动 detach，先分清两条心跳**（不要直接当内核问题）；
 > 在旧 D+ 内核上，实测根因是 `scx_enabled=1` 窗口内普通任务被饿死，只有
-> manager 的 `SCHED_FIFO 89` 线程能跑完 5 s 看门狗；本包内核已补 idle kick，
-> 若仍复现，先核对设备刷的 AK3 与 feeder 哈希/版本（见 `ARCHIVE.md`）。
+> manager 的 `SCHED_FIFO 89` 线程能跑完 5 s 看门狗；本包内核已补 6.6 ext
+> balance 范围与 idle-kick，若仍复现，先核对设备刷的 AK3 与 feeder 哈希/版本
+> （见 `ARCHIVE.md`）。
 >
 > | 看哪里 | 含义 | 怎么判读 |
 > |---|---|---|
 > | `feeder.sh status` 的 `客户端心跳`：`count_ok` / `last_ok` / `last_status` | feeder→manager 的 `type=9 HMBIRD_SCENE_HEARTBEAT` | `count_ok` 不增长、`last_ok` 变旧或 `last_status` 非 0（常见 `status=-8 svc=-10` = manager 认为 hmbird 已退出：`scx_enabled!=1` 或 `policy0/hmbird` 不在）→ 5 s 看门狗未续上，manager 5 s 后自动 detach；先看 E1–E3 和后台心跳进程 |
 > | `manager_info` 的 attach/detach 时间差 | manager 用户态场景生命周期 | 恰 5.01 s 的 attach→detach、dmesg 无 BUG/panic → 场景看门狗；若同时 E9 不通过（logcat 空档、`feed_count=0`、2.5 s TIMEOUT），是旧内核 `SCHED_OTHER` 饥饿，不是用户态协议 |
-> | `/proc/oplus_hmbird/manager_hb_stat` 的 `feed_count` / `timeout_count` / `timeout_sec` | 内核心跳 `manager_hb`（manager 的 `HeartbeatFeeder` 线程喂 `/proc/oplus_hmbird/manager_hb_feed`，kernel 2.5 s 超时） | 若为 0/0 且无 dmesg `[hmbird_dfx]: heartbeat - ... TIMEOUT`，内核心跳正常；若 `feed_count=0`、`timeout_count` 增长、dmesg 2.5 s 左右 `TIMEOUT`，是另一条线（manager 线程没喂内核）；在 `scx_enabled=1` 窗口内同时出现普通任务停跑则是 idle-kick 缺失，换本包 AK3 |
+> | `/proc/oplus_hmbird/manager_hb_stat` 的 `feed_count` / `timeout_count` / `timeout_sec` | 内核心跳 `manager_hb`（manager 的 `HeartbeatFeeder` 线程喂 `/proc/oplus_hmbird/manager_hb_feed`，kernel 2.5 s 超时） | 若为 0/0 且无 dmesg `[hmbird_dfx]: heartbeat - ... TIMEOUT`，内核心跳正常；若 `feed_count=0`、`timeout_count` 增长、dmesg 2.5 s 左右 `TIMEOUT`，是另一条线（manager 线程没喂内核）；在 `scx_enabled=1` 窗口内同时出现普通任务停跑则是 ext balance/idle-kick 派发路径缺失，换本包 AK3 |
 > | dmesg `[hmbird_dfx]: heartbeat - ... TIMEOUT` | 内核心跳超时通知 gpa 退出 | 与客户端 `count_ok` 无关；不要拿它替代 E8；本包修复后窗口内 `feed_count` 应递增且不再新增 TIMEOUT |
 
 ## 7. 阶段 F：确认 hmbird 真的接管调频
@@ -274,9 +275,9 @@ adb pull /sdcard/Download/hmbird-verify-<时间> ./hmbird-verify
 | `attach_ret=1` 但 `scx_enabled=0` | hmbird_II BPF init / struct_ops 没启用 | 看 dmesg/logcat 的 `sched_ext`、`hmbird_II`、`scx_enabled` 错误 |
 | `scx_enabled=1` 但 governor 不是 hmbird | setGovernor 权限/SELinux/无有效 policy | `logcat -b all -d \| grep -E "HmbirdBpf Gov\|Permission denied"`；确认模块 sepolicy.rule 与 run.sh 权限已装 |
 | governor=hmbird 但频率恒低 | BPF 没把 perf 请求送到 hmbird governor | 查 attach/scene load、`hb_bpf_cpuperf_set` 路径；不要手改 governor |
-| attach 后约 5 s 自动 detach，`status` 的 `count_ok` 不涨 / `last_status=status=-8 svc=-10` | 客户端场景心跳（type=9）没续上 manager 的 5 s 看门狗：`isHmbirdActive` 判 false（`policy0/hmbird` 或 `scx_enabled=1` 不成立）、后台 HmHeartbeat 没起，或旧内核在 `scx_enabled=1` 窗口内饿死普通任务（含 HmHeartbeat） | 看 attach 的 6 s 观察窗输出、`status` 的客户端心跳与 `kernel_hb`、`heartbeat.log`；先解决 E1–E3；若同时 E9 不通过（logcat 空档/普通 shell 卡住/2.5 s TIMEOUT），确认刷的是本包带 idle-kick 的 AK3 与先起心跳的 0.3-r0 feeder；不要误判成内核回滚 |
+| attach 后约 5 s 自动 detach，`status` 的 `count_ok` 不涨 / `last_status=status=-8 svc=-10` | 客户端场景心跳（type=9）没续上 manager 的 5 s 看门狗：`isHmbirdActive` 判 false（`policy0/hmbird` 或 `scx_enabled=1` 不成立）、后台 HmHeartbeat 没起，或旧内核在 `scx_enabled=1` 窗口内饿死普通任务（含 HmHeartbeat） | 看 attach 的 6 s 观察窗输出、`status` 的客户端心跳与 `kernel_hb`、`heartbeat.log`；先解决 E1–E3；若同时 E9 不通过（logcat 空档/普通 shell 卡住/2.5 s TIMEOUT），确认刷的是本包带 ext balance/idle-kick 修复的 AK3 与先起心跳的 0.3-r1 feeder；不要误判成内核回滚 |
 | attach 后约 5 s 自动 detach，但 `count_ok` 持续增长、`last_ok` ≤2 s | 心跳已送到，manager 仍退出场景 | 看 `manager_info` attach/detach 时间与 `getprop persist.sys.oplus.hmbird.bpf.scene.attached`，确认没有别的 binder 发 type=2/10 或场景切换；`collect` 后用 dmesg/manager_info 定位，不要误判成内核回滚 |
-| 约 2.5 s 出现 `[hmbird_dfx]: heartbeat - ... TIMEOUT` 且 `manager_hb_stat` 的 `feed_count=0`、`timeout_count` 增长 | 内核心跳 `manager_hb` 超时（manager 的 `HeartbeatFeeder` 线程没喂 `/proc/oplus_hmbird/manager_hb_feed`），通常是 `scx_enabled=1` 窗口内普通任务被饿死（idle-kick 缺失） | 与客户端 5 s 场景心跳是两条线；先确认 AK3 是 CI run `{{CI_RUN}}`（commit `{{CI_COMMIT}}`）并核对 E9；不是本包内核时换刷本包 AK3，不要拿它替代 `count_ok` 判读 |
+| 约 2.5 s 出现 `[hmbird_dfx]: heartbeat - ... TIMEOUT` 且 `manager_hb_stat` 的 `feed_count=0`、`timeout_count` 增长 | 内核心跳 `manager_hb` 超时（manager 的 `HeartbeatFeeder` 线程没喂 `/proc/oplus_hmbird/manager_hb_feed`），通常是 `scx_enabled=1` 窗口内普通任务被饿死（ext balance/idle-kick 派发路径缺失） | 与客户端 5 s 场景心跳是两条线；先确认 AK3 是 CI run `{{CI_RUN}}`（commit `{{CI_COMMIT}}`）并核对 E9；不是本包内核时换刷本包 AK3，不要拿它替代 `count_ok` 判读 |
 | `exit` 报“exit 前场景已不在 attach” | 心跳租约到期或 5 s 看门狗已经自动 detach，不是 exit 触发 | 这次不能算干净 exit；重新 `attach 60/600` 并在租约内 `exit`，或调整租约时长 |
 | attach 后 panic/重启（`list_add double add`） | sched_ext 回滚 × fair `cfs_tasks` | 本包已修 fair 的厂商 next-task 替换与 MRU `list_move`；仍出现就取 `SYSTEM_LAST_KMSG` 的 `new/prev/next` 和 `enqueue_task_fair+offset`，对照仓库 `patch/sched_ext/ROLLBACK_DOUBLE_ADD.md` 第 6 节；不要连续重试 |
 | 相机 burst 没 attach | 相机 HAL 没上报 scene 90 | 看 `persist.sys.oplus.hmbird.bpf.scene.attached`、manager log；这是相机侧映射，不是本包失败 |

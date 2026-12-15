@@ -264,8 +264,9 @@ stock 一致），v2 插件用它判断调度器是否已启用；`qos_min_boost
 `sched_hook_excuting` 的 per-CPU 标志模块内无读者，意味着 v2 的相机软最低频
 与 LPM 频率联动仍未完整生效；`topapp_boost`/`lpm_disallow_window`/`prefer_*`/
 `taskset_affinity`/`boost_uclamp` 与 `hmbird_feature_ctl_params` 已补（见 5.11），
-`kick_cpu_if_idle` 已改为 `SCX_KICK_IDLE`（此前空实现导致 scx 窗口内普通任务
-不派发，见 [SCX_DISPATCH_STARVE.md](SCX_DISPATCH_STARVE.md)）。验收只能写
+`kick_cpu_if_idle` 已改为 `SCX_KICK_IDLE`；scx 窗口内普通任务不派发的真正
+根因是 6.6 core balance 范围漏掉 ext（见 [SCX_DISPATCH_STARVE.md](SCX_DISPATCH_STARVE.md)），
+现已由 `put_prev_task_balance()` 的 ext 起点钳位与 balance 循环跳过 fair 修复。验收只能写
 “v2 调度器已加载/SCENE 已进/调频链路通”，不能写“v2 已完整生效”。
 
 ### 5.2 为什么 hmbird_II 改成编进 vmlinux
@@ -759,8 +760,8 @@ task*、hb_sched_switch 是 bool+4 参），说明该检查不是只查名字。
   handler）未搬，taskset_affinity 只走 mask_type 2；`hb_bpf_disallow_run_rq`
   的 bit3 标记无内核消费方。
 - `boost_soft_min_freq`、`qos_min_boost_khz` 仍是降级项；`kick_cpu_if_idle` 已在
-  同树合入 idle-kick 修复（`scx_kick_cpu_if_idle` → `SCX_KICK_IDLE`，见
-  [SCX_DISPATCH_STARVE.md](SCX_DISPATCH_STARVE.md)），不再是空实现。
+  同树合入 idle-kick 修复（`scx_kick_cpu_if_idle` → `SCX_KICK_IDLE`），普通任务
+  派发另有 6.6 core balance 范围修复（见 [SCX_DISPATCH_STARVE.md](SCX_DISPATCH_STARVE.md)）。
 - topapp_boost 默认表为空，必须由 HAL/gameopt 写入后才生效；LPM hook 返回
   10ms shallowest c-state 是参照 reserved 路径的保守值（stock KO 只给 bool，
   窗口剩余时间不外传）。

@@ -1,6 +1,6 @@
 --- a/kernel/sched/core.c
 +++ b/kernel/sched/core.c
-@@ -4969,7 +4969,7 @@
+@@ -4985,7 +4985,7 @@
  	int ret;
  #endif
  #ifdef CONFIG_SCHED_CLASS_EXT
@@ -9,7 +9,7 @@
  #endif
  
  	trace_android_rvh_sched_fork(p);
-@@ -5015,16 +5015,20 @@
+@@ -5031,16 +5031,20 @@
  	ret = hmbird_pre_fork(p);
  	if (ret)
  		goto out_cancel;
@@ -32,7 +32,7 @@
  	if (rt_prio(p->prio) && !scx_vendor_should_pick(p, p->prio)) {
  		p->sched_class = &rt_sched_class;
  	} else if (task_should_scx(p->policy) ||
-@@ -5032,21 +5036,16 @@
+@@ -5048,21 +5052,16 @@
  		p->sched_class = &ext_sched_class;
  	} else
  #endif
@@ -58,7 +58,7 @@
  	init_entity_runnable_average(&p->se);
  	trace_android_rvh_finish_prio_fork(p);
  
-@@ -6047,10 +6046,8 @@
+@@ -6067,10 +6066,8 @@
  #endif
  		rq->idle_balance = idle_cpu(cpu);
  		trigger_load_balance(rq);
@@ -69,9 +69,37 @@
  	trace_android_vh_scheduler_tick(rq);
  #ifdef CONFIG_HMBIRD_SCHED
  	scheduler_tick_handler(NULL, NULL);
+@@ -6378,9 +6375,27 @@
+ 	 */
+ #ifdef CONFIG_HMBIRD_SCHED
+ 	for_balance_class_range(class, prev->sched_class, &idle_sched_class) {
++#elif defined(CONFIG_SCHED_CLASS_EXT)
++	/*
++	 * CONFIG_HMBIRD_SCHED=n 时这里原本走 for_class_range()；prev 是 idle
++	 * 时起点就是 idle，循环为空，balance_scx() 不会被调用，BPF
++	 * ops.dispatch() 拉不到 per-cluster DSQ 里的普通任务（scx 开启窗口
++	 * 普通 SCHED_OTHER 整段不运行）。与 6.12 for_balance_class_range()
++	 * 一致：prev 低于 ext 时从 ext 开始做 balance。
++	 */
++	for_class_range(class,
++			prev->sched_class > &ext_sched_class ?
++				&ext_sched_class : prev->sched_class,
++			&idle_sched_class) {
+ #else
+ 	for_class_range(class, prev->sched_class, &idle_sched_class) {
+ #endif
++#if defined(CONFIG_SCHED_CLASS_EXT) && !defined(CONFIG_HMBIRD_SCHED)
++		/* scx_switched_all 后 fair 已无任务：跳过 fair，避免 balance_fair()
++		 * 见 rq->nr_running（含 ext 任务）返回 1 把 balance_scx() 截断。 */
++		if (class == &fair_sched_class && scx_switched_all())
++			continue;
++#endif
+ 		if (class->balance(rq, prev, rf))
+ 			break;
+ 	}
 --- a/kernel/sched/sched.h
 +++ b/kernel/sched/sched.h
-@@ -2470,6 +2470,29 @@ extern const struct sched_class idle_sched_class;
+@@ -2472,6 +2472,31 @@
  #define scx_switched_all()	false
  #endif /* !CONFIG_SCHED_CLASS_EXT */
  
@@ -82,6 +110,8 @@
 + * scheduler is enabled; its balance/pick callbacks dereference state that
 + * scx_ops_enable() has not allocated yet. Skip the ext class until
 + * scx_enabled(), matching the 6.12 next_active_class() behavior.
++ * （put_prev_task_balance() 里 scx_switched_all() 跳过 fair 与 ext 起点钳位
++ * 由 core.c 的 CONFIG_SCHED_CLASS_EXT 分支处理，不改 for_each_class 全局用法。）
 + */
 +static inline const struct sched_class *next_active_class(const struct sched_class *class)
 +{

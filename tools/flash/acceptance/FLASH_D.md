@@ -8,18 +8,24 @@ vmlinux，但**不导出同名符号、不注册 initcall**；厂商 `sched-walt
 **17.0 manager + libhmbirdm.so**；另带一个**手动**场景投喂工具（feeder）。
 
 本包的 D 内核在 D+ 回滚修复（`9a74842`，attach 后 detach 不再把 fair 的
-`cfs_tasks` 挂坏）基础上，整合 scx idle-kick 修复（`de86450`）与 hmbird_II 17.0
-sysctl 节点补件（`5a83247`，补齐到 29 个直接节点 + 1 个嵌套节点），最终整合
-内核由 CI run `{{CI_RUN}}`（commit `{{CI_COMMIT}}`）产出：
-`hb_bpf_kick_cpu_if_idle()` 不再是空实现，改为复用 sched_ext 的
-`SCX_KICK_IDLE`，解决 `scx_enabled=1` 窗口内普通 `SCHED_OTHER` 任务
-（adb shell、logcat、feeder 的 `HmHeartbeat`、manager 的 `HeartbeatFeeder`）
-得不到调度的问题；同时补上 `topapp_boost`、`lpm_disallow_window`、
-`prefer_pri`/`prefer_preempt2pri`/`prefer_cpu2pri`、`boost_uclamp`、
-`taskset_affinity` 与 `hmbird_feature_ctl_params/preempt_protect_threshold`
-及其 WALT LPM hook。AK3 仍是 D 变体，`hmbird_builtin.txt` 不变。feeder 同步改为
-**先启动 `HmHeartbeat`（type=9 心跳）再发 type=1**。判据见 `VERIFY.md`
-阶段 E（E1–E9）与 G（G1–G5）。
+`cfs_tasks` 挂坏）基础上，整合 scx 普通任务派发修复与 hmbird_II 17.0 sysctl
+节点补件（`5a83247`，补齐到 29 个直接节点 + 1 个嵌套节点），最终整合内核由
+CI run `{{CI_RUN}}`（commit `{{CI_COMMIT}}`）产出：真机复测确认
+`hb_bpf_kick_cpu_if_idle()` 只在 top-app boost 路径调用，真正根因是 6.6
+`put_prev_task_balance()` 在 prev 为 idle 时 balance 循环为空、且
+`scx_switched_all()` 后未跳过 fair，导致 `balance_scx()` 不被调用；修复为把
+低于 ext 的 prev 钳到 `&ext_sched_class` 起点并在 balance 循环跳过 fair
+（idle-kick 的 `SCX_KICK_IDLE` 实现保留），解决 `scx_enabled=1` 窗口内普通
+`SCHED_OTHER` 任务（adb shell、logcat、feeder 的 `HmHeartbeat`、manager 的
+`HeartbeatFeeder`）得不到调度的问题；同时补上 `topapp_boost`、
+`lpm_disallow_window`、`prefer_pri`/`prefer_preempt2pri`/`prefer_cpu2pri`、
+`boost_uclamp`、`taskset_affinity` 与
+`hmbird_feature_ctl_params/preempt_protect_threshold` 及其 WALT LPM hook。
+AK3 仍是 D 变体，`hmbird_builtin.txt` 不变。feeder 同步改为
+**先启动 `HmHeartbeat`（type=9 心跳）再发 type=1**，并修复
+`pid_is_heartbeat` 在进程退出瞬间读 `/proc/<pid>/cmdline` 用
+`tr | grep -q` 卡死 attach 的问题。判据见 `VERIFY.md` 阶段 E（E1–E9）与 G
+（G1–G5）。
 
 > **E（`_walt-no-exports-hollow`）不要刷。** E 在 D 的基础上把厂商
 > `sched-walt.ko` 的 init 清空；WALT 永不初始化，consumer 早期访问零状态，实测
@@ -35,7 +41,7 @@ sysctl 节点补件（`5a83247`，补齐到 29 个直接节点 + 1 个嵌套节�
 |---|---|---|
 | 内核 AK3 | 只有回滚 `list_add double add` 修复 | 在 D+ 基础上整合 scx idle kick 与 17.0 sysctl 节点补件（最终整合内核 CI run `{{CI_RUN}}` / `{{CI_COMMIT}}`），修复 `scx_enabled=1` 窗口内普通 `SCHED_OTHER` 任务不运行，并补齐 17.0 调优节点 |
 | hmbird_II 节点 | 22 个直接节点 | 29 个直接节点 + 1 个嵌套节点 `hmbird_feature_ctl_params/preempt_protect_threshold`（新增 `topapp_boost`、`lpm_disallow_window`、`prefer_pri`、`prefer_preempt2pri`、`prefer_cpu2pri`、`boost_uclamp`、`taskset_affinity`） |
-| feeder | `0.2-r0`，先同步发 `type=1` 再启动心跳 | `0.3-r0`，先启动 `HmHeartbeat`（type=9）再发 `type=1`；`type=1` 失败会停掉已起的心跳 |
+| feeder | `0.2-r0`，先同步发 `type=1` 再启动心跳 | `0.3-r1`，先启动 `HmHeartbeat`（type=9）再发 `type=1`；`type=1` 失败会停掉已起的心跳；`pid_is_heartbeat` 修复进程退出瞬间读 cmdline 卡死 |
 | dtbo | `9364ec93…` | 不变（从原厂重新注入并断言同一 sha256） |
 | 17.0 userspace | `a3dcd69…` | 不变 |
 | lz4kds | `ba41f9f…` | 不变 |
@@ -145,8 +151,9 @@ adb push {{AK3}} /sdcard/Download/
 
 在 BakaSU/KernelSU 管理器里“安装 → 从本地安装”选它，重启。它只写
 boot/init_boot；hmbird_II 已编进内核，**不需要再装 hmbird_II 模块**。
-本包 AK3 自带 scx idle-kick 修复；从旧 D+ 包升级时必须重新安装本包 AK3 并重启，
-只换 feeder 无法解决旧内核在 scx 窗口内饿死普通任务的问题。
+本包 AK3 自带 scx 普通任务派发修复（balance 范围 + idle-kick）；从旧 D+ 包
+升级时必须重新安装本包 AK3 并重启，只换 feeder 无法解决旧内核在 scx 窗口内
+饿死普通任务的问题。
 
 重启后先只看第一屏：60–90 s 内应出现开机动画并进桌面，`adb devices` 能看到
 设备。**内核没起来就停在这里**，按第 5 节回退，不要装用户态模块。
@@ -262,7 +269,7 @@ adb shell 'su -c "sh /data/adb/modules/hmbird_feeder/feeder.sh attach 60"'
   `HMBIRD_II_ENTER (Type:1)`、`attach: 1, scene: 0`、
   `setGovernor: Complete`（tag 见 `HmbirdBpf`）。
 
-#### 4.4.1 本轮 idle-kick 修复专项判据（`scx_enabled=1` 窗口内并发看）
+#### 4.4.1 本轮 scx 普通任务派发/idle-kick 修复专项判据（`scx_enabled=1` 窗口内并发看）
 
 在 `attach 60` 的租约窗口内（`scx_enabled=1` 且 `governor=hmbird`），另开终端
 并发确认普通任务没有被饿死：

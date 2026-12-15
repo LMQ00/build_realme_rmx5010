@@ -110,9 +110,30 @@ pid_alive() {
 
 pid_is_heartbeat() {
 	# 防止状态文件里的旧 pid 被系统复用后误杀别的进程。
-	local p="${1:-}"
+	# 进程退出瞬间 /proc/<pid>/cmdline 的读法不能用 `tr | grep -q`：grep 命中
+	# 提前退出会关掉管道读端，dying proc 上 toybox tr 会卡在写端空转，attach
+	# 脚本随之挂死。这里先看 /proc/<pid>/stat 状态跳过僵尸/死亡进程，再把
+	# cmdline 用 tr 整段读进变量（不经 grep -q 管道，带 1s 超时兜底），
+	# 转换后匹配 HmHeartbeat。
+	local p="${1:-}" stat rest state cmdline
 	pid_alive "$p" || return 1
-	tr '\000' ' ' <"/proc/$p/cmdline" 2>/dev/null | grep -q 'HmHeartbeat'
+	if ! IFS= read -r stat <"/proc/$p/stat" 2>/dev/null || [ -z "$stat" ]; then
+		return 1
+	fi
+	rest=${stat##*) }
+	state=${rest%% *}
+	case "$state" in
+	''|Z|X|x) return 1 ;;
+	esac
+	if command -v timeout >/dev/null 2>&1; then
+		cmdline=$(timeout 1 tr '\000' ' ' <"/proc/$p/cmdline" 2>/dev/null)
+	else
+		cmdline=$(tr '\000' ' ' <"/proc/$p/cmdline" 2>/dev/null)
+	fi
+	case "$cmdline" in
+	*HmHeartbeat*) return 0 ;;
+	esac
+	return 1
 }
 
 hb_is_running() {

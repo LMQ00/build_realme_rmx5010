@@ -38,7 +38,7 @@ panic_capture=n
 | AK3 sha256 | `{{AK3_SHA256}}` |
 | CI run | [{{CI_RUN}}](https://github.com/LMQ00/build_realme_rmx5010/actions/runs/{{CI_RUN}}) |
 | 分支 / commit | `{{CI_BRANCH}}` / `{{CI_COMMIT}}` |
-| 自证步骤 | `🧪 Check sched_ext symbols`：变体 D/E 的 WALT 导出断言（默认 29 个同名 + GEAS 条件符号不在 `__ksymtab`、代码仍在 vmlinux）+ fair `cfs_tasks` 双插闸门（wrapper 判据 + done 的 `on_rq` 守卫）+ scx idle kick 闸门（`scx_kick_cpu_if_idle` 必须调 `scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE)`，`hb_bpf_kick_cpu_if_idle` 必须调它）+ 17.0 节点/符号断言（`hmbird_II_sysctl.c` 的 7 个新直接节点、`hmbird_feature_ctl_params` 嵌套目录、新 kfunc 符号与 LPM hook tracepoint/WALT 消费点） |
+| 自证步骤 | `🧪 Check sched_ext symbols`：变体 D/E 的 WALT 导出断言（默认 29 个同名 + GEAS 条件符号不在 `__ksymtab`、代码仍在 vmlinux）+ fair `cfs_tasks` 双插闸门（wrapper 判据 + done 的 `on_rq` 守卫）+ scx 普通任务派发闸门（`put_prev_task_balance()` 必须把低于 ext 的 prev 钳到 `&ext_sched_class` 起点并在 `scx_switched_all()` 时跳过 fair；idle kick 闸门要求 `scx_kick_cpu_if_idle` 调 `scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE)`、`hb_bpf_kick_cpu_if_idle` 必须调它）+ 17.0 节点/符号断言（`hmbird_II_sysctl.c` 的 7 个新直接节点、`hmbird_feature_ctl_params` 嵌套目录、新 kfunc 符号与 LPM hook tracepoint/WALT 消费点） |
 | 厂商 WALT | `walt_vendor_ko=stock`（D 专用断言；E 才会是 hollow） |
 
 该 run 的 artifact 解开后，`anykernel.sh`、`hmbird_builtin.txt`、
@@ -47,18 +47,24 @@ panic_capture=n
 artifact 目录的打包哈希，但内核负载相同。
 
 **本包内核来自最终整合 CI run `{{CI_RUN}}`（commit `{{CI_COMMIT}}`）**：在 D+
-回滚修复（`9a74842`）基础上，整合 scx idle-kick 修复（`de86450`）与 hmbird_II
-17.0 sysctl 节点补件（分支 `sl-hmbird-ii-17-nodes-f0fda4f0ff7e` / commit
-`5a83247`）：
+回滚修复（`9a74842`）基础上，继续整合 scx 普通任务派发修复（6.6
+`put_prev_task_balance()` balance 范围漏 ext，保留 idle-kick `de86450`）与
+hmbird_II 17.0 sysctl 节点补件（分支 `sl-hmbird-ii-17-nodes-f0fda4f0ff7e` /
+commit `5a83247`）：
 
 - 回滚修复：`kernel/sched/fair.c` 在 `scx_enabled()` 时跳过厂商 next-task
   替换钩子，fair 的 MRU `list_move` 只在 `se->on_rq` 时做，避免 attach 后
   detach 的 `list_add double add`；
-- idle-kick 修复：`hb_bpf_kick_cpu_if_idle()` 不再空实现，改为调用
-  `scx_kick_cpu_if_idle()` → `scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE)`，解决
-  `scx_enabled=1` 窗口内普通 `SCHED_OTHER` 任务卡在远端 per-CPU DSQ 不运行
-  （logcat/adb shell/feeder 心跳/manager `HeartbeatFeeder` 停跑，只有
-  `SCHED_FIFO 89` 线程触发 5 s 场景看门狗）的问题；
+- scx 普通任务派发修复：真机复测确认 `hb_bpf_kick_cpu_if_idle()` 只在
+  `hmbird_II_enqueue` 的 top-app boost 路径调用（`topapp_boost` 默认 0，普通
+  任务不经过它），真正根因是 6.6 `put_prev_task_balance()` 在 prev 为 idle 时
+  balance 循环为空、`balance_scx()` 不被调用，且 `scx_switched_all()` 后未跳过
+  fair 会被 `balance_fair()` 截断；修复为把低于 ext 的 prev 钳到
+  `&ext_sched_class` 起点并在 balance 循环跳过 fair，同时保留
+  `scx_kick_cpu_if_idle()` → `scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE)` 的
+  idle-kick 实现。解决 `scx_enabled=1` 窗口内普通 `SCHED_OTHER` 任务卡在
+  远端 per-cluster DSQ 不运行（logcat/adb shell/feeder 心跳/manager
+  `HeartbeatFeeder` 停跑，只有 `SCHED_FIFO 89` 线程触发 5 s 场景看门狗）；
 - 17.0 节点补件：`/proc/sys/hmbird_II` 从 22 个直接节点补到 29 个直接节点
   + 1 个嵌套节点 `hmbird_feature_ctl_params/preempt_protect_threshold`，含
   `topapp_boost`、`lpm_disallow_window`、`prefer_pri`/`prefer_preempt2pri`/
@@ -69,12 +75,13 @@ artifact 目录的打包哈希，但内核负载相同。
 两条源码分支在同一棵树上解决冲突后重新起 CI（本 run）：`hmbird_kfunc.c`
 保留 idle-kick 同时并入 17.0 kfunc/allow_mask/topapp/LPM 实现，
 `walt/sched_avg.c` 保留 D 的 `WALT_EXPORT_SYMBOL_GPL` 同时加入 LPM hook，
-工作流同时保留回滚、idle-kick、节点/LPM 三类静态闸门，`SHA256SUMS` 重新生成。
+工作流同时保留回滚、ext balance/idle-kick、节点/LPM 三类静态闸门，`SHA256SUMS` 重新生成。
 除这些改动外，内核仍是 D 基线（`walt_init_mode=no-exports`、厂商
 `sched-walt.ko` 原样 stock）；AK3 的 `hmbird_builtin.txt` 与上表逐项一致。
 根因、反汇编对位（回滚：`enqueue_task_fair+0x380` →
-`account_entity_enqueue()` fair.c:3688；idle kick：`hmbird_II_enqueue` 的
-`hb_bpf_kick_cpu_if_idle` 调用点；节点补件见 `RUNTIME.md` 5.11）与残留风险分别见
+`account_entity_enqueue()` fair.c:3688；普通任务派发：6.6 core balance 范围 +
+`hmbird_II_enqueue` 的 `hb_bpf_kick_cpu_if_idle` 调用点在 top-app boost 路径；
+节点补件见 `RUNTIME.md` 5.11）与残留风险分别见
 仓库 `patch/sched_ext/ROLLBACK_DOUBLE_ADD.md`、
 `patch/sched_ext/SCX_DISPATCH_STARVE.md`、`patch/sched_ext/RUNTIME.md`。
 本任务取该 run 的 AK3 artifact 重打外层 zip。
@@ -102,7 +109,7 @@ artifact 目录的打包哈希，但内核负载相同。
 | 内容 | `bin/oplusHmbirdBpfManager`（stub，插件路径已等长改为 `/data/adb/hm/libhmbirdm.so`）+ `lib/libhmbirdm.so` + initrc/post-fs-data/run.sh/sepolicy.rule |
 | 启动方式 | 模块 initrc 在 `sys.boot_completed=1` 启动；`post-fs-data.sh` 钉 `sys.oplus.hmbird.manager.enable=1` 与 `start.time.count=1` |
 | LZ4KDS（可选） | `{{LZ4}}`，sha256 `{{LZ4_SHA256}}`；只影响 zram，不是 hmbird 验收前提 |
-| feeder | `{{FEEDER}}`，sha256 `{{FEEDER_SHA256}}`；本仓库 `tools/hmbird/feeder/` 现场 javac+d8 编出的 dex（`HmClient` / `HmHeartbeat` / `HmOsense`）+ 场景 XML + 脚本；`0.3-r0`：`attach` **先**拉起后台 `type=9 HMBIRD_SCENE_HEARTBEAT` 心跳（`HmHeartbeat`）**再**发 `type=1`，续 manager 的 5 s 场景看门狗；**不注册开机脚本** |
+| feeder | `{{FEEDER}}`，sha256 `{{FEEDER_SHA256}}`；本仓库 `tools/hmbird/feeder/` 现场 javac+d8 编出的 dex（`HmClient` / `HmHeartbeat` / `HmOsense`）+ 场景 XML + 脚本；`0.3-r1`：`attach` **先**拉起后台 `type=9 HMBIRD_SCENE_HEARTBEAT` 心跳（`HmHeartbeat`）**再**发 `type=1`，续 manager 的 5 s 场景看门狗；`pid_is_heartbeat` 不再用 `tr | grep -q` 读 dying proc cmdline（先查 `/proc/<pid>/stat` 状态并给 cmdline 读取加超时）；**不注册开机脚本** |
 
 ### feeder 客户端场景心跳与 attach 顺序修复
 
@@ -155,8 +162,9 @@ detach；说明 5 s 来自**用户态 manager 的场景看门狗**，不是内�
 
 **与上一版 D+ 包的差异**：上一版 `rmx5010-hmbird-kit-d-scxrollback` 使用
 CI run `49268580764` / `9a74842` 的 AK3 和 `0.2-r0` feeder。本包换用最终整合
-CI run `{{CI_RUN}}` / `{{CI_COMMIT}}` 的 AK3（新增 idle-kick 修复与 17.0
-29+1 节点补件），并重打 `0.3-r0` feeder（先起 type=9 心跳再发 type=1）；
+CI run `{{CI_RUN}}` / `{{CI_COMMIT}}` 的 AK3（新增 ext balance 范围修复与 17.0
+29+1 节点补件），并重打 `0.3-r1` feeder（先起 type=9 心跳再发 type=1，且
+`pid_is_heartbeat` 不再用 `tr | grep -q` 读 dying proc cmdline）；
 dtbo（`9364ec93…`）、17.0 userspace（`a3dcd69…`）与 lz4kds（`ba41f9f…`）
 逐字节不变，重新自证哈希。本任务整合源码后重新起 CI 出最终内核，并取该 run
 的 AK3 artifact 重打外层 zip 与整包。

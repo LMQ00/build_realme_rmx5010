@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """feeder 客户端心跳协议与场景解析的离线约束测试。"""
 import pathlib
+import re
 import subprocess
 import tempfile
+import time
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -40,6 +42,35 @@ class HeartbeatProtocolTests(unittest.TestCase):
         self.assertIn("last_ok_epoch", hb)
         client = CLIENT.read_text(encoding="utf-8")
         self.assertIn('a[3].equals("-")', client)
+
+    def test_pid_is_heartbeat_avoids_dying_cmdline_pipe(self):
+        script = FEEDER.read_text(encoding="utf-8")
+        # 不能再对 /proc/<pid>/cmdline 用 `tr | grep -q`：grep 提前关闭管道会让
+        # 退出瞬间的 cmdline 读取卡死 attach 脚本。
+        self.assertNotIn("""tr '\\000' ' ' <"/proc/$p/cmdline" 2>/dev/null | grep -q 'HmHeartbeat'""", script)
+        m = re.search(
+            r"(pid_alive\(\) \{.*?\n\}\n)\n(pid_is_heartbeat\(\) \{.*?\n\}\n)",
+            script, re.S)
+        self.assertIsNotNone(m, "feeder.sh 里找不到 pid_alive/pid_is_heartbeat")
+        funcs = m.group(1) + "\n" + m.group(2)
+        # 活着的 HmHeartbeat cmdline 能识别。
+        live = subprocess.Popen(["bash", "-c", "exec -a HmHeartbeat sleep 30"])
+        try:
+            for _ in range(50):
+                try:
+                    if b"HmHeartbeat" in pathlib.Path(f"/proc/{live.pid}/cmdline").read_bytes():
+                        break
+                except OSError:
+                    pass
+                time.sleep(0.02)
+            rc = subprocess.call(["sh", "-c", funcs + '\npid_is_heartbeat "$1"', "sh", str(live.pid)])
+            self.assertEqual(rc, 0)
+        finally:
+            live.kill()
+            live.wait()
+        # 进程退出后返回 1，不再读 dying cmdline。
+        rc = subprocess.call(["sh", "-c", funcs + '\npid_is_heartbeat "$1"', "sh", str(live.pid)])
+        self.assertEqual(rc, 1)
 
     def test_feeder_script_uses_heartbeat_and_reports_rollback(self):
         script = FEEDER.read_text(encoding="utf-8")
@@ -91,7 +122,7 @@ class HeartbeatProtocolTests(unittest.TestCase):
             self.assertIn(needle, verify)
         self.assertIn("HMBIRD_SCENE_HEARTBEAT", archive)
         self.assertIn("idle-kick", archive)
-        self.assertIn("0.3-r0", archive)
+        self.assertIn("0.3-r1", archive)
 
 
 if __name__ == "__main__":
