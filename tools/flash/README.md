@@ -94,6 +94,32 @@ python3 tools/flash/build_accept_kit.py \
 `/proc/sys/walt/sched_ravg_window=20000000` 是错误判据（D 真机无此节点），
 新模板已改用 `sched_ravg_window_hmbird=0` / `sched_ravg_window_nr_ticks=4`。
 
+### D + memcomp 整包（`build_accept_kit.py --memcomp`）
+
+memcomp 与 zram/zswap 互斥，且当前需求明确**不包含 feeder/王者荣耀本地守护
+模块**；用 `--memcomp` 出包：
+
+```bash
+python3 tools/flash/build_accept_kit.py \
+  --memcomp \
+  --stock-dtbo /path/dtbo.img \
+  --ak3 /path/AK3_..._walt-no-exports_memcomp_BakaSU.zip \
+  --hmbird-userspace /path/hmbird_userspace_ksu-6.6.118-17.zip \
+  --ci-run <CI run id> --ci-branch <branch> --ci-commit <commit> \
+  --dtc /path/dtc \
+  --out out/rmx5010-hmbird-kit-d-memcomp
+```
+
+`--memcomp` 额外规则：
+- AK3 必须同时是 D（`hmbird_builtin.txt`：`walt_init_mode=no-exports`、
+  `walt_vendor_ko=stock` 等）且带 `memcomp_builtin.txt`（`CONFIG_MEMCOMP=y`、
+  `zstd`、`zram=n`、`zswap=n`）；
+- 禁止传 `--lz4-ksu` / `--feeder-module`，产物里不允许出现 lz4kds 或
+  hmbird_feeder；`--force` 会清空旧输出目录，避免残留旧模块；
+- 模板为 `FLASH_MEMCOMP.md` / `ARCHIVE_MEMCOMP.md` / `VERIFY_MEMCOMP.md`，
+  写明 memcomp 只读 sysfs、`memcomp.compressor=` 启动参数、无运行时开关、不带
+  feeder/自动 attach 以及刷写顺序/回退。
+
 ## 刷写顺序（完整说明见生成的 FLASH.md）
 
 1. 备份 boot / init_boot / dtbo / vendor_boot / vendor_dlkm。
