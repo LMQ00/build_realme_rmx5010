@@ -73,7 +73,40 @@ def inspect_ak3(path):
         die("%s 里没有 AK3 后端（tools/ak3-core.sh 或 tools/ak3-loader）" % path)
     if "do.devicecheck=0" not in script:
         print("warning: AK3 没关 devicecheck，刷入时可能被机型校验拦住", file=sys.stderr)
-    return {"path": str(path), "sha256": sha256(path), "bytes": path.stat().st_size}
+    # walt_init_mode：老包（walt2 及更早）没有这一行，按 full 处理；新包由 CI
+    # 按变体写入。未知取值直接拒绝，避免把错误的对照包标成可用版本。
+    walt_mode = "full"
+    m = re.search(r"^walt_init_mode=(.+)$", marker, re.M)
+    if m:
+        walt_mode = m.group(1).strip()
+    if walt_mode not in WALT_VARIANTS:
+        die("%s 的 walt_init_mode=%s 不是已知变体（%s）"
+            % (path, walt_mode, "、".join(WALT_VARIANTS)))
+    seg_disable = "none"
+    m = re.search(r"^walt_seg_disable=(.+)$", marker, re.M)
+    if m:
+        seg_disable = m.group(1).strip()
+    # 老包没有 walt_cycle_counter / walt_compile_only 行：用模式与段列表兜底。
+    cycle_skipped = (
+        walt_mode == "skip-cycle-wait"
+        or "walt_cycle_counter=skipped" in marker
+        or "cycle-counter" in seg_disable.split(",")
+    )
+    compile_only = (
+        walt_mode in ("compile-only", "no-exports", "no-exports-hollow")
+        or "walt_compile_only=y" in marker
+    )
+    no_exports = (walt_mode in ("no-exports", "no-exports-hollow")
+                  or "walt_no_exports=y" in marker)
+    vendor_ko = "stock" if "walt_vendor_ko=stock" in marker else "hollow"
+    crc_align = walt_mode == "crc-align" or "walt_crc_align=y" in marker
+    panic_capture = "panic_capture=y" in marker
+    return {"path": str(path), "sha256": sha256(path), "bytes": path.stat().st_size,
+            "walt_init_mode": walt_mode, "walt_seg_disable": seg_disable,
+            "cycle_counter_skipped": cycle_skipped,
+            "compile_only": compile_only, "no_exports": no_exports,
+            "vendor_ko": vendor_ko, "crc_align": crc_align,
+            "panic_capture": panic_capture}
 
 
 def inspect_userspace_ksu(path):
@@ -441,12 +474,32 @@ adb shell su -c 'lsmod | grep sched_walt; ls /proc/sys/walt; cat /sys/devices/sy
   本地 XML 合并到 `/my_product/etc/extension/sys_hummingbird_scene_config.xml`。
   RUS 返回非空时本地文件会被忽略；改 model/SoC 骗云控未验证，不要当确定方案。
 
+### 4.1 WALT 首启判据（第一屏，刷完第 2 步先只看这一节）
+
+本版把 6.12 WALT 编进 vmlinux（`CONFIG_SCHED_WALT=y`），厂商 `sched-walt.ko`
+只做空心化。**先确认能过第一屏，再谈 hmbird 是否生效**；刷后 60–90 s 内：
+
+| # | 判据 | 命令（只读） | 期望 |
+|---|---|---|---|
+| 1 | 第一屏是否过 | 看屏幕 / `adb devices -l` | 60–90 s 内出现设备；屏幕不再停在一屏 |
+| 2 | UFS/LPM 加载（空心化没断依赖链） | `adb shell su -c 'grep -E "^(ufs_qcom|qcom_lpm) " /proc/modules'` | 两行都在 |
+| 3 | WALT 早期初始化走到哪一步 | `adb shell su -c 'dmesg | grep -E "walt: (init registered|early init done|scheduler takeover done)"'` | full 包三条都在，且 `init_only=0` |
+| 4 | WALT 已接管调度 | `adb shell su -c 'ls /proc/sys/walt; cat /proc/sys/walt/sched_ravg_window; cat /sys/devices/system/cpu/cpufreq/policy0/scaling_available_governors'` | `/proc/sys/walt` 在、窗口 20000000、available governors 里有 `walt` |
+
+60–90 s 没有 adb、屏幕 2 min 无变化、第 2 项缺一行，按第 3 节回退，不要再等。
+**最短回退是恢复 boot 分区**（已验证两次）：`fastboot flash boot
+<备份>.img`，dtbo / vendor_boot 不用动。
+
+<!-- WALT_VARIANT_CRITERIA -->
+
 ## 5. 已知边界
 
 - 内置 hmbird_II 用 late_initcall；如果开机早期 dmesg 出现
   `hmbird: sched_ext[init] ... failed`，先查 dtbo `config_type` 与 sched_ext 符号。
-- `hb_bpf_boost_soft_min_freq`、`hb_bpf_kick_cpu_if_idle` 仍是安全空实现，
-  topapp boost 表恒空；v2 的相机软最低频/top-app boost/LPM/idle kick 不会生效。
+- `hb_bpf_boost_soft_min_freq` 仍是安全空实现，topapp boost 表恒空；v2 的
+  相机软最低频/top-app boost/LPM 不会生效。`hb_bpf_kick_cpu_if_idle` 已改为
+  复用 sched_ext 的 `SCX_KICK_IDLE`（irq_work 延迟取目标 rq 锁），用于唤醒
+  目标 idle CPU 进入 `balance_scx()->dispatch()`，不再是空实现。
 - 原厂 vendor_boot 的 KO 靠 `CONFIG_MODULE_FORCE_LOAD` 以 taint 方式加载，
   不是 ABI 兼容；保留 boot/dtbo 回退方案。
 """ % (
@@ -465,6 +518,321 @@ adb shell su -c 'lsmod | grep sched_walt; ls /proc/sys/walt; cat /sys/devices/sy
         ak3_name,
         userspace_step,
     )
+
+
+def apply_walt_variant(manifest, info):
+    """按 AK3 的 walt_init_mode 改写 FLASH.md 的 WALT 首启预期与判据。"""
+    mode = info["walt_init_mode"]
+    text = WALT_VARIANT_TEXT[mode]
+    summary = WALT_VARIANT_SUMMARY.get(mode)
+    if summary:
+        manifest = manifest.replace(
+            "不再有独立 KO |", "不再有独立 KO；%s |" % summary, 1)
+    manifest = manifest.replace(
+        "full 包三条都在，且 `init_only=0`", text["row3"], 1)
+    manifest = manifest.replace(
+        "WALT 已接管调度", text["row4_label"], 1)
+    manifest = manifest.replace(
+        "`/proc/sys/walt` 在、窗口 20000000、available governors 里有 `walt`",
+        text["row4"], 1)
+    manifest = manifest.replace(DEFAULT_ROW2, text.get("row2", DEFAULT_ROW2), 1)
+    intro = ("本版把 6.12 WALT 编进 vmlinux（`CONFIG_SCHED_WALT=y`），厂商 `sched-walt.ko`\n"
+             "只做空心化。")
+    if mode == "no-exports":
+        manifest = manifest.replace(
+            intro,
+            "本版把 6.12 WALT 编进 vmlinux，但**不导出**它的符号、也**不初始化**\n"
+            "（`CONFIG_WALT_NO_EXPORTS=y` + `CONFIG_WALT_COMPILE_ONLY=y`）；厂商\n"
+            "`sched-walt.ko` **保持 stock、不空心化**。", 1)
+    elif mode == "no-exports-hollow":
+        manifest = manifest.replace(
+            intro,
+            "本版把 6.12 WALT 编进 vmlinux，但**不导出**它的符号、也**不初始化**；\n"
+            "厂商 `sched-walt.ko` 仍**空心化**（insmod 成功、跳过 init、摘掉导出）。", 1)
+    elif mode == "crc-align":
+        manifest = manifest.replace(
+            intro,
+            "本版把 6.12 WALT 编进 vmlinux 并接管调度，导出保留；链接后把 29 个\n"
+            "同名导出的 CRC 对齐厂商 `sched-walt.ko`，厂商 KO 仍空心化。", 1)
+    criteria = text["criteria"]
+    seg_off = info.get("walt_seg_disable", "none")
+    if mode == "segmented" and seg_off and seg_off != "none":
+        criteria += ("\n本包 `walt_seg_disable=%s`：被关掉的段不执行，第 3 项应看到\n"
+                     "`walt: segment skipped: ...`；关 `sysctl-debugfs` 时 "
+                     "`/proc/sys/walt` 不存在。\n" % seg_off)
+    manifest = manifest.replace("<!-- WALT_VARIANT_CRITERIA -->", criteria, 1)
+    # “WALT 已换成内核内实现”与“空载 governor”两段按 full 写：不注册 governor
+    # 的变体照原文检查会把正确的对照包判成“不是本版”。
+    original_impl = (
+        "`/proc/sys/walt` 存在；\n"
+        "  `scaling_available_governors` 仍含 `walt`。若 `Used by` 非 0 或没有那条\n"
+        "  日志，说明 AK3 不是本版（或 `CONFIG_SCHED_WALT` 没生效），不要继续 attach。")
+    original_bullet = (
+        "- **WALT 已换成内核内实现**：`lsmod` 里 `sched_walt` 的 `Used by` 必须是\n"
+        "  **0**（vendor_boot 的 `modules.dep` 把 `ufs_qcom` 等硬挂在它上面，所以本版\n"
+        "  让 insmod 成功、只跳过 init 并摘掉导出）；`dmesg` 有\n"
+        "  `sched_walt: vendor copy loaded without init`；`/proc/sys/walt` 存在；\n"
+        "  `scaling_available_governors` 仍含 `walt`。若 `Used by` 非 0 或没有那条\n"
+        "  日志，说明 AK3 不是本版（或 `CONFIG_SCHED_WALT` 没生效），不要继续 attach。")
+    if mode == "init-only":
+        manifest = manifest.replace(
+            original_impl,
+            "`/proc/sys/walt` 存在（早期初始化已跑），但\n"
+            "  `scaling_available_governors` 里**没有** `walt`（本包不注册 walt governor）。\n"
+            "  若 `Used by` 非 0 或没有那段日志，说明 AK3 不是本版（或\n"
+            "  `CONFIG_SCHED_WALT` 没生效），不要继续 attach。")
+    elif mode == "compile-only":
+        manifest = manifest.replace(
+            original_impl,
+            "`/proc/sys/walt` **不存在**、\n"
+            "  `scaling_available_governors` 里**没有** `walt`（本包不注册 initcall、\n"
+            "  不跑任何早期初始化，也不注册 governor）。若 `Used by` 非 0 或没有\n"
+            "  那条日志，说明 AK3 不是本版（或 `CONFIG_SCHED_WALT` 没生效），\n"
+            "  不要继续 attach。")
+    elif mode == "no-exports":
+        manifest = manifest.replace(
+            original_bullet,
+            "- **本包没有让 in-tree WALT 接管**：厂商 `sched-walt.ko` **原样运行**\n"
+            "  （本包不空心化），`lsmod` 里 `sched_walt` 的 `Used by` 应为非 0\n"
+            "  （consumer 绑厂商模块）；dmesg **没有**\n"
+            "  `vendor copy loaded without init`；`/proc/sys/walt` 存在；\n"
+            "  `scaling_available_governors` 仍含 `walt`。in-tree WALT 不导出、不初始化，\n"
+            "  `dmesg | grep 'walt:'` 里不应有 in-tree 的 `init registered` 日志。")
+    elif mode == "no-exports-hollow":
+        manifest = manifest.replace(
+            original_bullet,
+            "- **本包没有 WALT 提供者**：in-tree 不导出、不初始化，厂商\n"
+            "  `sched-walt.ko` 仍空心化：`lsmod` 里 `sched_walt` 的 `Used by` 应为 0；\n"
+            "  `/proc/sys/walt` **不存在**；`scaling_available_governors` 里**没有**\n"
+            "  `walt`。系统里没有任何 WALT 导出提供者，consumer 若仍需要这些符号\n"
+            "  就会加载失败。")
+    elif mode == "crc-align":
+        manifest = manifest.replace(
+            original_impl,
+            "`/proc/sys/walt` 存在；\n"
+            "  `scaling_available_governors` 仍含 `walt`（in-tree governor）；29 个同名\n"
+            "  导出的 CRC 已对齐厂商 `sched-walt.ko`，consumer 应能接受 vmlinux 导出。")
+    if mode in ("init-only", "compile-only", "no-exports-hollow"):
+        manifest = manifest.replace(
+            "- hmbird 不是常驻调频：空载 governor 可能是 walt；`scx_enabled=1` 只说明",
+            "- hmbird 不是常驻调频：空载 governor 是 ROM 默认 governor（本包没有 walt "
+            "governor）；`scx_enabled=1` 只说明")
+    return manifest
+
+
+UFS_ROW2_CMD = ("`adb shell su -c 'grep -E \"^(ufs_qcom|qcom_lpm) \" "
+                "/proc/modules'`")
+DEFAULT_ROW2 = ("| 2 | UFS/LPM 加载（空心化没断依赖链） | %s | 两行都在 |"
+                % UFS_ROW2_CMD)
+
+WALT_VARIANTS = ("full", "init-only", "skip-cycle-wait", "compile-only", "segmented",
+                 "no-exports", "no-exports-hollow", "crc-align")
+
+WALT_VARIANT_SUMMARY = {
+    "init-only": "**本包是 WALT init-only 对照包，不接管调度**",
+    "skip-cycle-wait": "**本包是 WALT skip-cycle-wait 变体（跳过 cycle-counter 等待）**",
+    "compile-only": "**本包是 WALT compile-only 变体（只编进 vmlinux，不跑初始化）**",
+    "segmented": "**本包是 WALT segmented 变体（分段开关骨架，默认全开）**",
+    "no-exports": "**本包是变体 D（编进 vmlinux、不导出、厂商 sched-walt.ko 原样不空心化）**",
+    "no-exports-hollow": "**本包是变体 E（编进 vmlinux、不导出、厂商 sched-walt.ko 仍空心化）**",
+    "crc-align": "**本包是变体 F（in-tree 接管、导出保留、CRC 对齐厂商 sched-walt.ko）**",
+}
+
+# 每个变体在 FLASH.md 里的首启预期。模板按 full 写，这里按包内
+# hmbird_builtin.txt 的 walt_init_mode 改写成该变体的判据。
+WALT_VARIANT_TEXT = {
+    "full": {
+        "row3": "full 包三条都在，且 `init_only=0`",
+        "row4_label": "WALT 已接管调度",
+        "row4": "`/proc/sys/walt` 在、窗口 20000000、available governors 里有 `walt`",
+        "criteria": """本包 `walt_init_mode=full`：完整早期初始化 + 接管调度，是基线包。
+
+- **能过第一屏**（第 1、2 项过）→ 内置 WALT 的早期初始化与调度接管都不致首屏
+  卡死；这不是判别变体，回到 hmbird/consumer 侧。
+- **还是卡第一屏** → 用 A（`_walt-skip-cycle-wait`）与 B（`_walt-compile-only`）
+  区分，见 `patch/walt612/WALT_VERIFY.md` §0.3。
+""",
+    },
+    "init-only": {
+        "row3": "**本包是 init-only 对照包**：只有 `walt: init registered` 与 "
+                "`walt: early init done`（`init_only=1`），**没有** "
+                "`walt: scheduler takeover done`",
+        "row4_label": "调度是否被接管（本包预期**不**接管）",
+        "row4": "`/proc/sys/walt` 在、窗口 20000000，但 available governors 里**没有** `walt`",
+        "criteria": """本包 `walt_init_mode=init-only`（对照变体：做早期初始化，不接管调度）。
+
+- **能过第一屏** → 卡死点在 WALT 接管调度段（hook / stop_machine / governor）；
+  共享早期初始化不是原因。下一步走 S2（只放开 `stop_machine` 门）再分 hooks。
+- **还是卡第一屏**（与 full 同症状）→ 共享早期初始化（或空心化/consumer 侧）就会
+  带死；下一步刷 A（`_walt-skip-cycle-wait`）与 B（`_walt-compile-only`）。
+""",
+    },
+    "skip-cycle-wait": {
+        "row3": "三条都在（`init_only=0`），另有 "
+                "`walt: cycle-counter segment skipped (CONFIG_WALT_SEG_CYCLE_COUNTER=n)`",
+        "row4_label": "WALT 已接管调度（无硬件 cycle counter）",
+        "row4": "`/proc/sys/walt` 在、窗口 20000000、available governors 里有 `walt`",
+        "criteria": """本包是**变体 A**（`walt_init_mode=skip-cycle-wait`）：完整早期初始化 +
+  接管调度，但 `CONFIG_WALT_SEG_CYCLE_COUNTER=n` —— 两个 cycle-counter
+  platform driver 不注册，`walt_init_cycle_counter()` 里的
+  `wait_for_completion_interruptible(&walt_get_cycle_counts_cb_completion)`
+  整段不执行（该等待没有超时，probe 不 `complete()` 就永远睡在这里）。其余
+  早期初始化步骤与 full 完全一致，WALT 以“没有硬件 cycle counter”的方式记账。
+
+- **能过第一屏** → 卡死点就是 cycle-counter 的阻塞等待：两个 probe 里任何一条
+  提前返回（`-ENODEV`/`-EINVAL`，或 `-EPROBE_DEFER` 后不再重试）都不会
+  `complete()` 完成量。下一步给等待加超时并在 probe 失败时 `complete()`，
+  本变体可作临时可用版本（代价：`task_exec_scale` 走 `cpu_cur_freq` 回退）。
+- **还是卡第一屏** → 不是这个等待；下一步刷 B（`_walt-compile-only`），
+  区分“只编进来就死”与“共享早期初始化的其它段”。
+""",
+    },
+    "compile-only": {
+        "row3": "**没有任何 `walt:` 日志**（不注册 initcall，WALT 一行都不打印；"
+                "`dmesg | grep walt:` 为空是预期）",
+        "row4_label": "WALT 是否初始化（本包预期**没有**）",
+        "row4": "`/proc/sys/walt` **不存在**、available governors 里**没有** `walt`",
+        "criteria": """本包是**变体 B**（`walt_init_mode=compile-only`）：
+  `CONFIG_SCHED_WALT=y`、代码编进 vmlinux、导出符号表照旧，但
+  `CONFIG_WALT_COMPILE_ONLY=y` 让 `late_initcall_sync()` 不注册 ——
+  `walt_init()` 永不运行：不注册任何 hook、不分配 cluster、不初始化
+  `walt_rq`、不注册 sysctl/debugfs/cycle counter/governor。预期
+  `dmesg | grep 'walt:'` 为空，`/proc/sys/walt` 不存在。
+
+- **能过第一屏** → 光把 in-tree WALT 编进 vmlinux（符号 CRC、结构布局、
+  consumer 改绑 vmlinux）不致首屏卡死。结合 A：A 能起 = 等待是杀手；
+  A 卡 = 早期初始化的其它段（cluster/topology/config/sysctl）。
+- **还是卡第一屏** → 只编进来就已经致命（或空心化/consumer 绑定致命），
+  不要再在 `walt_init()` 里猜；按 `dmesg`/`SYSTEM_LAST_KMSG` 定位到
+  链接期/consumer 侧。
+""",
+    },
+    "no-exports": {
+        "row2": ("| 2 | UFS/LPM 加载（厂商 KO stock，依赖链应完整） | %s | 两行都在 |"
+                 % UFS_ROW2_CMD),
+        "row3": "**没有任何 in-tree `walt:` 日志**（不注册 initcall，WALT 一行都不跑）；"
+                "厂商模块自己的日志不算",
+        "row4_label": "WALT 由谁提供（本包预期：厂商 sched-walt.ko 原样运行）",
+        "row4": "`/proc/sys/walt` 在（厂商模块注册）、窗口 20000000、"
+                "available governors 里有 `walt`",
+        "criteria": """本包是**变体 D**（`walt_init_mode=no-exports`）：in-tree WALT 代码编进
+  vmlinux，但 29 个与厂商同名的导出全部不进 `__ksymtab`/`__kcrctab`
+  （`game_lpm_disable_cpu` 只在 `CONFIG_OPLUS_FEATURE_GEAS` 下编译），且不注册 initcall
+  （`CONFIG_WALT_COMPILE_ONLY=y`）；厂商 `sched-walt.ko` 保持原样
+  （不应用 `vendor_walt_shim`，仍导出、仍跑 init）。这是“代码在、符号不在、
+  厂商模块完全 stock”的等价原厂组合。
+
+- **能过第一屏** → 只把 in-tree WALT 代码编进 vmlinux 不致命；凶手是 vmlinux
+  里那套同名导出（consumer 在 `find_symbol()` 命中 vmlinux 后 CRC 与厂商不一致，
+  或绑定到未初始化的 vmlinux 副本）。下一步刷 E
+  （`_walt-no-exports-hollow`）：E 也不导出但厂商 KO 空心化，用来区分
+  “消费者必须绑 vmlinux”与“厂商模块被拒”。
+- **还是卡第一屏** → 不是导出集；in-tree 代码/布局本身、或 sched_ext 树对厂商
+  KO 的 CRC 拒收仍在。先只读确认 `dmesg | grep -E "sched_walt|disagrees about
+  version"` 与 `/proc/modules` 里 `sched_walt`、`ufs_qcom`、`qcom_lpm`；下一个
+  实验是“`CONFIG_SCHED_WALT` 关掉、厂商 KO stock”的基线包，先确认整棵树本身
+  能不能起（不在本任务范围）。
+""",
+    },
+    "no-exports-hollow": {
+        "row2": ("| 2 | UFS/LPM 加载（consumer 可能因缺 WALT 导出失败） | %s | "
+                 "**可能缺**；缺时用 `dmesg | grep -E 'Unknown symbol|disagrees about version'` "
+                 "确认指向被摘掉的 WALT 导出 |" % UFS_ROW2_CMD),
+        "row3": "**没有任何 in-tree `walt:` 日志**；厂商 sched-walt.ko 被空心化，"
+                "预期也没有它的 init 日志（只有 `vendor copy loaded without init` 标记）",
+        "row4_label": "WALT 是否可用（本包预期：没有任何导出提供者）",
+        "row4": "`/proc/sys/walt` **不存在**、available governors 里**没有** `walt`",
+        "criteria": """本包是**变体 E**（`walt_init_mode=no-exports-hollow`）：同 D 不导出、
+  不初始化，但厂商 `sched-walt.ko` 仍空心化（insmod 成功、init/导出被清）。
+  系统里没有任何 WALT 导出提供者：in-tree 不导出，厂商模块的导出也被摘掉。
+
+- **能过第一屏** → consumer 在首屏前并不需要 WALT 导出；那么 D 能起就不能用
+  “consumer 一定要绑厂商模块”解释，凶手更可能是 in-tree 导出让 consumer 绑到
+  未初始化副本（或 CRC 拒收）。下一步做 F。
+- **还是卡第一屏** → 空心化后 consumer 找不到 WALT 导出（或 `modules.dep`
+  依赖链断）是致命的；D 能起只是因为厂商模块的原导出/init 还在。下一步不要
+  继续空心化：保留厂商模块导出（只跳过 init），或先把 CRC 对齐（F）再空心化。
+""",
+    },
+    "crc-align": {
+        "row2": ("| 2 | UFS/LPM 加载（in-tree 接管，consumer 应能绑回 vmlinux） | %s | 两行都在 |"
+                 % UFS_ROW2_CMD),
+        "row3": "三条都在（`init_only=0`），且 29 个同名导出的 `__kcrctab` 已对齐"
+                "厂商 sched-walt.ko",
+        "row4_label": "WALT 已由 in-tree 实现接管，consumer 应能接受 vmlinux 导出",
+        "row4": "`/proc/sys/walt` 在、窗口 20000000、available governors 里有 `walt`",
+        "criteria": """本包是**变体 F**（`walt_init_mode=crc-align`）：in-tree WALT 完整初始化
+  并接管调度，导出保留；CI 链接后把 29 个同名导出的 `__kcrctab` 改成厂商
+  `sched-walt.ko` 的 CRC（`patch/walt612/vendor_walt_crc.tsv`），厂商 KO 仍
+  空心化。
+
+- **能过第一屏** → CRC 对齐足够让 consumer 接受 vmlinux 的导出，可以同时保留
+  in-tree 实现与消费者加载；下一步把 F 作为主线，逐个确认 consumer
+  （`ufs_qcom`/`qcom_lpm`/`bwmon`/…）真的绑到 vmlinux。
+- **还是卡第一屏** → CRC 对齐没覆盖真正的拒收点（`module_layout`/其它符号/
+  非 CRC 的版本检查），或还有 in-tree 初始化问题。先看 dmesg 的
+  `disagrees about version of symbol` 与 `sched_walt` 是否加载，再决定是否
+  扩大 CRC 表或只对 WALT 导出做 force-load。
+""",
+    },
+    "segmented": {
+        "row3": "三条都在（`init_only=0`）；被关掉的段另有 "
+                "`walt: segment skipped: ...`",
+        "row4_label": "WALT 已初始化/接管（按关闭的段判断）",
+        "row4": "默认全开时与 full 相同：`/proc/sys/walt` 在、窗口 20000000、"
+                "governors 里有 `walt`",
+        "criteria": """本包是**变体 C**（`walt_init_mode=segmented`）：分段早期初始化的
+  开关骨架，五段默认全开（`init-clusters` / `update-topology` / `config` /
+  `cycle-counter` / `sysctl-debugfs`），行为与 full 相同；`.config` 里能直接
+  看到五个 `CONFIG_WALT_SEG_*`。
+
+- **能过第一屏** → 与 full 同判；分段开关留给后续二分（`walt_seg_disable`）。
+- **还是卡第一屏** → 从后往前关再刷：`sysctl-debugfs` → `cycle-counter` →
+  `config` → `update-topology` → `init-clusters`。后段依赖前段，不要跳着关。
+""",
+    },
+}
+
+PANIC_CAPTURE_SECTION = """
+### 4.2 观测包（panic capture）取证：先取 SYSTEM_LAST_KMSG 再回刷
+
+本包 `panic_capture=y`：`CONFIG_PANIC_ON_OOPS=y`、`CONFIG_PANIC_TIMEOUT=10`、
+`CONFIG_BOOTPARAM_SOFTLOCKUP_PANIC=y`、`CONFIG_BOOTPARAM_HUNG_TASK_PANIC=y`。
+oops（含 WALT_PANIC 的 `BUG_ON`）/softlockup/hung task 都会转成 panic，panic
+后 10 s 自动重启，失败启动不再是“静默死卡”。
+
+恢复后第一件事（只读，主判据是 SYSTEM_LAST_KMSG，每次重启会被覆盖）：
+
+```bash
+adb shell 'su -c "cat /data/persist_log/backup/SYSTEM_LAST_KMSG.txt"' > SYSTEM_LAST_KMSG-e2.txt
+adb shell 'su -c "ls -la /sys/fs/pstore/"' > pstore-list-e2.txt
+grep -nE 'Kernel panic|kernel BUG at kernel/sched/walt|WALT-BUG|walt: (init registered|early init done|scheduler takeover done)' SYSTEM_LAST_KMSG-e2.txt
+```
+
+pstore 只作辅助：本机 `console-ramoops-0` 是字节级损坏副本，不要拿它解析栈
+（只看有没有新记录）；DT 的 `qcom,ramoops` 也没有 `record-size`，所以
+**不会出现 `dmesg-ramoops-*`**。两者都需要改 dtbo/ramoops 布局，属于另一个
+任务。SYSTEM_LAST_KMSG 若是上一次启动的旧内容，说明这次没有 panic（可能是
+IRQ 关闭的 hard lockup，本内核没开 `CONFIG_HARDLOCKUP_DETECTOR`），按第 3 节
+回退并保留文件。
+
+"""
+
+
+def apply_panic_capture(manifest, enabled):
+    """E2 观测包在 FLASH.md 里补取证说明，并在包首摘要标注 E2。"""
+    if not enabled:
+        return manifest
+    manifest = manifest.replace(
+        "## 5. 已知边界",
+        PANIC_CAPTURE_SECTION + "## 5. 已知边界", 1)
+    # apply_walt_variant() 可能已在摘要行追加了变体说明；在“不再有独立 KO”
+    # 到行尾之间补 E2，不依赖具体是哪个变体文案。
+    m = re.search(r"^(\|.*?不再有独立 KO[^|\n]*?)(\s*\|)$", manifest, re.M)
+    if m:
+        manifest = (manifest[:m.end(1)] + "；**带 E2 观测（panic capture）**"
+                    + manifest[m.end(1):])
+    return manifest
 
 
 def build(args):
@@ -508,7 +876,8 @@ def build(args):
         "dtbo": dtbo_info,
         "stock": {"path": str(stock), "sha256": sha256(stock)},
     }
-    manifest = render_manifest(ctx)
+    manifest = apply_walt_variant(render_manifest(ctx), ak3_info)
+    manifest = apply_panic_capture(manifest, ak3_info["panic_capture"])
     (out / "FLASH.md").write_text(manifest, encoding="utf-8")
 
     lines = [

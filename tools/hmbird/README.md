@@ -133,9 +133,87 @@ libhmbirdm.so 必须重新核对这 4 个 32B 序列**，不能用旧补丁硬�
 `u:r:ksu:s0` 下能否加载 BPF、仓库补的 7 个 kfunc/6 个 tracepoint 是否足够，
 都要刷入后看 `/data/adb/modules/hmbird_userspace/run.log` 与 `dmesg`。
 
+## feeder：手动让 hmbird 进入场景并续住心跳
+
+本 ROM 的 framework 从不向 manager 发 `type=1`（`HMBIRD_II_ENTER`），系统场景表
+里也没有游戏场景；相机只有 `burstcapture`(90) 是 `hmbird state=true`，且本 ROM
+未观测到相机 HAL 上报该 sceneId。所以验收不能靠“开游戏/拍照十分钟”，要用
+feeder 直接发 binder 事务。
+
+源码在 `tools/hmbird/feeder/`（`HmClient.java`/`HmHeartbeat.java`/`HmOsense.java`/
+`scene_game.xml`/`feeder.sh`），打包成 KernelSU 模块：
+
+```bash
+python3 tools/hmbird/build_feeder_module.py \
+  --javac javac \
+  --d8 "$ANDROID_HOME/build-tools/36.0.0/d8" \
+  --android-jar "$ANDROID_HOME/platforms/android-36/android.jar" \
+  --out tmp/feeder
+```
+
+模块 id 是 `hmbird_feeder`，**不注册 post-fs-data/service**，不会开机自动 attach。
+安装后在 root shell 里：
+
+```bash
+su -c 'sh /data/adb/modules/hmbird_feeder/feeder.sh status'
+su -c 'sh /data/adb/modules/hmbird_feeder/feeder.sh attach 60'
+su -c 'sh /data/adb/modules/hmbird_feeder/feeder.sh load 3'
+su -c 'sh /data/adb/modules/hmbird_feeder/feeder.sh exit'
+su -c 'sh /data/adb/modules/hmbird_feeder/feeder.sh collect'
+```
+
+- `feed` = 只发一次 `notifyInfoSync(code=3, type=1, scene_game.xml)`；不续心跳，
+  约 5 s 后 manager 会自动 detach（仅用于诊断/单次事务测试）。
+- `attach [秒]` = 先拉起后台 `HmHeartbeat`（`setsid`/`nohup` 脱离 shell），
+  每 1 s 发 `notifyInfoSync(type=9 HMBIRD_SCENE_HEARTBEAT, "")`，再发一次
+  `type=1`；租约默认 60 s（至少 10 s）。先起心跳是为了避免 `HmClient` 的
+  `type=1` 返回时序把心跳拖到 5 s 看门狗之后。`attach` 在后台观察 6 s（覆盖 manager 的 5 s 场景
+  看门狗）；只有持续 `attach_ret=1`、`scx_enabled=1`、`governor=hmbird`、
+  `bpf_status` 未回 `4 (detach)` 且客户端心跳成功才打印 `[PASS]` 返回，否则
+  `[FAIL]` 返回非 0。`persist.sys.oplus.hmbird.bpf.scene.attached` 是框架属性，
+  feeder 直连 binder 时可能一直 `none`，不单独作为 attach 判据。
+- `status` = 除原有节点外，按包内口径打印 `bpf_status` / `attach_ret` /
+  `detach_ret` / `scene.attached`，以及客户端心跳 `count_ok`、距上次成功心跳
+  `last_ok`、`last_status`、后台 pid/租约剩余，并打印 `kernel_hb`
+  （`manager_hb_stat` 的 `feed_count`/`timeout_count`/`timeout_sec`）。
+- `exit` = 先停后台心跳，再发 `type=2`，按 `bpf_status=4 (detach)`、
+  `detach_ret=1`、`scene.attached=none`、`scx_enabled=0`、governor 恢复判干净
+  回退；**如果 exit 前场景已被 5 s 看门狗自动 detach，会明确判 FAIL**，不把自动
+  detach 当成功。`attach 60` 租约到期后心跳自动停发，manager 约 5 s 后自动
+  detach，所以要在租约内 `exit`（长观察用 `attach 600`）。
+- `collect` 把 status/dmesg/logcat/run.log/心跳状态与日志/LAST_KMSG 收到
+  `/sdcard/Download/hmbird-verify-*`；
+- `osense` 只用于复现 framework 的 osense 事件，不是 attach 的必要步骤。
+
+### 为什么需要客户端心跳（17.0 libhmbirdm 反汇编结论）
+
+`attach` 后约 5.01 s 自动 detach 是**用户态 manager 的场景看门狗**，不是内核
+回滚：`HmbirdSceneProcessor::processSceneEnter` 打印
+`hmbirdClientHeartBeatStart: start watchdog`，向 `HmbirdMsgServer` 排一条 5 s 后
+的 id=10 消息；`processNotifyInfo` 的 **type=9 `HMBIRD_SCENE_HEARTBEAT`** 分支
+（`hmbirdClientHeartBeatFeeder: kick watchdog`）先检查 `UTILS::isHmbirdActive(5,2)`
+（`policy0/hmbird` 存在且 `/proc/sys/hmbird_II/scx_enabled=1`），再 `removeMsg` +
+重排 5 s 的 id=10。不续期时 id=10 走 `HMBIRD_SCENE_HEARTBEAT_TIMEOUT` →
+`hmbirdExceptionExitWithLock(0)` → `processSceneExit`。
+
+`setCallback` 只是注册 `IHmbirdCallback`，不负责续期；`HeartbeatFeeder` 线程是
+另一条线：它向 `/proc/oplus_hmbird/manager_hb_feed` 写 `feed`，对应内核心跳
+`manager_hb_stat` 的 `feed_count`/`timeout_count`（`timeout_sec` 约 2.5 s）。
+仍 5 s detach 时先看 `status` 的客户端心跳 `count_ok`/`last_ok`/`last_status`：
+`count_ok` 不涨或 `last_status` 非 0（常见 `status=-8 svc=-10`）是续期失败；
+`count_ok` 正常但 2.5 s 左右 `[hmbird_dfx]: heartbeat - ... TIMEOUT` 且
+`feed_count=0` 才是内核心跳线。详见验收包 `VERIFY.md`。
+
+事务号/接口 token 来自 17.0 `libhmbirdm.so` 的 `notifyInfoSync`
+（`code=3`，先 `writeInterfaceToken` 再 `int32 type` + `string16 xml`），
+2026-12-11 已在真机上验证过 `HMBIRD_II_ENTER`/`attach: 1` 的路径。
+attach 可能触发 WALT × sched_ext 的崩溃；先按验收包的 `VERIFY.md` 留证，
+不要连续重试。
+
 ## 测试
 
 ```bash
 python3 -m unittest discover -s tools/hmbird -p 'test_*.py'
 sh -n tools/hmbird/verify_hmbird.sh
+sh -n tools/hmbird/feeder/feeder.sh
 ```

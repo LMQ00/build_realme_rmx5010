@@ -248,9 +248,11 @@ libbpf 又报了别的 struct_ops 成员缺失（按同样方法看 run.log）�
 | `hb_bpf_cfg_busy_pct_get` | 读全局 `hb_busy_pct`（默认 100） | 新 sysctl `/proc/sys/hmbird_II/busy_pct` |
 | `hb_bpf_cfg_hmbird_feat_get` | 读全局 `hb_hmbird_feat`（默认 0） | 新 sysctl `/proc/sys/hmbird_II/feature` |
 | `hb_bpf_task_prio_type` | 按 sched_class + `p->prio < MAX_RT_PRIO` + ux/vip 返回 0/1/2/3/4/7/8 | ux/vip 仍是 6.6 的安全桩，5/6/9/10 不会出现 |
-| `hb_bpf_get_topapp_boost_tbl` | 加锁拷贝 0..2 条表项，当前表未配置→返回 0 条 | top-app boost 表还没接 sysctl，功能默认关闭 |
-| `hb_bpf_kick_cpu_if_idle` | **空实现**（不取 rq 锁、不发 IPI） | 6.6 没有导出 `smp_send_reschedule`；`wake_up_if_idle` 会在 enqueue 持锁路径里嵌套取目标 rq 锁，ABBA 风险，故降级 |
-| `hb_bpf_lpm_disallow_touch` | 置 `per_cpu(hb_lpm_disallow_jiffies, cpu)=jiffies` | 仅记录时间戳，6.6 没有对应的 LPM 消费方 |
+| `hb_bpf_get_topapp_boost_tbl` | 加锁拷贝 0..2 条表项；表由 `/proc/sys/hmbird_II/topapp_boost` 写入 | 2026-12-15 起已接真实 sysctl，不再是恒空 |
+| `hb_bpf_get_hmbird_feature_param` | 读 `preempt_protect_threshold`（默认 100000，范围 0..1000000） | 由 `hmbird_feature_ctl_params/preempt_protect_threshold` 写入并触发 trace |
+| `hb_bpf_get_allow_mask` | 返回 mask_type 0/1/2；prefer_cluster / taskset_affinity 写 affinity_mask | setaffinity 的 mask1 路径未接（见 5.11 残留限制） |
+| `hb_bpf_kick_cpu_if_idle` | 调 `scx_kick_cpu_if_idle()` → `scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE)` | 通过 irq_work 延迟取目标 rq 锁并 `resched_curr()`，避免 enqueue 持锁路径嵌套 rq 锁；见 [SCX_DISPATCH_STARVE.md](SCX_DISPATCH_STARVE.md) |
+| `hb_bpf_lpm_disallow_touch` | 置 `per_cpu(hb_lpm_disallow_jiffies, cpu)=jiffies`，由 WALT `sched_lpm_disallowed_time` 经 `android_vh_scx_sched_lpm_disallowed_time` 消费 | 消费 hook 已补，见 5.11 |
 | `hb_bpf_sched_hook_excuting` | `preempt_disable_notrace()` + per-CPU 标记 + `preempt_enable_notrace()` | 与 17.0 反汇编一致 |
 | `hb_bpf_boost_soft_min_freq` | 空实现 | 相机软最低频 boost 未搬；相机提频仍走 `hb_bpf_cpuperf_set` |
 
@@ -258,11 +260,13 @@ libbpf 又报了别的 struct_ops 成员缺失（按同样方法看 run.log）�
 stock 一致），v2 插件用它判断调度器是否已启用；`qos_min_boost_khz` 只存储，
 避免插件写入口失败。
 
-**注意**：`boost_soft_min_freq` 空实现、`kick_cpu_if_idle` 空实现、topapp 表
-恒空、`lpm_disallow_touch`/`qos_min_boost_khz` 只存不用、`sched_hook_excuting`
-的 per-CPU 标志模块内无读者，意味着 v2 的相机软最低频、top-app boost、LPM
-与 idle kick 仍未生效。验收只能写“v2 调度器已加载/SCENE 已进/调频链路通”，
-不能写“v2 已完整生效”。
+**注意**：`boost_soft_min_freq` 空实现、`qos_min_boost_khz` 只存不用、
+`sched_hook_excuting` 的 per-CPU 标志模块内无读者，意味着 v2 的相机软最低频
+与 LPM 频率联动仍未完整生效；`topapp_boost`/`lpm_disallow_window`/`prefer_*`/
+`taskset_affinity`/`boost_uclamp` 与 `hmbird_feature_ctl_params` 已补（见 5.11），
+`kick_cpu_if_idle` 已改为 `SCX_KICK_IDLE`（此前空实现导致 scx 窗口内普通任务
+不派发，见 [SCX_DISPATCH_STARVE.md](SCX_DISPATCH_STARVE.md)）。验收只能写
+“v2 调度器已加载/SCENE 已进/调频链路通”，不能写“v2 已完整生效”。
 
 ### 5.2 为什么 hmbird_II 改成编进 vmlinux
 
@@ -711,6 +715,57 @@ task*、hb_sched_switch 是 bool+4 参），说明该检查不是只查名字。
   不能写成“17.0 完整生效”。
 - 换回 16.0：安装 `hmbird_userspace_ksu-6.6.118.zip` 覆盖同 id 模块，卸载时
   会停服务并清 `/data/adb/hm/libhmbirdm.so`。
+
+### 5.11 17.0 缺失 sysctl 节点与调优能力（2026-12-15）
+
+相对酷安移植者 29 项 / stock OnePlus 15 17.0.1.201 KO 的 29 个叶子，本树补齐：
+
+- `/proc/sys/hmbird_II/topapp_boost`：`N,demand:cpu[,demand:cpu]`（N=1..2，
+  demand>=0x100，2 条时 demand/cluster 递增）；写入后填 `topapp_boost_ctl`
+  表，`hb_bpf_get_topapp_boost_tbl` 返回真实表项。
+- `/proc/sys/hmbird_II/lpm_disallow_window`：0..100（stock `proc_dointvec_minmax`，
+  min=0/max=100）。`hb_bpf_lpm_disallow_touch` 记录 per-CPU jiffies，新增的
+  vendor hook `android_vh_scx_sched_lpm_disallowed_time` 在 WALT
+  `sched_lpm_disallowed_time()` 里询问，窗口内返回 shallowest c-state
+  （10ms）；窗口外不影响原有 reserved/bias/GEAS 路径。
+- `/proc/sys/hmbird_II/prefer_pri`（0/1/2）、`prefer_preempt2pri`（0/1）、
+  `prefer_cpu2pri`（pid + 8bit hex mask）、`taskset_affinity`（pid + 8bit hex
+  CPU mask）、`boost_uclamp`（0..1024）。
+  - sched_prop 位对齐 stock 17.0 KO：`PREFER_PRI` 2-bit 字段在 bit50-51；
+    `prefer_preempt2pri` 置 bit32+bit50，`prefer_cpu2pri` 置 CPU 位（8-15 +
+    bit23）和 bit51；`boost_uclamp` 写 uclamp_val（36-46）并置 bit22；成功
+    写 sysctl 后置 scene II bit61，这样 17.0 BPF 的
+    `hb_bpf_task_sched_prop_with_scene` 才会消费这些位。
+  - `taskset_affinity`/`prefer_cluster` 同时写 `scx_entity.affinity_mask` +
+    `affinity_flags`（bit2），即 stock 17.0 `hb_bpf_get_allow_mask` 的数据源；
+    `prefer_cluster` 保留 16.0 的 sched_prop cluster 位以兼容旧 v2 插件。
+- `hmbird_II/hmbird_feature_ctl_params/preempt_protect_threshold`：
+  `hmbird_param_desc` 默认 100000、范围 0..1000000，值变化发
+  `hmbird_feature_params_update(index,val)`，`hb_bpf_get_hmbird_feature_param`
+  返回真实值。
+- `prefer_pri/prefer_preempt2pri/prefer_cpu2pri/taskset_affinity` 的输入格式
+  与 stock 一致（后两者按 `%x` 解析），缓存仍按 cfg_type 存最近 8 条。
+
+验证方式：CI 在 `Check sched_ext symbols` 里校验新符号、新 tracepoint 与
+`hmbird_II_sysctl.c` 的节点名；源码层面 `/proc/sys/hmbird_II` 目录应有 29 个
+直接节点（含保留的 critical_task、不含 stock 以外就没有的项）+ 1 个嵌套文件
+`hmbird_feature_ctl_params/preempt_protect_threshold`，与 stock 28+1 相比只多
+保留的 critical_task。真机验收前只能靠静态检查与 CI 编过；还需要刷入后写
+各节点（topapp_boost、prefer_*、lpm_disallow_window、preempt_protect_threshold）
+并观察 BPF 行为/频率与 dmesg。
+
+残留限制：
+- setaffinity 的 mask_type 1（`user_affinity_mask` + `android_vh_sched_setaffinity_early`
+  handler）未搬，taskset_affinity 只走 mask_type 2；`hb_bpf_disallow_run_rq`
+  的 bit3 标记无内核消费方。
+- `boost_soft_min_freq`、`qos_min_boost_khz` 仍是降级项；`kick_cpu_if_idle` 已在
+  同树合入 idle-kick 修复（`scx_kick_cpu_if_idle` → `SCX_KICK_IDLE`，见
+  [SCX_DISPATCH_STARVE.md](SCX_DISPATCH_STARVE.md)），不再是空实现。
+- topapp_boost 默认表为空，必须由 HAL/gameopt 写入后才生效；LPM hook 返回
+  10ms shallowest c-state 是参照 reserved 路径的保守值（stock KO 只给 bool，
+  窗口剩余时间不外传）。
+- sysctl 的 scene conflict 路径只告警并跳过（不覆盖 CameraScene 的 bit62），
+  未复刻 stock KO 的“clear scene”特殊写法。
 
 ## 6. 现有 FLASH.md 验证项的边界
 

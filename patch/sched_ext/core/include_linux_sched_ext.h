@@ -29,7 +29,19 @@ struct scx_entity {
 	/* for Camera scene */
 	int			stage;
 	int			pipeline;
+	/*
+	 * 17.0 的 hb_bpf_get_allow_mask 数据源（对应 stock scx_entity 的
+	 * +0x23c/+0x240）：affinity_mask 由 prefer_cluster / taskset_affinity
+	 * 写入，user_affinity_mask 留给 setaffinity 路径；flags 的 bit1/bit2
+	 * 表示对应掩码有效，bit3 为 disallow_run_rq 标记。
+	 */
+	unsigned int		affinity_mask;
+	unsigned int		user_affinity_mask;
+	unsigned long		affinity_flags;
 };
+#define SCX_HMBIRD_USER_AFFINITY	BIT(1)
+#define SCX_HMBIRD_AFFINITY		BIT(2)
+#define SCX_HMBIRD_DISALLOW_RUN_RQ	BIT(3)
 
 enum scx_public_consts {
 	SCX_OPS_NAME_LEN	= 128,

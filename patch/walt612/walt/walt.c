@@ -76,7 +76,7 @@ DEFINE_SPINLOCK(enforce_high_irq_cpu_lock);
 DEFINE_PER_CPU(int, enforce_high_irq_cpus_refcount);
 
 DEFINE_PER_CPU(struct walt_rq, walt_rq);
-EXPORT_PER_CPU_SYMBOL_GPL(walt_rq);
+WALT_EXPORT_PER_CPU_SYMBOL_GPL(walt_rq);
 unsigned int sysctl_sched_user_hint;
 static u64 sched_clock_last;
 static bool walt_clock_suspended;
@@ -93,7 +93,7 @@ bool plenty_giant_tasks;
 
 unsigned int __read_mostly sched_ravg_window = 20000000;
 /* oplus_bsp_game_opt.ko / schedinfo 等厂商模块直接引用 ravg 窗口 */
-EXPORT_SYMBOL_GPL(sched_ravg_window);
+WALT_EXPORT_SYMBOL(sched_ravg_window);
 int min_possible_cluster_id;
 int max_possible_cluster_id;
 /* Initial task load. Newly created tasks are assigned this load. */
@@ -172,7 +172,7 @@ int set_task_boost(int boost, u64 period)
 	}
 	return 0;
 }
-EXPORT_SYMBOL_GPL(set_task_boost);
+WALT_EXPORT_SYMBOL_GPL(set_task_boost);
 
 static inline void acquire_rq_locks_irqsave(const cpumask_t *cpus,
 				     unsigned long *flags)
@@ -1332,7 +1332,8 @@ static void migrate_busy_time_subtraction(struct task_struct *p, int new_cpu)
 	/*
 	 * Update task's cycles wrt to the new cpu.
 	 */
-	wts->cpu_cycles = walt_get_cycle_counts_cb(new_cpu, wallclock);
+	if (use_cycle_counter)
+		wts->cpu_cycles = walt_get_cycle_counts_cb(new_cpu, wallclock);
 
 	if (double_migrate)
 		goto skip_src_rq_sub;
@@ -3209,7 +3210,7 @@ void walt_update_group_thresholds(void)
 struct walt_sched_cluster *sched_cluster[WALT_NR_CPUS];
 __read_mostly int num_sched_clusters;
 
-struct list_head cluster_head;
+LIST_HEAD(cluster_head);
 
 static struct walt_sched_cluster init_cluster = {
 	.list			= LIST_HEAD_INIT(init_cluster.list),
@@ -3224,7 +3225,7 @@ static void init_clusters(void)
 {
 	init_cluster.cpus = *cpu_possible_mask;
 	raw_spin_lock_init(&init_cluster.load_lock);
-	INIT_LIST_HEAD(&cluster_head);
+	/* cluster_head 已在定义处 LIST_HEAD() 静态初始化 */
 	list_add(&init_cluster.list, &cluster_head);
 }
 
@@ -5568,7 +5569,7 @@ bool should_boost_bus_dcvs(void)
 	return oscillate_boost_active || is_storage_boost() || trailblazer_boost_active ||
 		sbt_boost_active;
 }
-EXPORT_SYMBOL_GPL(should_boost_bus_dcvs);
+WALT_EXPORT_SYMBOL_GPL(should_boost_bus_dcvs);
 
 /*
  * oscillate_cpu = {-1, cpu} tells if system is currently rotating a big
@@ -5883,7 +5884,7 @@ int walt_set_cpus_taken(struct cpumask *set)
 	spin_unlock_irqrestore(&cpus_taken_lock, flags);
 	return 0;
 }
-EXPORT_SYMBOL_GPL(walt_set_cpus_taken);
+WALT_EXPORT_SYMBOL_GPL(walt_set_cpus_taken);
 
 int walt_unset_cpus_taken(struct cpumask *unset)
 {
@@ -5903,13 +5904,13 @@ int walt_unset_cpus_taken(struct cpumask *unset)
 	spin_unlock_irqrestore(&cpus_taken_lock, flags);
 	return 0;
 }
-EXPORT_SYMBOL_GPL(walt_unset_cpus_taken);
+WALT_EXPORT_SYMBOL_GPL(walt_unset_cpus_taken);
 
 cpumask_t walt_get_cpus_taken(void)
 {
 	return walt_cpus_taken_mask;
 }
-EXPORT_SYMBOL_GPL(walt_get_cpus_taken);
+WALT_EXPORT_SYMBOL_GPL(walt_get_cpus_taken);
 
 int walt_set_enforce_high_irq_cpus(struct cpumask *set)
 {
@@ -5927,7 +5928,7 @@ int walt_set_enforce_high_irq_cpus(struct cpumask *set)
 	spin_unlock_irqrestore(&enforce_high_irq_cpu_lock, flags);
 	return 0;
 }
-EXPORT_SYMBOL_GPL(walt_set_enforce_high_irq_cpus);
+WALT_EXPORT_SYMBOL_GPL(walt_set_enforce_high_irq_cpus);
 
 int walt_unset_enforce_high_irq_cpus(struct cpumask *unset)
 {
@@ -5947,13 +5948,13 @@ int walt_unset_enforce_high_irq_cpus(struct cpumask *unset)
 	spin_unlock_irqrestore(&enforce_high_irq_cpu_lock, flags);
 	return 0;
 }
-EXPORT_SYMBOL_GPL(walt_unset_enforce_high_irq_cpus);
+WALT_EXPORT_SYMBOL_GPL(walt_unset_enforce_high_irq_cpus);
 
 cpumask_t walt_get_enforce_high_irq_cpus(void)
 {
 	return walt_enforce_high_irq_cpu_mask;
 }
-EXPORT_SYMBOL_GPL(walt_get_enforce_high_irq_cpus);
+WALT_EXPORT_SYMBOL_GPL(walt_get_enforce_high_irq_cpus);
 
 int walt_get_cpus_in_state1(struct cpumask *cpus)
 {
@@ -5964,13 +5965,13 @@ int walt_get_cpus_in_state1(struct cpumask *cpus)
 	cpumask_andnot(cpus, cpus, cpu_halt_mask);
 	return 0;
 }
-EXPORT_SYMBOL_GPL(walt_get_cpus_in_state1);
+WALT_EXPORT_SYMBOL_GPL(walt_get_cpus_in_state1);
 
 cpumask_t walt_get_halted_cpus(void)
 {
 	return *(cpu_halt_mask);
 }
-EXPORT_SYMBOL_GPL(walt_get_halted_cpus);
+WALT_EXPORT_SYMBOL_GPL(walt_get_halted_cpus);
 
 static void android_vh_freq_qos_add_request(void *unused, struct freq_constraints *qos,
 		struct freq_qos_request *req, enum freq_qos_req_type type, int value, int ret)
@@ -6135,36 +6136,88 @@ static void walt_init(struct work_struct *work)
 		return;
 
 	register_syscore_ops(&walt_syscore_ops);
-	BUG_ON(alloc_related_thread_groups());
-	init_clusters();
-	walt_init_tg_pointers();
 
-	register_walt_hooks();
-	walt_fixup_init();
-	walt_lb_init();
-	walt_rt_init();
-	walt_cfs_init();
-	walt_halt_init();
-	walt_mvp_lock_ordering_init();
-
-	wait_for_completion_interruptible(&tick_sched_clock_completion);
-
-	if (!rcu_access_pointer(rd->pd)) {
-		/*
-		 * perf domains not properly configured.  this is a must as
-		 * create_freq_to_cost depends on rd->pd being properly
-		 * initialized.
-		 */
-		schedule_work(&rebuild_sd_work);
-		wait_for_completion_interruptible(&rebuild_domains_completion);
+	/*
+	 * 分段早期初始化（CI: walt_init_mode=segmented）：下面五段各自可关，
+	 * 用来在“共享早期路径”里二分。默认全开，与原有行为一致。后段依赖
+	 * 前段（没有 cluster/拓扑就不要再跑 walt_config 或 cycle counter），
+	 * 二分时从后往前关。
+	 */
+	if (IS_ENABLED(CONFIG_WALT_SEG_INIT_CLUSTERS)) {
+		BUG_ON(alloc_related_thread_groups());
+		init_clusters();
+		walt_init_tg_pointers();
+	} else {
+		pr_info("walt: segment skipped: init_clusters\n");
 	}
 
-	walt_update_cluster_topology();
-	walt_remove_cpufreq_efficiencies_available();
-	walt_config();
-	walt_init_cycle_counter();
+	/*
+	 * 对照构建（CI: walt_init_mode=init-only）：只做早期初始化，不注册
+	 * 任何调度 hook、不起 drain 线程、不注册 walt governor —— WALT 不会
+	 * 在 tick/enqueue/placement 上接管调度。用来把“早期初始化挂死”与
+	 * “WALT 真正接管调度后挂死”分开；正常构建关闭。
+	 */
+	if (!IS_ENABLED(CONFIG_WALT_INIT_ONLY)) {
+		register_walt_hooks();
+		walt_fixup_init();
+		walt_lb_init();
+		walt_rt_init();
+		walt_cfs_init();
+		walt_halt_init();
+		walt_mvp_lock_ordering_init();
 
-	stop_machine(walt_init_stop_handler, NULL, NULL);
+		wait_for_completion_interruptible(
+				&tick_sched_clock_completion);
+	}
+
+	if (IS_ENABLED(CONFIG_WALT_SEG_UPDATE_TOPOLOGY)) {
+		if (!rcu_access_pointer(rd->pd)) {
+			/*
+			 * perf domains not properly configured.  this is a must as
+			 * create_freq_to_cost depends on rd->pd being properly
+			 * initialized.
+			 */
+			schedule_work(&rebuild_sd_work);
+			wait_for_completion_interruptible(&rebuild_domains_completion);
+		}
+
+		walt_update_cluster_topology();
+		walt_remove_cpufreq_efficiencies_available();
+	} else {
+		pr_info("walt: segment skipped: update_topology\n");
+	}
+
+	if (IS_ENABLED(CONFIG_WALT_SEG_CONFIG))
+		walt_config();
+	else
+		pr_info("walt: segment skipped: walt_config\n");
+
+	/*
+	 * 变体 A（CI: walt_init_mode=skip-cycle-wait，或 segmented 关掉
+	 * CONFIG_WALT_SEG_CYCLE_COUNTER）：整段跳过，包括两个 platform driver
+	 * 的注册与之后的完成量等待 —— walt_init_cycle_counter() 里的
+	 * wait_for_completion_interruptible() 没有超时，probe 一旦在
+	 * complete() 之前返回（-ENODEV/-EINVAL 或根本没绑定设备），早期 init
+	 * 就会永远睡在这里。跳过时 WALT 继续以没有硬件 cycle counter 的方式
+	 * 记账（use_cycle_counter 保持 false）。
+	 */
+	if (IS_ENABLED(CONFIG_WALT_SEG_CYCLE_COUNTER)) {
+		/*
+		 * cycle counter 驱动必须在 cluster topology 建立之后注册：probe 用
+		 * for_each_sched_cluster() 遍历 cluster_head 并读取 cluster->id。
+		 * built-in 时若按模块时代的位置在 init_clusters() 之前注册，
+		 * platform device 会在空链表上 probe，把 cpufreq_data/cluster 全零的
+		 * 回调装进 walt_get_cycle_counts_cb。
+		 */
+		walt_cpufreq_cycle_cntr_driver_register();
+		walt_gclk_cycle_counter_driver_register();
+		walt_init_cycle_counter();
+	} else {
+		pr_info("walt: cycle-counter segment skipped (CONFIG_WALT_SEG_CYCLE_COUNTER=n): drivers not registered, completion not waited\n");
+	}
+
+	if (!IS_ENABLED(CONFIG_WALT_INIT_ONLY))
+		stop_machine(walt_init_stop_handler, NULL, NULL);
 
 	/*
 	 * validate root-domain perf-domain is configured properly
@@ -6178,8 +6231,18 @@ static void walt_init(struct work_struct *work)
 			 "root domain's perf-domain values not initialized rd->pd=%p.",
 			 rd->pd);
 
-	walt_register_sysctl();
-	walt_register_debugfs();
+	if (IS_ENABLED(CONFIG_WALT_SEG_SYSCTL_DEBUGFS)) {
+		walt_register_sysctl();
+		walt_register_debugfs();
+	} else {
+		pr_info("walt: segment skipped: sysctl/debugfs\n");
+	}
+
+	pr_info("walt: early init done: clusters=%d init_only=%d\n",
+		num_sched_clusters, IS_ENABLED(CONFIG_WALT_INIT_ONLY));
+
+	if (IS_ENABLED(CONFIG_WALT_INIT_ONLY))
+		return;
 
 	input_boost_init();
 	core_ctl_init();
@@ -6195,9 +6258,17 @@ static void walt_init(struct work_struct *work)
 	topology_clear_scale_freq_source(SCALE_FREQ_SOURCE_ARCH, cpu_online_mask);
 
 	walt_stats_sysctl_init();
+
+	pr_info("walt: scheduler takeover done\n");
 }
 
 static DECLARE_WORK(walt_init_work, walt_init);
+
+/*
+ * 这个回调是 vendor hook（tracepoint），调用者已经 preempt_disable()：
+ * 只能把 walt_init() 排进 work，不能在这里同步执行（它要 might_sleep、
+ * wait_for_completion、stop_machine）。模块路径与 built-in 路径共用。
+ */
 static void android_vh_update_topology_flags_workfn(void *unused, void *unused2)
 {
 	schedule_work(&walt_init_work);
@@ -6207,7 +6278,20 @@ static void android_vh_update_topology_flags_workfn(void *unused, void *unused2)
 	BUILD_BUG_ON(sizeof(wstruct) > (sizeof(u64) *		\
 		ARRAY_SIZE(((kstruct *)0)->android_vendor_data1)))
 
-static int walt_module_init(void)
+/* 所有 possible CPU 的 cpufreq policy 是否都已注册。 */
+static bool walt_cpufreq_policies_ready(void)
+{
+	int cpu;
+
+	for_each_possible_cpu(cpu) {
+		if (!cpufreq_cpu_get_raw(cpu))
+			return false;
+	}
+
+	return true;
+}
+
+static int __maybe_unused walt_module_init(void)
 {
 	/* compile time checks for vendor data size */
 	WALT_VENDOR_DATA_SIZE_TEST(struct walt_task_group, struct task_group);
@@ -6223,19 +6307,71 @@ static int walt_module_init(void)
 	BUILD_BUG_ON(offsetof(struct walt_rq, nt_curr_runnable_sum) != 168);
 	BUILD_BUG_ON(sizeof(struct walt_rq) != 664);
 
+	/*
+	 * walt_init() 只能在 cpufreq policy 与 EM perf domain 就绪后开始：
+	 * walt_update_cluster_topology() 对取不到 policy 的 cluster 直接
+	 * WALT_PANIC()。arch_topology 在 cpufreq policy 全部注册完成后会再跑一次
+	 * update_topology_flags_workfn()，这里注册的 hook 就是 WALT 的正常启动
+	 * 入口（本机是 vendor_boot 的 qcom-cpufreq-hw.ko 加载时触发），与厂商
+	 * sched-walt.ko 的时序一致。
+	 */
 	register_trace_android_vh_update_topology_flags_workfn(
 			android_vh_update_topology_flags_workfn, NULL);
 
+	/*
+	 * topology_update_done 只在 arch_topology 的 update_topology_flags_workfn()
+	 * 里置位，而那个 work 由 cpufreq policy notifier（CPUFREQ_CREATE_POLICY）
+	 * 或 ACPI CPPC 路径调度；DT 的 capacity-dmips-mhz 解析不会调度它。本机
+	 * cpufreq-hw 是 vendor_boot 模块，所以该 work 在 late_initcall_sync 之后、
+	 * policy 已就绪时才触发，hook 是正常入口。
+	 *
+	 * “work 已经跑过”只可能发生在其它配置（例如 cpufreq 内置，或 CPPC 在
+	 * 本 initcall 之前就建了 policy）。这时 hook 不会再来，必须自己补排队；
+	 * 但只有全部 CPU 的 cpufreq policy 都已注册才排——policy 未就绪时抢跑会
+	 * 卡在 rebuild_sd_workfn 的等 em_pd 自旋，最后在
+	 * walt_update_cluster_topology() 里 WALT_PANIC。若这种配置下 policy 还
+	 * 没就绪，就保持不排队（WALT 不初始化，也不 panic），这是刻意的 fail-safe。
+	 */
+#ifdef MODULE
 	if (topology_update_done)
 		schedule_work(&walt_init_work);
+#else
+	if (topology_update_done && walt_cpufreq_policies_ready())
+		schedule_work(&walt_init_work);
+#endif
 
-	walt_cpufreq_cycle_cntr_driver_register();
-	walt_gclk_cycle_counter_driver_register();
+	pr_info("walt: init registered: topology_done=%d policies_ready=%d init_only=%d\n",
+		topology_update_done, walt_cpufreq_policies_ready(),
+		IS_ENABLED(CONFIG_WALT_INIT_ONLY));
 
 	return 0;
 }
 
+#ifdef MODULE
 module_init(walt_module_init);
+#elif IS_ENABLED(CONFIG_WALT_COMPILE_ONLY)
+/*
+ * 变体 B（CI: walt_init_mode=compile-only）：CONFIG 把 in-tree WALT 编进
+ * vmlinux、导出符号表照旧，但不注册 initcall —— walt_module_init() 永不
+ * 运行，walt_init() 也不会被 topology hook 排队：不注册任何 hook、不分配
+ * cluster、不初始化 walt_rq、不注册 sysctl/debugfs、不注册 cycle counter
+ * 与 governor。上面的 BUILD_BUG_ON 仍在编译期锁结构布局。
+ *
+ * 用来回答“光是把这套代码放进内核（符号 CRC、结构布局、consumer 改绑
+ * vmlinux）会不会就已经致命”。正常构建必须关掉。
+ */
+#else
+/*
+ * built-in：不能用 module_init 默认的 device_initcall。那时 init_clusters()/
+ * walt_rq/cluster_head 都还没建立，任何在这之前走到 WALT 的路径（导出函数
+ * 的 early 调用、cycle counter platform probe、consumer 模块）都会踩到
+ * 未初始化的 cluster/walt_rq。late_initcall_sync 把 hook 注册放到核心
+ * initcall 之后、userland/vendor_boot 模块加载之前；walt_init() 本身仍由
+ * topology hook 在 cpufreq policy/EM 就绪后调度，与厂商模块路径共用一个
+ * 入口。
+ */
+late_initcall_sync(walt_module_init);
+#endif
 MODULE_LICENSE("GPL v2");
 
 MODULE_SOFTDEP("pre: socinfo");

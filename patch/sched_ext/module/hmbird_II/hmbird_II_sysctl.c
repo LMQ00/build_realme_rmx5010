@@ -5,6 +5,7 @@
 #include <linux/slab.h>
 #include <linux/sysctl.h>
 #include <linux/kmemleak.h>
+#include <linux/bitops.h>
 #include <kernel/sched/sched.h>
 #include "hmbird_II.h"
 #include "hmbird_II_shadow_tick.h"
@@ -28,6 +29,235 @@ extern atomic_t __hb_ops_enabled;
  * 读它决定是否走 uclamp 提频路径。值就是 0/1。
  */
 unsigned int hb_uclamp_ctrl;
+
+
+/* 17.0 /proc/sys/hmbird_II/topapp_boost */
+#define HMBIRD_TOPAPP_BOOST_TBL_SIZE	2
+static DEFINE_MUTEX(cfg_topapp_boost_mutex);
+static DEFINE_SPINLOCK(topapp_boost_lock);
+static struct topapp_boost_ctl topapp_boost_tbl[HMBIRD_TOPAPP_BOOST_TBL_SIZE];
+static int topapp_boost_cnt;
+
+static int hmbird_cpu_cluster(int cpu)
+{
+	int cid;
+
+	for (cid = 0; cid < nr_cluster; cid++) {
+		if (cpumask_test_cpu(cpu, &hmbird_cluster[cid].cpus))
+			return cid;
+	}
+	return -1;
+}
+
+void hmbird_get_topapp_boost_tbl(int *nr_tbl, struct topapp_boost_ctl *tbl)
+{
+	unsigned long flags;
+	int nr, i;
+
+	if (!nr_tbl || !tbl)
+		return;
+
+	spin_lock_irqsave(&topapp_boost_lock, flags);
+	nr = topapp_boost_cnt;
+	if (nr > HMBIRD_TOPAPP_BOOST_TBL_SIZE)
+		nr = HMBIRD_TOPAPP_BOOST_TBL_SIZE;
+	for (i = 0; i < nr; i++)
+		tbl[i] = topapp_boost_tbl[i];
+	*nr_tbl = nr;
+	spin_unlock_irqrestore(&topapp_boost_lock, flags);
+}
+
+static int parse_and_set_topapp_boost(const char *input)
+{
+	char *input_copy, *cur, *token;
+	int ret = -EINVAL, nr = 0, parsed = 0, i;
+	u16 demand[HMBIRD_TOPAPP_BOOST_TBL_SIZE] = {};
+	int cpu[HMBIRD_TOPAPP_BOOST_TBL_SIZE] = {};
+	int cluster[HMBIRD_TOPAPP_BOOST_TBL_SIZE] = {};
+	struct topapp_boost_ctl new_tbl[HMBIRD_TOPAPP_BOOST_TBL_SIZE] = {};
+	unsigned long flags;
+
+	if (!input)
+		return -EINVAL;
+
+	input_copy = kstrdup(input, GFP_KERNEL);
+	if (!input_copy)
+		return -ENOMEM;
+	cur = input_copy;
+
+	token = strsep(&cur, ",");
+	if (!token || sscanf(token, "%d", &nr) != 1)
+		goto out;
+	if (nr < 1 || nr > HMBIRD_TOPAPP_BOOST_TBL_SIZE)
+		goto out;
+
+	while (parsed < HMBIRD_TOPAPP_BOOST_TBL_SIZE && (token = strsep(&cur, ",")) != NULL) {
+		if (sscanf(token, "%hu:%d", &demand[parsed], &cpu[parsed]) != 2)
+			goto out;
+		if (cpu[parsed] < 0 || cpu[parsed] >= MAX_NR_CPUS)
+			goto out;
+		/* stock KO 要求 demand >= 0x100，且 2 条时 demand/cluster 递增 */
+		if (demand[parsed] < 0x100)
+			goto out;
+		cluster[parsed] = hmbird_cpu_cluster(cpu[parsed]);
+		if (cluster[parsed] < 0 || cluster[parsed] >= nr_cluster)
+			goto out;
+		if (parsed == 1) {
+			if (demand[1] <= demand[0] || cluster[1] <= cluster[0])
+				goto out;
+		}
+		parsed++;
+	}
+	/* count 必须与实际表项数一致；count=2 时 stock 忽略多余 token */
+	if (parsed != nr)
+		goto out;
+
+	for (i = 0; i < parsed; i++) {
+		new_tbl[i].demand = demand[i];
+		new_tbl[i].cpu = cpu[i];
+		cpumask_copy(&new_tbl[i].cpus, &hmbird_cluster[cluster[i]].cpus);
+	}
+
+	spin_lock_irqsave(&topapp_boost_lock, flags);
+	topapp_boost_tbl[0] = new_tbl[0];
+	if (parsed > 1)
+		topapp_boost_tbl[1] = new_tbl[1];
+	topapp_boost_cnt = parsed;
+	spin_unlock_irqrestore(&topapp_boost_lock, flags);
+	ret = 0;
+out:
+	kfree(input_copy);
+	return ret;
+}
+
+static int cfg_topapp_boost(struct ctl_table *table,
+				int write, void *buffer, size_t *lenp,
+				loff_t *ppos)
+{
+	char buf[128] = {};
+	struct ctl_table tmp = {
+		.data	= buf,
+		.maxlen	= sizeof(buf),
+		.mode	= table->mode,
+	};
+	unsigned long flags;
+	struct topapp_boost_ctl tbl[HMBIRD_TOPAPP_BOOST_TBL_SIZE];
+	int nr, i, len = 0, ret;
+
+	mutex_lock(&cfg_topapp_boost_mutex);
+	if (write) {
+		ret = proc_dostring(&tmp, write, buffer, lenp, ppos);
+		if (!ret)
+			ret = parse_and_set_topapp_boost(buf);
+		goto unlock;
+	}
+
+	spin_lock_irqsave(&topapp_boost_lock, flags);
+	nr = topapp_boost_cnt;
+	if (nr > HMBIRD_TOPAPP_BOOST_TBL_SIZE)
+		nr = HMBIRD_TOPAPP_BOOST_TBL_SIZE;
+	for (i = 0; i < nr; i++)
+		tbl[i] = topapp_boost_tbl[i];
+	spin_unlock_irqrestore(&topapp_boost_lock, flags);
+
+	len = scnprintf(buf, sizeof(buf), "%d", nr);
+	for (i = 0; i < nr; i++) {
+		len += scnprintf(buf + len, sizeof(buf) - len, ",%hu:%d:0x%lx",
+			tbl[i].demand, tbl[i].cpu,
+			(unsigned long)cpumask_bits(&tbl[i].cpus)[0]);
+	}
+	if (len < 0)
+		ret = -EFAULT;
+	else
+		ret = proc_dostring(&tmp, write, buffer, lenp, ppos);
+unlock:
+	mutex_unlock(&cfg_topapp_boost_mutex);
+	return ret;
+}
+
+/* 17.0 /proc/sys/hmbird_II/lpm_disallow_window */
+static unsigned int lpm_disallow_window;
+unsigned int cfg_lpm_disallow_window_get(void)
+{
+	return READ_ONCE(lpm_disallow_window);
+}
+
+/*
+ * 17.0 hmbird_feature_ctl_params/preempt_protect_threshold。
+ * 结构与 stock KO 的 hmbird_param_desc 对齐：data 指向 value，
+ * 前后分别是 param_idx 与 [min, max]；值变化后发 feature_params_update。
+ */
+struct hmbird_param_desc {
+	char desc[64];
+	unsigned int index;
+	unsigned int value;
+	unsigned int min;
+	unsigned int max;
+};
+
+enum hmbird_feature_param {
+	HMBIRD_PARAM_PREEMPT_PROTECT_THRESHOLD = 0,
+	HMBIRD_PARAM_MAX_NR = 1,
+};
+
+static DEFINE_MUTEX(cfg_feature_params_mutex);
+static struct hmbird_param_desc hmbird_feature_params[HMBIRD_PARAM_MAX_NR] = {
+	{
+		.desc	= "preempt_protect_threshold",
+		.index	= HMBIRD_PARAM_PREEMPT_PROTECT_THRESHOLD,
+		.value	= 100000,
+		.min	= 0,
+		.max	= 1000000,
+	},
+};
+
+unsigned int get_hmbird_feature_param(unsigned int index)
+{
+	if (index >= HMBIRD_PARAM_MAX_NR)
+		return 0;
+	return READ_ONCE(hmbird_feature_params[index].value);
+}
+
+static int cfg_hmbird_feature_params(struct ctl_table *table,
+				int write, void *buffer, size_t *lenp,
+				loff_t *ppos)
+{
+	struct hmbird_param_desc *desc = container_of(table->data,
+					struct hmbird_param_desc, value);
+	unsigned int val;
+	struct ctl_table tmp = {
+		.data	= &val,
+		.maxlen	= sizeof(val),
+		.mode	= table->mode,
+	};
+	int ret;
+
+	mutex_lock(&cfg_feature_params_mutex);
+	if (!write) {
+		val = desc->value;
+		ret = proc_dointvec(&tmp, write, buffer, lenp, ppos);
+	} else {
+		ret = proc_dointvec(&tmp, write, buffer, lenp, ppos);
+		if (ret) {
+			HMBIRD_SYSCTL_WARN("feature param %s write failed, ret %d\n",
+				desc->desc, ret);
+			goto unlock;
+		}
+		if (val < desc->min || val > desc->max) {
+			HMBIRD_SYSCTL_WARN("feature param %s value %u out of range[%u, %u]\n",
+				desc->desc, val, desc->min, desc->max);
+			ret = -EINVAL;
+			goto unlock;
+		}
+		if (desc->value != val) {
+			desc->value = val;
+			trace_hmbird_feature_params_update(desc->index, val);
+		}
+	}
+unlock:
+	mutex_unlock(&cfg_feature_params_mutex);
+	return ret;
+}
 
 static int cfg_debug(struct ctl_table *table,
 				int write, void *buffer, size_t *lenp,
@@ -584,6 +814,87 @@ static int media_scene_boost_handler(struct ctl_table *table,
 	return ret;
 }
 
+static unsigned int taskset_affinity_by_cpumask(unsigned int cpumask)
+{
+	unsigned int result = 0;
+	int cpu, cid, last_cid = -1;
+
+	cpumask &= 0xff;
+	if (hweight32(cpumask) == 1)
+		return cpumask;
+
+	for (cpu = 0; cpu < MAX_NR_CPUS; cpu++) {
+		if (!(cpumask & (1U << cpu)))
+			continue;
+		cid = hmbird_cpu_cluster(cpu);
+		if (cid < 0 || cid >= nr_cluster)
+			continue;
+		if (cid == last_cid)
+			continue;
+		result |= (unsigned int)cpumask_bits(&hmbird_cluster[cid].cpus)[0];
+		last_cid = cid;
+	}
+	return result;
+}
+
+static unsigned int taskset_affinity_by_clsmask(unsigned int clsmask)
+{
+	unsigned int result = 0;
+	int cid;
+
+	clsmask &= 0x3f;
+	for (cid = 0; cid < nr_cluster && cid < MAX_NR_CLUSTER; cid++) {
+		if (clsmask & (1U << cid))
+			result |= (unsigned int)cpumask_bits(&hmbird_cluster[cid].cpus)[0];
+	}
+	return result;
+}
+
+/*
+ * 17.0 taskset_affinity / prefer_cluster 的 allow-mask 写入点（对应 stock
+ * hmbird_sched_taskset_affinity）。is_cpumask=1 时 val 是 CPU 位图，按 cluster
+ * 归并；is_cpumask=0 时 val 是 cluster 位图。single-CPU 的 cpumask 按 stock
+ * 清掉 SCX_HMBIRD_AFFINITY 标记，多 CPU/cluster 置上。
+ */
+void hmbird_sched_taskset_affinity(struct task_struct *p,
+				unsigned int val, bool is_cpumask)
+{
+	struct scx_entity *scx;
+	unsigned int mask;
+
+	if (!p)
+		return;
+	scx = get_oplus_ext_entity(p);
+	if (unlikely(!scx))
+		return;
+
+	if (is_cpumask)
+		mask = taskset_affinity_by_cpumask(val & 0xff);
+	else
+		mask = taskset_affinity_by_clsmask(val & 0x3f);
+	if (!mask)
+		mask = (unsigned int)cpumask_bits(cpu_possible_mask)[0];
+	scx->affinity_mask = mask;
+	if (is_cpumask && hweight32(mask) == 1)
+		scx->affinity_flags &= ~SCX_HMBIRD_AFFINITY;
+	else
+		scx->affinity_flags |= SCX_HMBIRD_AFFINITY;
+}
+
+void hmbird_sched_clear_prefer_cluster(struct task_struct *p)
+{
+	struct scx_entity *scx;
+
+	if (!p)
+		return;
+	scx = get_oplus_ext_entity(p);
+	if (unlikely(!scx))
+		return;
+
+	scx->affinity_mask = (unsigned int)cpumask_bits(cpu_possible_mask)[0];
+	scx->affinity_flags &= ~SCX_HMBIRD_AFFINITY;
+}
+
 static DEFINE_MUTEX(cfg_sched_prop_mutex);
 static int cfg_task_sched_prop_handler(struct ctl_table *table,
 				int write, void *buffer, size_t *lenp,
@@ -597,7 +908,8 @@ static int cfg_task_sched_prop_handler(struct ctl_table *table,
 	struct task_struct *task;
 	struct ctl_table tmp = { };
 	enum cfg_task_sched_prop cfg_type = (unsigned long)table->data;
-	hex = cfg_type == PREFER_CPU || cfg_type == PREFER_CLUSTER;
+	hex = cfg_type == PREFER_CPU || cfg_type == PREFER_CLUSTER ||
+		cfg_type == PREFER_CPU2PRI || cfg_type == TASKSET_AFFINITY;
 	mutex_lock(&cfg_sched_prop_mutex);
 	if (!write) {
 		ret = snprintf(buf, sizeof(buf), "%s:\n", table->procname);
@@ -651,6 +963,19 @@ static int cfg_task_sched_prop_handler(struct ctl_table *table,
 			}
 		}
 
+		{
+			struct scx_entity *scx = get_oplus_ext_entity(task);
+
+			if (scx &&
+			    (scx->sched_prop & HMBIRD_SCHED_PROP_SCENE_MASK) &&
+			    !(scx->sched_prop & HMBIRD_SCHED_PROP_SCENE_II)) {
+				HMBIRD_SYSCTL_WARN("pid=%d comm=%s scene conflict, clear scene before set hmbird_II\n",
+					task->pid, task->comm);
+				put_task_struct(task);
+				goto unlock;
+			}
+		}
+
 		switch (cfg_type) {
 		case PREFER_IDLE:
 			if (pid_and_val[1] == 1)
@@ -670,6 +995,34 @@ static int cfg_task_sched_prop_handler(struct ctl_table *table,
 			else {
 				ret = -EINVAL;
 				HMBIRD_SYSCTL_WARN("illegal value %d\n", pid_and_val[1]);
+			}
+			break;
+		case PREFER_PREEMPT2PRI:
+			if (pid_and_val[1] == 1)
+				hmbird_sched_prop_set_prefer_preempt2pri(task, 1);
+			else if (pid_and_val[1] == 0)
+				hmbird_sched_prop_set_prefer_preempt2pri(task, 0);
+			else {
+				ret = -EINVAL;
+				HMBIRD_SYSCTL_WARN("illegal value %d\n", pid_and_val[1]);
+			}
+			break;
+		case PREFER_PRI:
+			if (pid_and_val[1] < 0 || pid_and_val[1] > 2) {
+				ret = -EINVAL;
+				HMBIRD_SYSCTL_WARN("illegal value %d\n", pid_and_val[1]);
+			} else {
+				hmbird_sched_prop_set_prefer_pri(task, pid_and_val[1]);
+			}
+			break;
+		case PREFER_CPU2PRI:
+			if (pid_and_val[1] < 0 || pid_and_val[1] > 0xff) {
+				ret = -EINVAL;
+				HMBIRD_SYSCTL_WARN("illegal value %d\n", pid_and_val[1]);
+			} else if (pid_and_val[1]) {
+				hmbird_sched_prop_set_prefer_cpu2pri(task, pid_and_val[1], 1);
+			} else {
+				hmbird_sched_prop_set_prefer_cpu2pri(task, 0, 0);
 			}
 			break;
 		case PREFER_CLUSTER:
@@ -712,11 +1065,30 @@ static int cfg_task_sched_prop_handler(struct ctl_table *table,
 				HMBIRD_SYSCTL_WARN("illegal value %d\n", pid_and_val[1]);
 			}
 			break;
+		case BOOST_UCLAMP:
+			if (pid_and_val[1] > 0 && pid_and_val[1] <= 1024)
+				hmbird_sched_prop_set_boost_uclamp(task, pid_and_val[1]);
+			else if (pid_and_val[1] == 0)
+				hmbird_sched_prop_set_boost_uclamp(task, 0);
+			else {
+				ret = -EINVAL;
+				HMBIRD_SYSCTL_WARN("illegal value %d\n", pid_and_val[1]);
+			}
+			break;
+		case TASKSET_AFFINITY:
+			if (pid_and_val[1] < 0 || pid_and_val[1] > 0xff) {
+				ret = -EINVAL;
+				HMBIRD_SYSCTL_WARN("illegal value %d\n", pid_and_val[1]);
+			} else {
+				hmbird_sched_taskset_affinity(task, pid_and_val[1], true);
+			}
+			break;
 		default:
 			ret = -EINVAL;
 			HMBIRD_SYSCTL_WARN("no matched cfg_type %d\n", cfg_type);
 		}
 		if (!ret) {
+			hmbird_sched_prop_set_scene(task, HMBIRD_SCHED_PROP_SCENE_II);
 			idx = cfg_cached[cfg_type].idx;
 			cfg_cached[cfg_type].cached[idx][0] = task->pid;
 			cfg_cached[cfg_type].cached[idx][1] = pid_and_val[1];
@@ -905,6 +1277,13 @@ struct ctl_table hmbird_table[] = {
 		.proc_handler	= cfg_freq_policy,
 	},
 	{
+		.procname	= "topapp_boost",
+		.data		= &topapp_boost_tbl,
+		.maxlen		= 128,
+		.mode		= 0644,
+		.proc_handler	= cfg_topapp_boost,
+	},
+	{
 		.procname	= "cpus_reserved",
 		.data		= &cpus_reserved,
 		.maxlen		= sizeof(unsigned long),
@@ -930,6 +1309,15 @@ struct ctl_table hmbird_table[] = {
 		.proc_handler	= cfg_frame_per_sec,
 		.extra1		= SYSCTL_ZERO,
 		.extra2		= SYSCTL_INT_MAX,
+	},
+	{
+		.procname	= "lpm_disallow_window",
+		.data		= &lpm_disallow_window,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= SYSCTL_ONE_HUNDRED,
 	},
 	{
 		.procname	= "prefer_idle",
@@ -960,6 +1348,27 @@ struct ctl_table hmbird_table[] = {
 		.proc_handler	= cfg_task_sched_prop_handler,
 	},
 	{
+		.procname	= "prefer_pri",
+		.data		= (int *)PREFER_PRI,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= cfg_task_sched_prop_handler,
+	},
+	{
+		.procname	= "prefer_preempt2pri",
+		.data		= (int *)PREFER_PREEMPT2PRI,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= cfg_task_sched_prop_handler,
+	},
+	{
+		.procname	= "prefer_cpu2pri",
+		.data		= (int *)PREFER_CPU2PRI,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= cfg_task_sched_prop_handler,
+	},
+	{
 		.procname	= "set_uclamp",
 		.data		= (int *)SET_UCLAMP,
 		.maxlen		= sizeof(int),
@@ -974,11 +1383,25 @@ struct ctl_table hmbird_table[] = {
 		.proc_handler	= cfg_task_sched_prop_handler,
 	},
 	{
+		.procname	= "boost_uclamp",
+		.data		= (int *)BOOST_UCLAMP,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= cfg_task_sched_prop_handler,
+	},
+	{
 		.procname	= "heavy_boost",
 		.data		= (int *)HEAVY_TASK_BOOST,
 		.maxlen		= sizeof(int),
 		.mode		= 0644,
 		.proc_handler	= media_scene_boost_handler,
+	},
+	{
+		.procname	= "taskset_affinity",
+		.data		= (int *)TASKSET_AFFINITY,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= cfg_task_sched_prop_handler,
 	},
 	{
 		.procname	= "critical_task",
@@ -989,7 +1412,18 @@ struct ctl_table hmbird_table[] = {
 	},
 };
 
+static struct ctl_table hmbird_feature_ctl_params_table[] = {
+	{
+		.procname	= "preempt_protect_threshold",
+		.data		= &hmbird_feature_params[0].value,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= cfg_hmbird_feature_params,
+	},
+};
+
 static struct ctl_table_header *hdr;
+static struct ctl_table_header *feature_ctl_hdr;
 int hmbird_sysctl_init(void)
 {
 	int i;
@@ -999,12 +1433,16 @@ int hmbird_sysctl_init(void)
 		freq_policy[i] = DEFAULT_FREQ_POLICY;
 	}
 	hdr = register_sysctl("hmbird_II", hmbird_table);
+	feature_ctl_hdr = register_sysctl("hmbird_II/hmbird_feature_ctl_params",
+					hmbird_feature_ctl_params_table);
 
 	kmemleak_not_leak(hdr);
+	kmemleak_not_leak(feature_ctl_hdr);
 	return 0;
 }
 
 void hmbird_sysctl_deinit(void)
 {
+	unregister_sysctl_table(feature_ctl_hdr);
 	unregister_sysctl_table(hdr);
 }

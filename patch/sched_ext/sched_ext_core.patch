@@ -666,10 +666,9 @@ index d0a580c7..9335619e 100755
  	psi_init();
  
 diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
-index 5507d333..b72e5331 100644
 --- a/kernel/sched/fair.c
 +++ b/kernel/sched/fair.c
-@@ -1226,6 +1226,38 @@ static void update_curr(struct cfs_rq *cfs_rq)
+@@ -1226,6 +1226,38 @@
  	account_cfs_rq_runtime(cfs_rq, delta_exec);
  }
  
@@ -708,6 +707,79 @@ index 5507d333..b72e5331 100644
  static void update_curr_fair(struct rq *rq)
  {
  	update_curr(cfs_rq_of(&rq->curr->se));
+@@ -8502,6 +8534,35 @@
+ }
+ #endif
+ 
++/*
++ * sched_ext 启用期间不要让厂商的 next-task 替换钩子改 fair 的选择。
++ *
++ * D 基线（stock sched-walt.ko + stock sched_assist.ko）的真机 double
++ * list_add 根因：这两个预编译模块编译时都没有 task_on_scx() 过滤（也不
++ * 引用 ext_sched_class），sched-walt.ko 的
++ * android_rvh_replace_next_task_fair 回调把选择转发给 sched_assist.ko 的
++ * UX 选择，后者会把已经被 sched_ext 接管的 ext 类任务当作 fair 的 next
++ * 交回来。pick_next_task_fair() 的 done 路径会
++ * list_move(&p->se.group_node, &rq->cfs_tasks)，把这个 fair 从未入队
++ * （se->on_rq == 0）的节点挂进 rq->cfs_tasks；之后 sched_ext 回滚
++ * （scx_ops_disable_workfn()）把任务换回 fair 时，
++ * enqueue_task_fair() -> account_entity_enqueue() 对同一个节点再
++ * list_add()，触发 "list_add double add" BUG。
++ *
++ * 判据：只在 scx_enabled() 时跳过。不 attach 的日常使用完全不变；
++ * enable/disable 换类循环全程 scx_enabled() 都为 true
++ * （__scx_ops_enabled 在换类循环之后才关），两个窗口都覆盖。
++ */
++static inline void
++fair_pick_replace_next_task(struct rq *rq, struct task_struct **p,
++			    struct sched_entity **se, bool *repick, bool simple,
++			    struct task_struct *prev)
++{
++	if (!scx_enabled())
++		trace_android_rvh_replace_next_task_fair(rq, p, se, repick,
++							 simple, prev);
++}
++
+ struct task_struct *
+ pick_next_task_fair(struct rq *rq, struct task_struct *prev, struct rq_flags *rf)
+ {
+@@ -8567,7 +8628,7 @@
+ 	} while (cfs_rq);
+ 
+ 	p = task_of(se);
+-	trace_android_rvh_replace_next_task_fair(rq, &p, &se, &repick, false, prev);
++	fair_pick_replace_next_task(rq, &p, &se, &repick, false, prev);
+ put_prev_set_next:
+ 	/*
+ 	 * Since we haven't yet done put_prev_entity and if the selected task
+@@ -8601,7 +8662,7 @@
+ 	if (prev)
+ 		put_prev_task(rq, prev);
+ 
+-	trace_android_rvh_replace_next_task_fair(rq, &p, &se, &repick, true, prev);
++	fair_pick_replace_next_task(rq, &p, &se, &repick, true, prev);
+ 	if (repick)
+ 		goto done;
+ 
+@@ -8619,8 +8680,17 @@
+ 	 * Move the next running task to the front of
+ 	 * the list, so our cfs_tasks list becomes MRU
+ 	 * one.
++	 *
++	 * 只有真正在 fair rq 上的实体才能移动。厂商替换钩子若仍交回一个
++	 * fair 没入队的任务（见 fair_pick_replace_next_task()），
++	 * list_move() 会把 se->on_rq == 0 的 group_node 挂进 cfs_tasks；
++	 * sched_ext 回滚入队时会对它再 list_add()，变成 "list_add double
++	 * add"。这里跳过并留一次 WARN 取证。
+ 	 */
+-	list_move(&p->se.group_node, &rq->cfs_tasks);
++	if (p->se.on_rq)
++		list_move(&p->se.group_node, &rq->cfs_tasks);
++	else
++		WARN_ON_ONCE(task_on_scx(p));
+ #endif
+ 
+ 	if (hrtick_enabled_fair(rq))
 diff --git a/kernel/sched/hmbird.h b/kernel/sched/hmbird.h
 index d0d84dde..a35b335f 100755
 --- a/kernel/sched/hmbird.h

@@ -23,6 +23,8 @@ patch/sched_ext/
 │   └── include_trace_events_sched_ext.h
 ├── module/                         # hmbird_II 源码（编进 drivers/oplus/sched_ext）
 ├── RUNTIME.md                      # 运行期调用链 / 场景 / 真机生效判定与差距
+├── ROLLBACK_DOUBLE_ADD.md          # D 基线 attach 回滚 double list_add 的根因、反汇编对位与修法
+├── SCX_DISPATCH_STARVE.md          # scx 窗口普通任务不派发（idle kick 空实现）的根因与修法
 └── SHA256SUMS
 
 # WALT 共存（独立目录）
@@ -217,6 +219,19 @@ docker run --rm -v <tree>:/work -w /work rmx-kbuild:clang18 bash -lc '
   hmbird 的选择保护，此路径不使用 in-tree hmbird）；
 - `false`：保持原来的 Ace 6 路径不变。
 
+另外，`Check sched_ext symbols` 步骤现在还会静态核对 D 基线回滚双插闸门
+（见 [ROLLBACK_DOUBLE_ADD.md](ROLLBACK_DOUBLE_ADD.md)）：`kernel/sched/fair.c`
+里 `trace_android_rvh_replace_next_task_fair()` 只允许出现在
+`fair_pick_replace_next_task()` 里，且该 wrapper 必须带 `!scx_enabled()`
+判据；`pick_next_task_fair()` 的 `done` 路径 `list_move` 必须有
+`if (p->se.on_rq)` 守卫。任一不满足 CI 直接失败。
+
+同一检查步骤还固定了 idle kick 闸门（见
+[SCX_DISPATCH_STARVE.md](SCX_DISPATCH_STARVE.md)）：
+`kernel/sched/ext.c` 的 `scx_kick_cpu_if_idle()` 必须走
+`scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE)`，`hb_bpf_kick_cpu_if_idle()` 必须调用
+它，不能退回空实现。
+
 ## 可刷组合（vendor KO 强制加载 + 内置 hmbird_II）
 
 `tools/flash/build_flash_kit.py` 把下面三件产物组装成一个目录并生成
@@ -334,6 +349,39 @@ walt_update_task_ravg ← walt_irq_work`）证明厂商预编译 `sched-walt.ko`
 对 KO 内部的 `walt_irq_work` 路径无效）；`WALT_VERIFY.md` 也移到
 [../walt612/WALT_VERIFY.md](../walt612/WALT_VERIFY.md)。移植口径、逐文件
 6.6 适配、厂商 KO 影响面见 [../walt612/README.md](../walt612/README.md)。
+
+## D 基线：attach 回滚的 `list_add double add`（2026-12-14）
+
+D 保留 stock `sched-walt.ko`（不空心化）时，它把 fair 的 next-task 选择
+转发给同样没有 `task_on_scx()` 过滤的 stock `sched_assist.ko`；后者会把
+已经被 sched_ext 接管的 ext 任务交给 fair，`pick_next_task_fair()` 的
+`done` 路径把这个 `se->on_rq == 0` 的 `group_node` `list_move()` 进
+`rq->cfs_tasks`。回滚时 `enqueue_task_fair() -> account_entity_enqueue()`
+对同一节点再 `list_add()` → `lib/list_debug.c` 的
+`list_add double add` panic。
+
+修法（`sched_ext_core.patch`，`kernel/sched/fair.c`）：`scx_enabled()` 时
+跳过厂商 next-task 替换钩子（`fair_pick_replace_next_task()`）；同时把
+fair 的 MRU `list_move` 收在 `if (p->se.on_rq)` 里，并对 ext 任务留一次
+`WARN_ON_ONCE`。不 attach 的日常使用不变。反汇编对位、排除项、以后同类
+问题的查法和上机验证顺序见
+[ROLLBACK_DOUBLE_ADD.md](ROLLBACK_DOUBLE_ADD.md)。
+
+## scx 窗口普通 SCHED_OTHER 任务不派发（2026-12-15）
+
+17.0 `libhmbirdm.so` 的 `hmbird_II_enqueue` 把任务派到目标 CPU 的 per-CPU
+DSQ 后，只在“目标 CPU 与当前 CPU 不同、队列数 <=1”的路径调
+`hb_bpf_kick_cpu_if_idle(cpu)`；6.6 回移把它留成空实现，空闲目标 CPU 不会
+进入 `balance_scx() -> ops.dispatch()`，普通任务整窗口卡在远端 DSQ，只有 RT
+类（manager `SCHED_FIFO 89` 看门狗）还能跑，于是 5s 看门狗必然自动 detach，
+manager `HeartbeatFeeder`（`SCHED_OTHER`）也写不了 `/proc/oplus_hmbird/manager_hb_feed`，
+内核 `manager_hb` 2.5s 超时。
+
+修法：`ext.c` 新增 `scx_kick_cpu_if_idle()` 复用
+`scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE)`（irq_work 延迟取目标 rq 锁，避开
+enqueue 持本地 rq 锁时嵌套取锁的 ABBA），`hb_bpf_kick_cpu_if_idle()` 调用它。
+根因证据、反汇编对位、验证路径与残留风险见
+[SCX_DISPATCH_STARVE.md](SCX_DISPATCH_STARVE.md)。
 
 ## 风险（必读）
 

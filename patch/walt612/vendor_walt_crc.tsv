@@ -1,0 +1,34 @@
+# 厂商 sched-walt.ko (RMX5010 / ColorOS 17.0.1.200) 的导出 CRC。
+# 它导出 30 个符号；in-tree WALT 保留其中 29 个同名导出，故意不导出
+# register_scx_sched_gki_ops（挡住依赖它的原厂 oplus_bsp_sched_ext.ko）。
+# 本表只列 in-tree 现有的 29 个同名导出，供变体 F 对齐 CRC。
+# symbol	crc	ksymtab_section
+sched_ravg_window	0x75071d3a	__ksymtab
+core_ctl_notifier_register	0xc097be88	__ksymtab_gpl
+core_ctl_notifier_unregister	0x1b785c5b	__ksymtab_gpl
+core_ctl_set_boost	0xba4235f0	__ksymtab_gpl
+cpufreq_walt_get_adaptive_freq	0xc8e49783	__ksymtab_gpl
+cpufreq_walt_reset_adaptive_freq	0x3dea2f73	__ksymtab_gpl
+cpufreq_walt_set_adaptive_freq	0x5b5637b0	__ksymtab_gpl
+sched_get_nr_running_avg	0x49bec345	__ksymtab_gpl
+sched_lpm_disallowed_time	0x1eba8f5f	__ksymtab_gpl
+sched_set_boost	0x15a46f7c	__ksymtab_gpl
+sched_walt_oscillate	0x11ed311d	__ksymtab_gpl
+set_task_boost	0xa7807513	__ksymtab_gpl
+should_boost_bus_dcvs	0x9ef55180	__ksymtab_gpl
+walt_cl_update_util_ops	0xec0d4c84	__ksymtab_gpl
+walt_get_cpus_in_state1	0x96433ef6	__ksymtab_gpl
+walt_get_cpus_taken	0xd9ed5dcf	__ksymtab_gpl
+walt_get_enforce_high_irq_cpus	0xda39b692	__ksymtab_gpl
+walt_get_halted_cpus	0xf22ae900	__ksymtab_gpl
+walt_partial_pause_cpus	0xc7cc28a8	__ksymtab_gpl
+walt_partial_resume_cpus	0xe738b7e6	__ksymtab_gpl
+walt_pause_cpus	0x1bbe54a2	__ksymtab_gpl
+walt_resume_cpus	0x07312c84	__ksymtab_gpl
+walt_rq	0xaf4e0da5	__ksymtab_gpl
+walt_set_cpus_taken	0xdf624b5a	__ksymtab_gpl
+walt_set_enforce_high_irq_cpus	0x6e2e6064	__ksymtab_gpl
+walt_trig_cpufreq_update	0x0e1f0175	__ksymtab_gpl
+walt_unset_cpus_taken	0xb98a84fc	__ksymtab_gpl
+walt_unset_enforce_high_irq_cpus	0x6938cf8c	__ksymtab_gpl
+waltgov_cb_data	0xe4663148	__ksymtab_gpl

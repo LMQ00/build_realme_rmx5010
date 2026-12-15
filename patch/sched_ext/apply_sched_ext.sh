@@ -94,6 +94,19 @@ else
 	die "bpf_core_kfuncs.patch 无法应用（源码树不匹配）"
 fi
 
+echo "==> 回移 17.0 的 LPM disallow vendor hook"
+# 17.0 WALT 的 sched_lpm_disallowed_time() 会在返回前询问
+# android_vh_scx_sched_lpm_disallowed_time(cpu, &disallow)；
+# 6.6 没有这个 hook，lpm_disallow_window 就只是存数。
+if grep -q 'android_vh_scx_sched_lpm_disallowed_time' "$KDIR/include/trace/hooks/sched.h" 2>/dev/null; then
+	echo "    lpm_disallow_hook.patch 已存在，跳过"
+elif patch -d "$KDIR" -p1 --dry-run --forward -s < "$HERE/lpm_disallow_hook.patch" 2>/dev/null; then
+	patch -d "$KDIR" -p1 --forward -s < "$HERE/lpm_disallow_hook.patch"
+	echo "    lpm_disallow_hook.patch 已应用"
+else
+	die "lpm_disallow_hook.patch 无法应用（源码树不匹配）"
+fi
+
 echo "==> 回移 6.12 的 BPF 子程序参数/RCU 退出语义"
 # v2 插件的 multimedia_select_cpu 用 map_value 指针调用静态子程序
 # hmbird_pick_idle_preempt_cpu_wrapper，并在 bpf_rcu_read_lock() 内返回；
