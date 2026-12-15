@@ -181,6 +181,8 @@ class MemcompKitTests(unittest.TestCase):
         self.assertIn("不包含 feeder", verify)
         self.assertNotIn("feeder.sh attach", verify)
         self.assertIn("scx_enabled=0", verify)
+        for text in (flash_md, archive, verify):
+            self.assertNotIn("0.5-r0", text)
 
         sums = (out / "sha256sums.txt").read_text(encoding="utf-8")
         self.assertIn("D+memcomp", sums)

@@ -38,7 +38,7 @@ zip，不会安装 `service.sh`/`feeder.sh guard`，也不会自动 attach 场�
 | 项目 | 上一版 D 守护包 | 本包 |
 |---|---|---|
 | 内核 | D（`walt_init_mode=no-exports`） | **D + memcomp**：`CONFIG_MEMCOMP=y`、`zstd`、只读 sysfs；**ZRAM/ZSWAP=n** |
-| feeder / 王者荣耀本地守护 | 0.5-r0 自动守护 | **不包含**；不自动 attach |
+| feeder / 王者荣耀本地守护 | 带王者荣耀本地自动守护的 feeder | **不包含**；不自动 attach |
 | dtbo | `{{DTBO_SHA256}}` | 不变（同 D 基线，从原厂重新注入并断言同 sha256） |
 | 17.0 userspace | `{{USERSPACE_SHA256}}` | 不变 |
 | LZ4KDS zram 模块 | 可选入包 | **不包含；不要把旧包里的 lz4kds 模块刷回来** |
