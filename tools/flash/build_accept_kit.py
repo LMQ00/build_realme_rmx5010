@@ -48,10 +48,10 @@ D_MARKER = {
 EXPECTED_DTBO_SHA256 = "9364ec93e092d8b684e8995dd70e0d8f9c055b5f99c21ad697e317d6c6ea22a1"
 EXPECTED_DTBO_BYTES = 25165824
 STOCK_DTBO_SHA256 = "19967135361d4bf89eb0ca1d9bb0c0ef11a7f2a3bcb0e198a297f52efd0a2e1a"
-# 本包引用的 D 内核 CI 出处（在 D+ 回滚修复上补 scx idle kick）；换内核重新出包时同步改这三行。
-CI_RUN = "49452020146"
-CI_BRANCH = "sl-scx-kick-flash-kit-19c66c4de3af"
-CI_COMMIT = "2e11bc4b2cad559885ba7c513e150afd04f84179"
+# 本包引用的 D 内核 CI 出处（在 D+ 回滚修复/17.0 节点上补 6.6 ext balance 派发）；换内核重新出包时同步改这三行。
+CI_RUN = "49466355702"
+CI_BRANCH = "sl-scx-starve-2-d991445b975f"
+CI_COMMIT = "302c3b3fb9bf9b52bc3726a0a33e4ae058fa1562"
 
 
 def die(msg, code=2):

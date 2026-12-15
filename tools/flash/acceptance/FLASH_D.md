@@ -39,7 +39,7 @@ AK3 仍是 D 变体，`hmbird_builtin.txt` 不变。feeder 同步改为
 
 | 项目 | 上一版 D+ | 本包 |
 |---|---|---|
-| 内核 AK3 | 只有回滚 `list_add double add` 修复 | 在 D+ 基础上整合 scx idle kick 与 17.0 sysctl 节点补件（最终整合内核 CI run `{{CI_RUN}}` / `{{CI_COMMIT}}`），修复 `scx_enabled=1` 窗口内普通 `SCHED_OTHER` 任务不运行，并补齐 17.0 调优节点 |
+| 内核 AK3 | 只有回滚 `list_add double add` 修复 | 在 D+ 基础上整合 6.6 ext balance 范围修复（保留 idle-kick）与 17.0 sysctl 节点补件（最终整合内核 CI run `{{CI_RUN}}` / `{{CI_COMMIT}}`），修复 `scx_enabled=1` 窗口内普通 `SCHED_OTHER` 任务不运行，并补齐 17.0 调优节点 |
 | hmbird_II 节点 | 22 个直接节点 | 29 个直接节点 + 1 个嵌套节点 `hmbird_feature_ctl_params/preempt_protect_threshold`（新增 `topapp_boost`、`lpm_disallow_window`、`prefer_pri`、`prefer_preempt2pri`、`prefer_cpu2pri`、`boost_uclamp`、`taskset_affinity`） |
 | feeder | `0.2-r0`，先同步发 `type=1` 再启动心跳 | `0.3-r1`，先启动 `HmHeartbeat`（type=9）再发 `type=1`；`type=1` 失败会停掉已起的心跳；`pid_is_heartbeat` 修复进程退出瞬间读 cmdline 卡死 |
 | dtbo | `9364ec93…` | 不变（从原厂重新注入并断言同一 sha256） |
@@ -358,14 +358,18 @@ adb shell 'su -c "sh /data/adb/modules/hmbird_feeder/feeder.sh exit"'
   D+ 真机验收发现 `scx_enabled=1` 窗口内普通 `SCHED_OTHER` 任务（adb shell、
   logcat、feeder 的 `HmHeartbeat`、manager 的 `HeartbeatFeeder`）整段不运行，
   只有 manager 的 `SCHED_FIFO 89` 线程运行并按时触发 5 s 场景看门狗；内核
-  `manager_hb` 也因 feed 线程跑不到而 2.5 s 超时。根因是 6.6 回移把
-  `hb_bpf_kick_cpu_if_idle()` 留成空实现。本包内核已改用
-  `scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE)` 补上 idle kick，feeder 也已改为先起
-  `type=9 HMBIRD_SCENE_HEARTBEAT` 心跳再发 `type=1`；仍约 5 s detach 时按
-  `VERIFY.md` 阶段 E 区分两条心跳并核对 AK3/feeder 哈希。
-- **残留风险**：idle kick 只唤醒目标 idle CPU，若目标 CPU 被 RT 任务长期占用，
-  `SCX_KICK_IDLE` 不会抢占 RT，普通任务仍要等 RT 让出 CPU；不能用给心跳加
-  `chrt -f` 当产品方案。17.0 sysctl 节点已补齐并可写，但
+  `manager_hb` 也因 feed 线程跑不到而 2.5 s 超时。复测确认
+  `hb_bpf_kick_cpu_if_idle()` 只在 top-app boost 路径（`topapp_boost` 默认 0）
+  调用，真正根因是 6.6 `put_prev_task_balance()` 在 prev 为 idle 时 balance
+  循环为空、且 `scx_switched_all()` 后未跳过 fair，`balance_scx()` →
+  `ops.dispatch()` 没执行。本包内核已补 `scx_enabled()` 保护的 ext 起点钳位与
+  balance 循环跳过 fair（idle-kick 的 `SCX_KICK_IDLE` 实现保留），feeder 也已
+  改为先起 `type=9 HMBIRD_SCENE_HEARTBEAT` 心跳再发 `type=1` 并修掉
+  `pid_is_heartbeat` 卡死；仍约 5 s detach 时按 `VERIFY.md` 阶段 E 区分两条
+  心跳并核对 AK3/feeder 哈希。
+- **残留风险**：本次修的是 6.6 ext 类 balance 派发路径；若后续换 core 调度
+  框架需要重新核对。若目标 CPU 被 RT 任务长期占用，普通任务仍要等 RT 让出
+  CPU；不能用给心跳加 `chrt -f` 当产品方案。17.0 sysctl 节点已补齐并可写，但
   `hb_bpf_boost_soft_min_freq` 仍是空实现，`qos_min_boost_khz` 只存不用，
   setaffinity 的 `user_affinity_mask` mask_type 1 路径未搬（`taskset_affinity`
   只走 mask_type 2）；`topapp_boost` 默认表为空，需由 HAL/gameopt 写入后生效。
