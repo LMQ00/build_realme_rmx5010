@@ -6084,6 +6084,19 @@ out:
 	local_irq_restore(irq_flags);
 }
 
+/*
+ * Kernel-side entry for hmbird_II 的 hb_bpf_kick_cpu_if_idle() kfunc。
+ *
+ * BPF ops.enqueue() 运行在持有本地 rq->lock 的上下文里，不能直接取目标
+ * rq->lock（wake_up_if_idle() 会形成跨 rq 锁的 ABBA）；走 SCX_KICK_IDLE
+ * 的 irq_work 延迟路径，等 enqueue 释放本地 rq 锁后再判定 idle 并
+ * resched_curr()。
+ */
+void scx_kick_cpu_if_idle(s32 cpu)
+{
+	scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
+}
+
 /**
  * scx_bpf_dsq_nr_queued - Return the number of queued tasks
  * @dsq_id: id of the DSQ

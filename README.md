@@ -75,6 +75,13 @@ tools/hmbird/verify_hmbird.sh          # 真机只读体检：hmbird 到底有�
 
 ## 二代风驰（6.12 sched_ext）
 
+> **当前可开机基线是 D**（`walt_init_mode=no-exports`）：in-tree WALT 代码编进
+> vmlinux 但不导出、不初始化，厂商 `sched-walt.ko` **原样 stock、不空心化**。
+> 下面描述的“让厂商 KO 空心化、由 in-tree WALT 接管”是诊断路径；实测
+> full/init-only/skip-cycle-wait/compile-only/segmented 与 E（no-exports-hollow）
+> 都卡第一屏，已封存，不作为刷机候选。D 的刷写与验收见 `FLASH.md` 和
+> `tools/flash/acceptance/VERIFY_D.md`。
+
 `patch/sched_ext/apply_sched_ext.sh` 把 6.12 的 sched_ext 核心回移到
 6.6.118，并把 `drivers/oplus/sched_ext`（hmbird_II）编进 vmlinux
 （`CONFIG_OPLUS_BSP_SCHED_EXT=y`，不再产出独立 KO）。

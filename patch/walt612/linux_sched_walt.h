@@ -11,6 +11,27 @@
 #include <linux/spinlock_types.h>
 #include <linux/cpumask.h>
 #include <linux/sched/task.h>
+#include <linux/export.h>
+
+/*
+ * CONFIG_WALT_NO_EXPORTS：仍把 6.12 WALT 编进 vmlinux，但不把 in-tree
+ * WALT 的导出（源码里 30 处：29 个与厂商 sched-walt.ko 同名，外加仅在
+ * CONFIG_OPLUS_FEATURE_GEAS 下编译的 game_lpm_disable_cpu）注册进
+ * __ksymtab/__kcrctab。只影响模块符号表；内核内直接引用（包括 WALT 各文件
+ * 之间的调用）不受影响。
+ *
+ * 用于变体 D/E：在“代码已经编进来、但一行都不跑”的前提下，单独拿掉
+ * 导出集，判断同名导出/CRC 是否就是把内核带死的那个变量。
+ */
+#ifdef CONFIG_WALT_NO_EXPORTS
+#define WALT_EXPORT_SYMBOL(sym)
+#define WALT_EXPORT_SYMBOL_GPL(sym)
+#define WALT_EXPORT_PER_CPU_SYMBOL_GPL(sym)
+#else
+#define WALT_EXPORT_SYMBOL(sym) EXPORT_SYMBOL(sym)
+#define WALT_EXPORT_SYMBOL_GPL(sym) EXPORT_SYMBOL_GPL(sym)
+#define WALT_EXPORT_PER_CPU_SYMBOL_GPL(sym) EXPORT_PER_CPU_SYMBOL_GPL(sym)
+#endif
 
 /*
  * 6.6.118 的 GKI task_struct 用 ANDROID_VENDOR_DATA_ARRAY(1, 64) 预留

@@ -12,6 +12,7 @@
 #include <linux/hrtimer.h>
 #include <linux/sched.h>
 #include <linux/math64.h>
+#include <trace/hooks/sched.h>
 
 #include "walt.h"
 #include "trace.h"
@@ -45,7 +46,7 @@ u8 smart_freq_legacy_reason_hyst_ms[LEGACY_SMART_FREQ][WALT_NR_CPUS];
 
 #if IS_ENABLED(CONFIG_OPLUS_FEATURE_GEAS)
 int (*game_lpm_disable_cpu)(int cpu, u64 *timeout) = NULL;
-EXPORT_SYMBOL_GPL(game_lpm_disable_cpu);
+WALT_EXPORT_SYMBOL_GPL(game_lpm_disable_cpu);
 #endif
 
 /**
@@ -195,7 +196,7 @@ struct sched_avg_stats *sched_get_nr_running_avg(void)
 done:
 	return &stats[0];
 }
-EXPORT_SYMBOL_GPL(sched_get_nr_running_avg);
+WALT_EXPORT_SYMBOL_GPL(sched_get_nr_running_avg);
 
 void sched_update_hyst_times(void)
 {
@@ -389,6 +390,18 @@ int sched_lpm_disallowed_time(int cpu, u64 *timeout)
 		return 0; /* shallowest c-state */
 	}
 
+	{
+		int disallow = 0;
+
+		/* hmbird_II 17.0 lpm_disallow_window：prefer_cpu 刚跑过的
+		 * CPU 在窗口内禁止深 C-state。 */
+		trace_android_vh_scx_sched_lpm_disallowed_time(cpu, &disallow);
+		if (disallow) {
+			*timeout = 10 * NSEC_PER_MSEC;
+			return 0; /* shallowest c-state */
+		}
+	}
+
 #if IS_ENABLED(CONFIG_OPLUS_FEATURE_GEAS)
 	if (game_lpm_disable_cpu) {
 		if (game_lpm_disable_cpu(cpu, timeout))
@@ -398,7 +411,7 @@ int sched_lpm_disallowed_time(int cpu, u64 *timeout)
 
 	return INT_MAX; /* don't care */
 }
-EXPORT_SYMBOL_GPL(sched_lpm_disallowed_time);
+WALT_EXPORT_SYMBOL_GPL(sched_lpm_disallowed_time);
 
 void update_smart_freq_legacy_reason_hyst_time(struct walt_sched_cluster *cluster)
 {

@@ -13,6 +13,131 @@ config SCHED_WALT
 	used to guide task placement as well as task frequency requirements
 	for cpufreq governors.
 
+config WALT_INIT_ONLY
+	bool "WALT bring-up control: early init only, do not take over scheduling"
+	depends on SCHED_WALT
+	default n
+	help
+	  Bring-up control variant for the in-tree WALT. walt_init() still builds
+	  the cluster topology, per-cpu walt_rq, /proc/sys/walt and the cycle
+	  counters, but it does not register any scheduling hook (tick, enqueue,
+	  placement, load balance, halt, binder), does not start the drain
+	  thread, does not run the stop_machine task-load pass and does not
+	  register the walt cpufreq governor. WALT therefore keeps its exported
+	  symbols for the vendor KO consumers but never takes over scheduling.
+
+	  This is only for telling "built-in WALT early init hangs the boot"
+	  apart from "WALT hangs the boot once it takes over scheduling".
+	  Normal builds must leave it off.
+
+config WALT_COMPILE_ONLY
+	bool "WALT bring-up control: link into vmlinux without any initialization"
+	depends on SCHED_WALT
+	default n
+	help
+	  Bring-up control variant for the in-tree WALT. The code is still
+	  compiled into vmlinux and all exported symbols stay in the kernel
+	  symbol table (vendor consumers keep binding to the vmlinux copies),
+	  but no initcall is registered: walt_init() never runs, so no
+	  scheduling hook is registered, no cluster or per-cpu walt_rq is
+	  set up, no cycle counter is installed, no sysctl/debugfs node is
+	  created and no walt governor is registered.
+
+	  This answers "is merely having the code, the symbol CRCs and the
+	  struct layouts in vmlinux already fatal, before any WALT code
+	  runs". Normal builds must leave it off.
+
+config WALT_NO_EXPORTS
+	bool "WALT bring-up control: compile in without exporting vendor symbols"
+	depends on SCHED_WALT
+	default n
+	help
+	  Bring-up control variant for the in-tree WALT. The code is still
+	  compiled into vmlinux, but none of the in-tree WALT exports (29
+	  vendor-compatible: walt_rq, sched_ravg_window, waltgov_cb_data,
+	  walt_cl_update_util_ops, walt_trig_cpufreq_update, the walt_* helpers
+	  and cpufreq_walt_* entry points; plus game_lpm_disable_cpu, which is
+	  only compiled with CONFIG_OPLUS_FEATURE_GEAS) are registered in
+	  __ksymtab/__kcrctab. The definitions
+	  stay global, so WALT's own cross-file references still link; only the
+	  module symbol table no longer sees them.
+
+	  Used together with CONFIG_WALT_COMPILE_ONLY=y by variants D/E to test
+	  whether the duplicate export set (same names as the vendor
+	  sched-walt.ko) is what kills the boot. Normal builds must leave it off.
+
+config WALT_CRC_ALIGN
+	bool "WALT bring-up control: align export CRCs with vendor sched-walt.ko"
+	depends on SCHED_WALT
+	depends on MODVERSIONS
+	default n
+	help
+	  Post-link control variant: keep the in-tree WALT exports and rewrite
+	  their __kcrctab entries to the CRCs recorded by the vendor
+	  sched-walt.ko (patch/walt612/vendor_walt_crc.tsv), so vendor consumer
+	  modules built against the stock module accept the vmlinux copies.
+
+	  The rewrite itself is done by tools/walt/align_export_crc.py in CI
+	  after vmlinux is linked; this symbol only records that the package is
+	  the CRC-aligned variant (F). Normal builds must leave it off.
+
+config WALT_SEG_INIT_CLUSTERS
+	bool "WALT early-init segment: initial cluster list"
+	depends on SCHED_WALT
+	default y
+	help
+	  Segment switch for the shared built-in early init path. Turning it
+	  off skips alloc_related_thread_groups(), init_clusters() and
+	  walt_init_tg_pointers(); the later segments normally depend on the
+	  initial cluster list, so bisect from the last segment backwards.
+
+	  Default y: the normal build behaves exactly as before.
+
+config WALT_SEG_UPDATE_TOPOLOGY
+	bool "WALT early-init segment: cluster topology (perf domains first)"
+	depends on SCHED_WALT
+	default y
+	help
+	  Segment switch: schedule rebuild_sd_work and wait for the root
+	  domain perf domains when they are not set up yet, then run
+	  walt_update_cluster_topology() and drop the arch cpufreq
+	  efficiencies. Default y keeps the normal behaviour.
+
+config WALT_SEG_CONFIG
+	bool "WALT early-init segment: walt_config()"
+	depends on SCHED_WALT
+	default y
+	help
+	  Segment switch for walt_config() (early frequency tables/cost
+	  model). Default y keeps the normal behaviour.
+
+config WALT_SEG_CYCLE_COUNTER
+	bool "WALT early-init segment: hardware cycle counter"
+	depends on SCHED_WALT
+	default y
+	help
+	  Segment switch for the cycle-counter part of the early init path:
+	  registering the two platform drivers (qcom,epss / qcom,gclk),
+	  instantiating the /soc/walt devices and blocking in
+	  walt_init_cycle_counter() until a probe completes
+	  walt_get_cycle_counts_cb_completion.
+
+	  Turning it off skips the whole segment, including both driver
+	  registrations, so the early init path never waits on that
+	  completion. WALT keeps running without hardware cycle counters
+	  (the same accounting as a device where no cycle-counter driver
+	  binds). Used to test "the early init hang is that wait".
+
+	  Default y keeps the normal behaviour (wait for the completion).
+
+config WALT_SEG_SYSCTL_DEBUGFS
+	bool "WALT early-init segment: /proc/sys/walt and debugfs"
+	depends on SCHED_WALT
+	default y
+	help
+	  Segment switch for walt_register_sysctl() and
+	  walt_register_debugfs(). Default y keeps the normal behaviour.
+
 config SCHED_WALT_DEBUG
 	tristate "WALT debug module"
 	depends on SCHED_WALT

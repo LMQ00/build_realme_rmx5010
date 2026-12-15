@@ -202,6 +202,20 @@ static void android_vh_fix_prev_keep_slice(void *unused, struct task_struct *p)
 		p->scx.slice = 1000000;
 }
 
+/*
+ * 17.0 的 lpm_disallow_window 消费点：BPF 在 prefer_cpu 路径调用
+ * hb_bpf_lpm_disallow_touch(cpu) 记录时间戳；WALT 的
+ * sched_lpm_disallowed_time() 调这个 vendor hook 询问是否禁止深 C-state。
+ */
+static void android_vh_scx_sched_lpm_disallowed_time_handler(void *unused,
+		int cpu, int *disallow)
+{
+	if (!disallow || hmbird_enable != HMBIRD_II_SCENE)
+		return;
+	if (hmbird_lpm_disallowed_time(cpu))
+		*disallow = 1;
+}
+
 void android_vh_dup_task_struct_handler(void *unused,
 		struct task_struct *tsk, struct task_struct *orig)
 {
@@ -218,6 +232,9 @@ void android_vh_dup_task_struct_handler(void *unused,
 	cpumask_copy(&scx->cpus_mask_back, &orig_scx->cpus_mask_back);
 	scx->need_back = orig_scx->need_back;
 	scx->sched_prop = 0;
+	scx->affinity_mask = 0;
+	scx->user_affinity_mask = 0;
+	scx->affinity_flags = 0;
 }
 
 static void hmbird_task_change_cpumask(struct task_struct *p)
@@ -498,6 +515,8 @@ int hmbird_II_init(void)
 	register_trace_android_vh_dup_task_struct(android_vh_dup_task_struct_handler, NULL);
 	register_trace_android_vh_scx_task_switch_finish(trace_task_change_cpumask, NULL);
 	register_trace_android_vh_scx_set_cpus_allowed(trace_set_cpus_allowed_common, NULL);
+	register_trace_android_vh_scx_sched_lpm_disallowed_time(
+		android_vh_scx_sched_lpm_disallowed_time_handler, NULL);
 #ifdef CONFIG_OPLUS_SYSTEM_KERNEL_QCOM
 	register_trace_android_vh_scx_restore_flags(android_vh_scx_restore_flags, NULL);
 #endif

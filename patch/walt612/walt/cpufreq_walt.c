@@ -28,7 +28,7 @@
 #endif
 
 DEFINE_PER_CPU(struct waltgov_callback *, waltgov_cb_data);
-EXPORT_PER_CPU_SYMBOL_GPL(waltgov_cb_data);
+WALT_EXPORT_PER_CPU_SYMBOL_GPL(waltgov_cb_data);
 DEFINE_PER_CPU(struct waltgov_cpu, waltgov_cpu);
 DEFINE_PER_CPU(struct waltgov_tunables *, cached_tunables);
 
@@ -501,7 +501,7 @@ void walt_cl_update_util_ops(
 	walt_cl_boost_util = cl_boost_util;
 	pr_info("%s updated\n", __func__);
 }
-EXPORT_SYMBOL_GPL(walt_cl_update_util_ops);
+WALT_EXPORT_SYMBOL_GPL(walt_cl_update_util_ops);
 
 void walt_trig_cpufreq_update(int cpu)
 {
@@ -529,7 +529,7 @@ void walt_trig_cpufreq_update(int cpu)
 		waltgov_run_callback(cpu_rq(cpu), WALT_CPUFREQ_BOOST_UPDATE_BIT);
 	}
 }
-EXPORT_SYMBOL_GPL(walt_trig_cpufreq_update);
+WALT_EXPORT_SYMBOL_GPL(walt_trig_cpufreq_update);
 
 static unsigned long waltgov_get_util(struct waltgov_cpu *wg_cpu)
 {
@@ -1222,7 +1222,7 @@ int cpufreq_walt_set_adaptive_freq(unsigned int cpu,
 
 	return -EINVAL;
 }
-EXPORT_SYMBOL_GPL(cpufreq_walt_set_adaptive_freq);
+WALT_EXPORT_SYMBOL_GPL(cpufreq_walt_set_adaptive_freq);
 
 /**
  * cpufreq_walt_get_adaptive_freq() - get the waltgov adaptive freq for cpu
@@ -1259,7 +1259,7 @@ int cpufreq_walt_get_adaptive_freq(unsigned int cpu,
 
 	return -EINVAL;
 }
-EXPORT_SYMBOL_GPL(cpufreq_walt_get_adaptive_freq);
+WALT_EXPORT_SYMBOL_GPL(cpufreq_walt_get_adaptive_freq);
 
 /**
  * cpufreq_walt_reset_adaptive_freq() - reset the waltgov adaptive freq for cpu
@@ -1287,7 +1287,7 @@ int cpufreq_walt_reset_adaptive_freq(unsigned int cpu)
 
 	return 0;
 }
-EXPORT_SYMBOL_GPL(cpufreq_walt_reset_adaptive_freq);
+WALT_EXPORT_SYMBOL_GPL(cpufreq_walt_reset_adaptive_freq);
 
 #define WALTGOV_ATTR_RW(_name)						\
 static struct governor_attr _name =					\

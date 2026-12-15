@@ -1,8 +1,22 @@
 # RMX5010 刷写清单
 
-本文件是 `tools/flash/build_flash_kit.py` 生成产物的示例/占位；仓库不再保存带
-固定 AK3 哈希的清单，避免把旧内核包误当成当前构建。实际刷机时用 CI 的
-`enable_hmbird_ext=true` AK3、原厂 `dtbo.img` 和用户态模块重新生成：
+当前可开机基线是 **D**：`walt_init_mode=no-exports`，in-tree WALT 代码编进
+vmlinux 但**不导出同名符号、不注册 initcall**，厂商 `sched-walt.ko` **原样
+stock、不空心化**，`hmbird_II` 内置，用户态用一加 15 17.0 manager。需要可验收
+整包（dtbo + D 内核 + 17.0 用户态 + feeder + 文档 + sha256 自证）时用：
+
+```bash
+python3 tools/flash/build_accept_kit.py \
+  --stock-dtbo /path/dtbo.img \
+  --ak3 /path/AK3_..._walt-no-exports_BakaSU.zip \
+  --hmbird-userspace /path/hmbird_userspace_ksu-6.6.118-17.zip \
+  --lz4-ksu /path/lz4kds-ksu-6.6.118.zip \
+  --feeder-module /path/hmbird_feeder_ksu-6.6.118.zip \
+  --dtc /path/dtc \
+  --out out/rmx5010-hmbird-kit-d-accept
+```
+
+`build_flash_kit.py` 仍是通用组装器，但它不校验 D 身份；只做通用包时用：
 
 ```bash
 python3 tools/flash/build_flash_kit.py \
@@ -15,37 +29,75 @@ python3 tools/flash/build_flash_kit.py \
 
 要求：
 
-- AK3 必须由本分支 `enable_hmbird_ext=true` 构建，且包内含
-  `hmbird_builtin.txt`（`hmbird_builtin=CONFIG_OPLUS_BSP_SCHED_EXT=y`）；
-  工具会拒绝旧的 `=m` AK3。
-- `dtbo.img` 用设备当前 ROM 的原厂镜像；工具输出整分区 25,165,824 字节并保留
-  `0x703000` 的 AVB0 尾部、更新 AVB 尺寸/摘要。
+- D AK3 必须带 `hmbird_builtin.txt`，且 `walt_init_mode=no-exports`、
+  `walt_vendor_ko=stock`；`build_accept_kit.py` 会逐项拒绝 E/full/init-only 等。
+- `dtbo.img` 用设备当前 ROM 的原厂镜像；输出整分区 25,165,824 字节，保留
+  `0x703000` 的 AVB0 尾部、更新 AVB 尺寸/摘要。D 基线 dtbo 的 sha256 是
+  `9364ec93e092d8b684e8995dd70e0d8f9c055b5f99c21ad697e317d6c6ea22a1`。
 - hmbird_II 已编进内核，清单里不再有独立 hmbird_II 模块；只需用户态
-  `hmbird_userspace_ksu-*.zip`。17.0 模块用 `-17.zip`，16.0 模块保持原文件名。
+  `hmbird_userspace_ksu-*.zip`。17.0 模块用 `-17.zip`。
 - 生成的 `FLASH.md` 会带本次产物的 sha256 与逐分区步骤；以生成版为准。
 
-## WALT：内核内实现，厂商 KO 不再加载
+## WALT：D 保留厂商 KO，in-tree 只编不接管
 
-`enable_hmbird_ext=true` 的 AK3 里 WALT 已换成 6.12 源码进树
-（`CONFIG_SCHED_WALT=y`，见 `patch/walt612/README.md`）。开机后应满足：
+**不要把本节的 D 判据和旧 full/in-tree 包的判据混用。** D 的实测状态是：
 
 ```bash
-adb shell 'su -c "lsmod | grep sched_walt"'            # 有，但 Used by 必须是 0
-adb shell 'su -c "cat /sys/module/sched_walt/initstate"' # live
-adb shell 'su -c "ls /proc/sys/walt"'                    # 存在
-adb shell 'su -c "cat /sys/devices/system/cpu/cpufreq/policy0/scaling_available_governors"'  # 含 walt
-adb shell 'su -c "dmesg | grep \"vendor copy loaded without init\""'
+adb shell 'su -c "grep ^sched_walt /proc/modules"'     # 在，Used by 非 0（D 实测 12；holder 10 个）
+adb shell 'su -c "ls /proc/sys/walt | wc -l"'            # 约 83（80 knob + 3 目录）
+adb shell 'su -c "cat /proc/sys/walt/sched_ravg_window_hmbird; cat /proc/sys/walt/sched_ravg_window_nr_ticks"'  # 0 / 4
+adb shell 'su -c "dmesg | grep -E \"vendor copy loaded without init|walt: init registered\""'  # 都应为空
+adb shell 'su -c "cat /sys/devices/system/cpu/cpufreq/policy0/scaling_available_governors"'   # 含 walt 与 hmbird
 ```
 
-vendor_boot 的 `modules.dep` 把 `ufs_qcom` 等硬挂在 `sched-walt.ko` 上，所以
-本版让它的 insmod 成功、只跳过 init 并摘掉导出（`Used by=0`），
-**不要**因为 `lsmod` 里有 `sched_walt` 就判成旧内核；判据是 dmesg 那条
-`vendor copy loaded without init` 和 `Used by=0`。若 `Used by` 非 0 或没有
-那条日志，说明刷的不是这版内核（或 `CONFIG_SCHED_WALT` 没生效），不要继续
-attach。attach 后的稳定/崩溃判据、观察窗口与下一步见
-`patch/walt612/WALT_VERIFY.md`：崩溃看
-`/data/persist_log/backup/SYSTEM_LAST_KMSG.txt`，**不要**用 pstore 的损坏
-副本和 `persist...panic.count`。
+- D 的 `/proc/sys/walt` 里**没有** `sched_ravg_window`（原厂也没有）；旧
+  `build_flash_kit.py`/旧 D 包 FLASH 里的 20000000 判据是错的，不要再用。
+- 如果 `sched_walt` 不在、或 `Used by=0`、或 dmesg 出现
+  `vendor copy loaded without init`，说明刷到的不是 D（E 空心化 / full 接管 /
+  旧包），不要继续 attach。
+- E（`_walt-no-exports-hollow`）把厂商 KO 的 init 清空后 WALT 永不初始化，
+  consumer 早期访问零状态，卡第一屏；full/init-only/skip-cycle-wait/
+  compile-only/segmented 也都卡。这些只作为诊断变体，不作为刷机候选。
+- attach 后的稳定/崩溃判据：看
+  `/data/persist_log/backup/SYSTEM_LAST_KMSG.txt`，**不要**用 pstore 损坏副本和
+  `persist...panic.count`；场景投喂与失败映射见 D 验收包里的 `VERIFY.md`。
+- 判别变体 D/E/F（`_walt-no-exports`/`_walt-no-exports-hollow`/
+  `_walt-crc-align`）的预期不同：D 的厂商 KO 完全 stock（`Used by` 非 0、没有
+  `vendor copy loaded without init`），E 则没有任何 WALT 导出提供者
+  （`/proc/sys/walt` 不存在）。每个包的 `FLASH.md` 会按包内
+  `hmbird_builtin.txt` 自动改写 §4.1 判据；上机顺序、判定表与下一步见
+  `patch/walt612/WALT_VERIFY.md` §0.4。
+
+## 场景：系统不发 type=1，用 feeder
+
+系统 `sys_hummingbird_scene_config.xml` 里只有相机 `burstcapture`(90) 是
+`hmbird state=true`，4K60(50) 是 false；游戏场景不在表里，framework 也从不发
+`type=1`。要手动让 hmbird 进入场景、确认 attach 后是否接管调频，用
+`tools/hmbird/feeder/` 打出的 `hmbird_feeder` KernelSU 模块：
+
+```bash
+python3 tools/hmbird/build_feeder_module.py \
+  --javac javac \
+  --d8 "$ANDROID_HOME/build-tools/36.0.0/d8" \
+  --android-jar "$ANDROID_HOME/platforms/android-36/android.jar" \
+  --out tmp/feeder
+
+# 手机装模块后
+su -c 'sh /data/adb/modules/hmbird_feeder/feeder.sh status'
+su -c 'sh /data/adb/modules/hmbird_feeder/feeder.sh attach 60'
+# attach 先启动后台 type=9 HMBIRD_SCENE_HEARTBEAT 心跳再发 type=1，6 s 观察窗通过才返回
+su -c 'sh /data/adb/modules/hmbird_feeder/feeder.sh load 3'
+su -c 'sh /data/adb/modules/hmbird_feeder/feeder.sh exit'
+```
+
+成功判据：`attach` 输出 `[PASS]`；`scene_stat` 的 `hmbird_II attach_ret=1`、
+`scx_enabled=1`、governor 切到 `hmbird`，`status` 的客户端心跳 `count_ok` 持续
+增长、`last_ok` ≤2 s；attach 窗口内普通 shell/logcat 不被饿死、
+`manager_hb_stat` 的 `feed_count` 递增且 2.5 s 无 `TIMEOUT`、60 s 不自动 detach；
+`exit` 输出 `bpf_status=4 (detach)`、`detach_ret=1`、`scene.attached=none`、
+`scx_enabled=0`、governor 回 `walt`。仍 5 s 自动 detach 时按 `VERIFY_D.md`
+区分客户端心跳与内核心跳 `manager_hb_stat` 的 `feed_count`/`timeout_count`，
+并确认 AK3 是带 idle-kick 修复的新内核；不要误判成内核回滚。
 
 ## 17.0 manager 与 16.0 回退
 

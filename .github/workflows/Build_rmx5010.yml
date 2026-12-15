@@ -77,6 +77,32 @@ on:
         default: true
         type: boolean
 
+      walt_init_mode:
+        description: "WALT 变体（full/init-only/skip-cycle-wait/compile-only/segmented；no-exports=D 不导出+厂商KO原样；no-exports-hollow=E 不导出+厂商KO空心化；crc-align=F 导出+对齐厂商CRC）"
+        required: false
+        default: 'full'
+        type: choice
+        options:
+          - full
+          - init-only
+          - skip-cycle-wait
+          - compile-only
+          - segmented
+          - no-exports
+          - no-exports-hollow
+          - crc-align
+
+      walt_seg_disable:
+        description: "segmented 变体要关闭的早期初始化段（逗号分隔：init-clusters,update-topology,config,cycle-counter,sysctl-debugfs；留空=全开）"
+        required: false
+        default: ''
+
+      enable_panic_capture:
+        description: "观测包：OOPS/lockup/hung task 转 panic + panic 后 10s 重启，便于 pstore 取证（默认关）"
+        required: false
+        default: false
+        type: boolean
+
 
 jobs:
   build:
@@ -96,6 +122,11 @@ jobs:
       ENABLE_SCX:             ${{ github.event_name == 'push' && 'false' || github.event.inputs.enable_scx }}
       ENABLE_HMBIRD_EXT:      ${{ github.event_name == 'push' && 'true' || github.event.inputs.enable_hmbird_ext }}
       ENABLE_BBG:             ${{ github.event_name == 'push' && 'false' || github.event.inputs.enable_bbg }}
+      WALT_INIT_MODE:         ${{ github.event_name == 'push' && 'full' || github.event.inputs.walt_init_mode }}
+      WALT_SEG_DISABLE:       ${{ github.event.inputs.walt_seg_disable }}
+      WALT_VARIANT_SUFFIX:    ${{ github.event_name != 'push' && format('{0}{1}{2}{3}{4}{5}{6}', github.event.inputs.walt_init_mode == 'init-only' && '_walt-init-only' || '', github.event.inputs.walt_init_mode == 'skip-cycle-wait' && '_walt-skip-cycle-wait' || '', github.event.inputs.walt_init_mode == 'compile-only' && '_walt-compile-only' || '', github.event.inputs.walt_init_mode == 'segmented' && '_walt-segmented' || '', github.event.inputs.walt_init_mode == 'no-exports' && '_walt-no-exports' || '', github.event.inputs.walt_init_mode == 'no-exports-hollow' && '_walt-no-exports-hollow' || '', github.event.inputs.walt_init_mode == 'crc-align' && '_walt-crc-align' || '') || '' }}
+      PANIC_CAPTURE:          ${{ github.event_name != 'push' && github.event.inputs.enable_panic_capture == 'true' && '1' || '0' }}
+      PANIC_SUFFIX:           ${{ github.event_name != 'push' && github.event.inputs.enable_panic_capture == 'true' && '_panic-capture' || '' }}
     outputs:
       ksuver: ${{ steps.ksu_step.outputs.ksuver }}
     steps:
@@ -112,8 +143,10 @@ jobs:
           python3 -m py_compile tools/flash/build_flash_kit.py
           python3 -m py_compile tools/hmbird/build_userspace_module.py
           python3 -m py_compile tools/hmbird/check_btf_tracepoints.py
+          python3 -m py_compile tools/walt/align_export_crc.py
           python3 -m unittest discover -s tools/dtbo -p 'test_*.py' 
           python3 -m unittest discover -s tools/flash -p 'test_*.py'
+          python3 -m unittest discover -s tools/walt -p 'test_*.py'
           python3 -m py_compile tools/hmbird/build_userspace_module.py
           python3 -m unittest discover -s tools/hmbird -p 'test_*.py'
           sh -n tools/hmbird/verify_hmbird.sh
@@ -460,6 +493,10 @@ jobs:
 
       - name: 🔧 Port 6.12 WALT into tree (WALT × sched_ext 共存)
         if: ${{ env.ENABLE_HMBIRD_EXT == 'true' }}
+        env:
+          WALT_INIT_ONLY: ${{ env.WALT_INIT_MODE == 'init-only' && '1' || '0' }}
+          WALT_SEG_DISABLE: ${{ env.WALT_SEG_DISABLE }}
+          PANIC_CAPTURE: ${{ env.PANIC_CAPTURE }}
         run: |
           set -euo pipefail
           cd kernel_workspace
@@ -917,6 +954,28 @@ jobs:
           ccache -s
       
 
+      - name: 🔧 Align WALT export CRCs (变体 F：对齐厂商 sched-walt.ko)
+        if: ${{ env.ENABLE_HMBIRD_EXT == 'true' && env.WALT_INIT_MODE == 'crc-align' }}
+        run: |
+          set -euo pipefail
+          export PATH="$GITHUB_WORKSPACE/kernel_workspace/clang18/bin:$GITHUB_WORKSPACE/kernel_workspace/build-tools/bin:$PATH"
+          cd kernel_workspace/common
+          CRC_TABLE="$GITHUB_WORKSPACE/patch/walt612/vendor_walt_crc.tsv"
+          OBJCOPY=$(command -v llvm-objcopy || command -v llvm-objcopy-18 || true)
+          [ -n "$OBJCOPY" ] || { echo "::error::找不到 llvm-objcopy（clang18 工具链）"; exit 1; }
+          python3 "$GITHUB_WORKSPACE/tools/walt/align_export_crc.py" \
+            --vmlinux out/vmlinux --crc-table "$CRC_TABLE" --dry-run
+          python3 "$GITHUB_WORKSPACE/tools/walt/align_export_crc.py" \
+            --vmlinux out/vmlinux --crc-table "$CRC_TABLE"
+          # 不能 rm Image 再 make：vmlinux 目标带 FORCE，make 会重新 link，把
+          # 刚写进 __kcrctab 的 CRC 覆盖掉。直接按 arch/arm64/boot/Makefile
+          # 的同一组 objcopy flags 从已改写的 vmlinux 生成 Image。
+          "$OBJCOPY" -O binary -R .note -R .note.gnu.build-id -R .comment -S \
+            out/vmlinux out/arch/arm64/boot/Image
+          python3 "$GITHUB_WORKSPACE/tools/walt/align_export_crc.py" \
+            --vmlinux out/vmlinux --crc-table "$CRC_TABLE" \
+            --image out/arch/arm64/boot/Image --check
+
       - name: 🧪 Check hmbird symbols (核对风驰符号)
         if: ${{ env.ENABLE_SCX == 'true' && env.ENABLE_HMBIRD_EXT != 'true' }}
         run: |
@@ -959,18 +1018,42 @@ jobs:
                    hb_bpf_cfg_camera_sub_scene hb_bpf_cfg_uclamp_ctrl_get \
                    hb_bpf_consume_wake_boost hb_bpf_disallow_run_rq \
                    hb_bpf_get_allow_mask hb_bpf_get_hmbird_feature_param \
-                   hb_bpf_sched_prop_update_masked; do
+                   hb_bpf_sched_prop_update_masked \
+                   hmbird_get_topapp_boost_tbl hmbird_sched_taskset_affinity \
+                   get_hmbird_feature_param cfg_lpm_disallow_window_get; do
             if ! grep -q " $s$" out/System.map; then
               echo "::error::System.map 缺少内置 hmbird_II 符号 $s（CONFIG_OPLUS_BSP_SCHED_EXT 不是 y？）"
               exit 1
             fi
             grep " $s$" out/System.map
           done
+          # 17.0 的 lpm_disallow_window 消费 hook：缺失时节点只是存数。
+          if ! grep -q " __tracepoint_android_vh_scx_sched_lpm_disallowed_time$" out/System.map; then
+            echo "::error::System.map 缺少 __tracepoint_android_vh_scx_sched_lpm_disallowed_time（lpm_disallow_hook.patch 没应用？）"
+            exit 1
+          fi
+          grep -q 'trace_android_vh_scx_sched_lpm_disallowed_time' kernel/sched/walt/sched_avg.c || {
+            echo "::error::WALT sched_lpm_disallowed_time 没有调用 lpm disallow hook"
+            exit 1
+          }
           if ! grep -qx "CONFIG_OPLUS_BSP_SCHED_EXT=y" out/.config; then
             echo "::error::CONFIG_OPLUS_BSP_SCHED_EXT 不是 y，hmbird_II 没编进 vmlinux"
             exit 1
           fi
           grep -x "CONFIG_OPLUS_BSP_SCHED_EXT=y" out/.config
+          # 17.0 sysctl 节点补件：源码与链接产物都要有，避免只注册空壳。
+          for node in topapp_boost lpm_disallow_window prefer_pri \
+                      prefer_preempt2pri prefer_cpu2pri boost_uclamp taskset_affinity \
+                      preempt_protect_threshold; do
+            if ! grep -q "procname.*\"$node\"" drivers/oplus/sched_ext/hmbird_II/hmbird_II_sysctl.c; then
+              echo "::error::hmbird_II_sysctl.c 缺少 17.0 节点 $node"
+              exit 1
+            fi
+          done
+          grep -q 'hmbird_II/hmbird_feature_ctl_params' drivers/oplus/sched_ext/hmbird_II/hmbird_II_sysctl.c || {
+            echo "::error::缺少 hmbird_feature_ctl_params 目录注册"
+            exit 1
+          }
           # libhmbird_v2 的 struct_ops 带 cgroup_init；确认它进了内核 BTF。
           # pahole 由 build-tools.zip 提供，不在 runner 默认 PATH。
           PAHOLE="${GITHUB_WORKSPACE}/kernel_workspace/build-tools/bin/pahole"
@@ -1012,6 +1095,64 @@ jobs:
             echo "::error::verifier_jne_bounds.patch 没应用（kernel/bpf/verifier.c）"
             exit 1
           }
+          # D 基线真机 double list_add 的回归闸门（见
+          # patch/sched_ext/ROLLBACK_DOUBLE_ADD.md）：stock sched-walt.ko /
+          # sched_assist.ko 的 next-task 替换没有 task_on_scx() 过滤，会把 ext
+          # 任务塞给 fair；fair 的 MRU list_move 必须在 se->on_rq 时才能做。
+          python3 - <<'PY' || exit 1
+          import re, sys
+          src = open("kernel/sched/fair.c", encoding="utf-8").read()
+          n = src.count("trace_android_rvh_replace_next_task_fair(")
+          if n != 1:
+              print("::error::fair.c 直接调用 replace_next_task_fair %d 处（期望 1：只在 wrapper 内）" % n)
+              sys.exit(1)
+          m = re.search(r"static inline void\s*\n?fair_pick_replace_next_task\(.*?\n\}\n", src, re.S)
+          if not m or "if (!scx_enabled())" not in m.group(0):
+              print("::error::fair_pick_replace_next_task() 缺少 !scx_enabled() 判据")
+              sys.exit(1)
+          parts = src.split("done: __maybe_unused;", 1)
+          if len(parts) != 2:
+              print("::error::fair.c 找不到 pick_next_task_fair() 的 done 标签")
+              sys.exit(1)
+          tail = parts[1].split("#endif", 1)[0]
+          if ("if (p->se.on_rq)" not in tail or
+                  "list_move(&p->se.group_node, &rq->cfs_tasks)" not in tail):
+              print("::error::pick_next_task_fair() 的 MRU list_move 没有 se->on_rq 守卫")
+              sys.exit(1)
+          print("fair cfs_tasks 双插闸门：wrapper + on_rq 守卫 在位")
+          PY
+          # scx 开启窗口普通任务不派发的回归闸门（见
+          # patch/sched_ext/SCX_DISPATCH_STARVE.md）：17.0 hmbird_II BPF 调度器
+          # 在 enqueue 里对远端 per-CPU DSQ 调 hb_bpf_kick_cpu_if_idle()，空实现
+          # 会让 idle CPU 永远不进入 balance_scx()->dispatch()，普通 SCHED_OTHER
+          # 任务不运行，manager 5s 看门狗自动 detach。必须走 sched_ext 的
+          # SCX_KICK_IDLE（irq_work 延迟取目标 rq 锁），不能直接 wake_up_if_idle
+          # 或留空。
+          python3 - <<'PY' || exit 1
+          import re, sys
+          ext = open("kernel/sched/ext.c", encoding="utf-8").read()
+          m = re.search(r"void\s+scx_kick_cpu_if_idle\(s32 cpu\)\s*\{(.*?)\n\}", ext, re.S)
+          if not m or "scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE)" not in m.group(1):
+              print("::error::ext.c 的 scx_kick_cpu_if_idle() 没有走 scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE)")
+              sys.exit(1)
+          kfunc = open("drivers/oplus/sched_ext/hmbird_kfunc.c", encoding="utf-8").read()
+          m = re.search(r"__bpf_kfunc void hb_bpf_kick_cpu_if_idle\(int cpu\)\s*\{(.*?)\n\}", kfunc, re.S)
+          if not m or "scx_kick_cpu_if_idle(cpu)" not in m.group(1):
+              print("::error::hb_bpf_kick_cpu_if_idle() 没有调用 scx_kick_cpu_if_idle(cpu)（idle kick 退回空实现？）")
+              sys.exit(1)
+          # 6.6 core 的 balance 范围漏 ext：prev 为 idle 时 put_prev_task_balance()
+          # 循环为空，balance_scx()->ops.dispatch() 不执行；且 scx_switched_all()
+          # 后不跳过 fair 时 balance_fair() 返回 1 会截断 balance_scx()。普通
+          # SCHED_OTHER 任务因此卡在 per-cluster DSQ。
+          core = open("kernel/sched/core.c", encoding="utf-8").read()
+          m = re.search(r"static void put_prev_task_balance\(.*?\n\}", core, re.S)
+          if (not m or "scx_enabled() && prev->sched_class > &ext_sched_class" not in m.group(0)
+                  or "&ext_sched_class : prev->sched_class" not in m.group(0)
+                  or "class == &fair_sched_class && scx_switched_all()" not in m.group(0)):
+              print("::error::put_prev_task_balance() 缺少 scx_enabled() 保护的 ext 起点钳位或 scx_switched_all 跳过 fair")
+              sys.exit(1)
+          print("scx idle kick 闸门与 ext balance 范围闸门在位")
+          PY
           # 让 stock vendor_boot 的首阶段 KO 能过 check_version()；缺了这两项，
           # ufs/iommu/clk/pinctrl 会被 module_layout 拒绝，/data 挂不上。
           for cfg in "CONFIG_MODVERSIONS=y" "CONFIG_MODULE_FORCE_LOAD=y"; do
@@ -1052,15 +1193,36 @@ jobs:
             fi
             grep -x "$cfg" out/.config
           done
-          for sym in walt_update_task_ravg fixup_cumulative_runnable_avg update_history \
-                     walt_irq_work walt_module_init sched_ravg_window waltgov_cb_data \
-                     walt_trig_cpufreq_update walt_cl_update_util_ops; do
-            if ! grep -q " $sym$" out/System.map; then
-              echo "::error::System.map 缺少 WALT 符号 $sym"
-              exit 1
-            fi
-            grep " $sym$" out/System.map
-          done
+          # init-only 对照包不注册调度 hook，tick/enqueue 路径上的
+          # walt_update_task_ravg/fixup_cumulative_runnable_avg/update_history/
+          # walt_irq_work 会被链接器当作无引用代码回收；full 包必须全在。
+          # compile-only / 变体 D/E 不注册 initcall，walt_module_init 本身也
+          # 可能被链接器回收：只校验导出面或“代码仍在”。
+          case "${WALT_INIT_MODE:-full}" in
+            compile-only|no-exports|no-exports-hollow) ;;
+            *)
+              for sym in walt_module_init sched_ravg_window waltgov_cb_data \
+                         walt_trig_cpufreq_update walt_cl_update_util_ops; do
+                if ! grep -q " $sym$" out/System.map; then
+                  echo "::error::System.map 缺少 WALT 符号 $sym"
+                  exit 1
+                fi
+                grep " $sym$" out/System.map
+              done
+              ;;
+          esac
+          case "${WALT_INIT_MODE:-full}" in
+            full|segmented|skip-cycle-wait|crc-align)
+              for sym in walt_update_task_ravg fixup_cumulative_runnable_avg \
+                         update_history walt_irq_work; do
+                if ! grep -q " $sym$" out/System.map; then
+                  echo "::error::System.map 缺少 WALT 调度路径符号 $sym"
+                  exit 1
+                fi
+                grep " $sym$" out/System.map
+              done
+              ;;
+          esac
           SCX_FILTERS=$(grep -c 'task_on_scx' kernel/sched/walt/walt.c || true)
           if [ "${SCX_FILTERS:-0}" -lt 20 ]; then
             echo "::error::kernel/sched/walt/walt.c 的 task_on_scx 过滤只有 ${SCX_FILTERS:-0} 处（期望 >=20）"
@@ -1078,9 +1240,28 @@ jobs:
                   print("::error::%s() 里没有 task_on_scx() 过滤" % fn)
                   sys.exit(1)
           PY
-          grep -n 'vendor copy loaded without init' kernel/module/main.c
-          grep -n 'mod->init = NULL' kernel/module/main.c
-          grep -n 'mod->num_syms = 0' kernel/module/main.c
+          case "${WALT_INIT_MODE:-full}" in
+            no-exports)
+              # 变体 D：厂商 KO 必须保持 stock，不能有空心化代码。
+              for pat in 'vendor copy loaded without init' 'mod->init = NULL' \
+                         'mod->num_syms = 0'; do
+                if grep -q "$pat" kernel/module/main.c; then
+                  echo "::error::变体 D 不应空心化厂商 sched_walt.ko（命中：$pat）"
+                  exit 1
+                fi
+              done
+              echo "变体 D：kernel/module/main.c 未空心化（厂商 KO stock）"
+              ;;
+            *)
+              grep -n 'vendor copy loaded without init' kernel/module/main.c
+              grep -n 'mod->init = NULL' kernel/module/main.c
+              grep -n 'mod->num_syms = 0' kernel/module/main.c
+              if grep -q 'info->mod->init' kernel/module/main.c; then
+                echo "::error::厂商 init 不能用 early_mod_check 清（会被 apply_relocations 写回）"
+                exit 1
+              fi
+              ;;
+          esac
           # struct walt_rq 的厂商 BTF 偏移（bit 1216/1280/1344）与 size 664 由
           # walt_module_init() 的 BUILD_BUG_ON 在编译期锁定；这里显式回显。
           for off in 152 160 168; do
@@ -1090,13 +1271,300 @@ jobs:
             }
           done
           grep -n 'sizeof(struct walt_rq) != 664' kernel/sched/walt/walt.c
-          if grep -q 'info->mod->init' kernel/module/main.c; then
-            echo "::error::厂商 init 不能用 early_mod_check 清（会被 apply_relocations 写回）"
-            exit 1
-          fi
           if ! grep -q 'do_enqueue_task(rq, p, SCX_ENQ_LAST, -1)' kernel/sched/ext.c; then
             echo "::error::put_prev_task_scx 缺少 6.12 的 SCX_ENQ_LAST 分支"
             exit 1
+          fi
+          # 导出表：普通变体要保留厂商 consumer 需要的 __ksymtab_*；变体 D/E
+          # 必须一个都没有（精确比对 in-tree WALT 的全部 30 个导出）。
+          # 29 个与厂商 sched-walt.ko 同名的导出（vendor_walt_crc.tsv 的全集）；
+          # game_lpm_disable_cpu 只在 CONFIG_OPLUS_FEATURE_GEAS 下编译，本树没开，
+          # 不能放进 F 的“必须存在”列表。
+          WALT_VENDOR_EXPORTS="walt_rq sched_ravg_window waltgov_cb_data \
+            walt_cl_update_util_ops walt_trig_cpufreq_update \
+            sched_set_boost set_task_boost should_boost_bus_dcvs \
+            sched_get_nr_running_avg sched_lpm_disallowed_time \
+            sched_walt_oscillate core_ctl_set_boost \
+            core_ctl_notifier_register core_ctl_notifier_unregister \
+            walt_pause_cpus walt_partial_pause_cpus walt_resume_cpus \
+            walt_partial_resume_cpus walt_get_cpus_in_state1 \
+            walt_get_halted_cpus walt_set_cpus_taken walt_unset_cpus_taken \
+            walt_get_cpus_taken walt_set_enforce_high_irq_cpus \
+            walt_unset_enforce_high_irq_cpus walt_get_enforce_high_irq_cpus \
+            cpufreq_walt_set_adaptive_freq cpufreq_walt_get_adaptive_freq \
+            cpufreq_walt_reset_adaptive_freq"
+          WALT_GEAS_EXPORTS="game_lpm_disable_cpu"
+          case "${WALT_INIT_MODE:-full}" in
+            no-exports|no-exports-hollow)
+              for sym in $WALT_VENDOR_EXPORTS $WALT_GEAS_EXPORTS; do
+                if grep -q " __ksymtab_$sym$" out/System.map; then
+                  echo "::error::变体 D/E 仍在导出 __ksymtab_$sym（CONFIG_WALT_NO_EXPORTS 没生效）"
+                  exit 1
+                fi
+              done
+              # 代码必须仍编进 vmlinux：walt_rq 定义在，只是没有 __ksymtab。
+              grep -q " walt_rq$" out/System.map || {
+                echo "::error::变体 D/E 的 WALT 代码没编进 vmlinux（缺 walt_rq 定义）"
+                exit 1
+              }
+              grep " walt_rq$" out/System.map
+              grep -qx 'CONFIG_WALT_COMPILE_ONLY=y' out/.config || {
+                echo "::error::变体 D/E 缺少 CONFIG_WALT_COMPILE_ONLY=y（会注册 initcall）"
+                exit 1
+              }
+              grep -qx 'CONFIG_WALT_NO_EXPORTS=y' out/.config || {
+                echo "::error::变体 D/E 缺少 CONFIG_WALT_NO_EXPORTS=y"
+                exit 1
+              }
+              grep -qx '# CONFIG_WALT_CRC_ALIGN is not set' out/.config
+              echo "变体 D/E：WALT 导出全部不在 __ksymtab（默认 29 个同名 + GEAS 条件符号），代码仍在 vmlinux"
+              ;;
+            crc-align)
+              for sym in $WALT_VENDOR_EXPORTS; do
+                if ! grep -q " __ksymtab_$sym$" out/System.map; then
+                  echo "::error::变体 F 缺少导出 __ksymtab_$sym"
+                  exit 1
+                fi
+              done
+              grep -qx 'CONFIG_WALT_CRC_ALIGN=y' out/.config
+              grep -qx '# CONFIG_WALT_NO_EXPORTS is not set' out/.config
+              python3 "$GITHUB_WORKSPACE/tools/walt/align_export_crc.py" \
+                --vmlinux out/vmlinux \
+                --crc-table "$GITHUB_WORKSPACE/patch/walt612/vendor_walt_crc.tsv" \
+                --image out/arch/arm64/boot/Image --check
+              ;;
+            *)
+              for sym in walt_rq sched_ravg_window waltgov_cb_data \
+                         walt_cl_update_util_ops walt_trig_cpufreq_update; do
+                if ! grep -q " __ksymtab_$sym$" out/System.map; then
+                  echo "::error::System.map 缺少导出 __ksymtab_$sym"
+                  exit 1
+                fi
+                grep " __ksymtab_$sym$" out/System.map
+              done
+              grep -qx '# CONFIG_WALT_NO_EXPORTS is not set' out/.config
+              ;;
+          esac
+          # built-in 早期初始化：同步 initcall、静态 cluster 链表、cycle-counter
+          # 驱动在 topology 建立后注册且 probe 在空拓扑上 -EPROBE_DEFER。
+          grep -n '^late_initcall_sync(walt_module_init);$' kernel/sched/walt/walt.c
+          grep -n '^LIST_HEAD(cluster_head);$' kernel/sched/walt/walt.c
+          grep -n 'return -EPROBE_DEFER' kernel/sched/walt/walt_cpufreq_cycle_cntr_driver.c
+          grep -n 'return -EPROBE_DEFER' kernel/sched/walt/walt_gclk_cycle_counter_driver.c
+          grep -n 'if (IS_ENABLED(CONFIG_WALT_INIT_ONLY))' kernel/sched/walt/walt.c
+          # 分段早期初始化骨架：五段都必须有独立开关，编译期默认全开保持现状。
+          for guard in CONFIG_WALT_SEG_INIT_CLUSTERS CONFIG_WALT_SEG_UPDATE_TOPOLOGY \
+                       CONFIG_WALT_SEG_CONFIG CONFIG_WALT_SEG_CYCLE_COUNTER \
+                       CONFIG_WALT_SEG_SYSCTL_DEBUGFS; do
+            grep -n "IS_ENABLED($guard)" kernel/sched/walt/walt.c
+          done
+          grep -n 'CONFIG_WALT_SEG_CYCLE_COUNTER=n' kernel/sched/walt/walt.c
+          grep -n 'CONFIG_WALT_COMPILE_ONLY' kernel/sched/walt/walt.c
+          python3 - <<'PY' || exit 1
+          import re, sys
+          src = open("kernel/sched/walt/walt.c", encoding="utf-8").read()
+          m = re.search(r"static void walt_init\(struct work_struct \*work\)\s*\{(.*?)\n\}", src, re.S)
+          if not m:
+              print("::error::找不到 walt_init() 函数体")
+              sys.exit(1)
+          body = m.group(1)
+          order = [body.find(x) for x in (
+              "walt_update_cluster_topology();",
+              "walt_cpufreq_cycle_cntr_driver_register();",
+              "walt_gclk_cycle_counter_driver_register();",
+              "walt_init_cycle_counter();")]
+          if -1 in order or order != sorted(order):
+              print("::error::cycle-counter 驱动必须在 walt_update_cluster_topology() 之后、walt_init_cycle_counter() 之前注册")
+              sys.exit(1)
+          # walt_init() 会睡眠（might_sleep/wait_for_completion/stop_machine），
+          # 只能跑在 work 里；tracepoint hook 是 preempt_disable 上下文。
+          h = re.search(r"static void android_vh_update_topology_flags_workfn\([^)]*\)\s*\{(.*?)\n\}", src, re.S)
+          if not h:
+              print("::error::找不到 topology hook 回调")
+              sys.exit(1)
+          if "walt_init(NULL)" in src or "walt_init(NULL)" in h.group(1):
+              print("::error::topology hook/initcall 不能同步调用 walt_init()（scheduling while atomic / 等用户态加载 cpufreq）")
+              sys.exit(1)
+          if "schedule_work(&walt_init_work);" not in h.group(1):
+              print("::error::topology hook 没有排队 walt_init_work")
+              sys.exit(1)
+          mi = re.search(r"static int (?:__maybe_unused )?walt_module_init\(void\)\s*\{(.*?)\n\}", src, re.S)
+          if not mi:
+              print("::error::找不到 walt_module_init() 函数体")
+              sys.exit(1)
+          # built-in 仍然必须注册 topology hook，否则 walt_init() 永远不会
+          # 被 cpufreq policy 创建后的 arch_topology 回调触发。
+          if "register_trace_android_vh_update_topology_flags_workfn(" not in mi.group(1):
+              print("::error::walt_module_init() 没有注册 topology hook")
+              sys.exit(1)
+          if "if (topology_update_done && walt_cpufreq_policies_ready())" not in mi.group(1):
+              print("::error::built-in 补排队缺少 cpufreq policy 就绪判据（policy 未就绪时 WALT_PANIC）")
+              sys.exit(1)
+          if "walt_cpufreq_policies_ready(void)" not in src:
+              print("::error::缺少 walt_cpufreq_policies_ready() 实现")
+              sys.exit(1)
+          # 对照变体只跳过“接管调度”，不能把 hook 注册/initcall 也跳过。
+          if "walt: init registered:" not in mi.group(1):
+              print("::error::walt_module_init() 缺少可观测的启动日志")
+              sys.exit(1)
+          # 只编不初始化（compile-only）：该分支必须是空块（不注册 initcall），
+          # late_initcall_sync 只能落在普通 built-in 的 #else 分支里。
+          i = src.find("#elif IS_ENABLED(CONFIG_WALT_COMPILE_ONLY)")
+          j = src.find("\n#else", i) if i >= 0 else -1
+          if i < 0 or j < 0:
+              print("::error::缺少 compile-only 的 #elif 分支（不能注册 initcall）")
+              sys.exit(1)
+          code = [l for l in src[i:j].splitlines()[1:]
+                  if l.strip() and not l.strip().startswith(("/*", "*", "*/", "//"))]
+          if code:
+              print("::error::compile-only 分支不能注册 initcall: %r" % code)
+              sys.exit(1)
+          late = src.find("late_initcall_sync(walt_module_init);")
+          if late < 0 or late < j:
+              print("::error::late_initcall_sync 必须只在普通 built-in 分支注册")
+              sys.exit(1)
+          PY
+          # WALT 初始化变体：开关必须真的落进 out/.config（不只看传到脚本的
+          # 环境变量），并按变体互斥；分段的关闭项也要能在 .config 里看到。
+          seg_cfg() {
+            case "$1" in
+              init-clusters)   echo CONFIG_WALT_SEG_INIT_CLUSTERS ;;
+              update-topology) echo CONFIG_WALT_SEG_UPDATE_TOPOLOGY ;;
+              config)          echo CONFIG_WALT_SEG_CONFIG ;;
+              cycle-counter)   echo CONFIG_WALT_SEG_CYCLE_COUNTER ;;
+              sysctl-debugfs)  echo CONFIG_WALT_SEG_SYSCTL_DEBUGFS ;;
+              *) return 1 ;;
+            esac
+          }
+          WALT_SEG_OFF=""
+          case "${WALT_INIT_MODE:-full}" in
+            init-only)
+              grep -qx 'CONFIG_WALT_INIT_ONLY=y' out/.config || {
+                echo "::error::对照变体缺少 CONFIG_WALT_INIT_ONLY=y"
+                exit 1
+              }
+              grep -qx '# CONFIG_WALT_COMPILE_ONLY is not set' out/.config || {
+                echo "::error::init-only 与 compile-only 开关互斥"
+                exit 1
+              }
+              ;;
+            skip-cycle-wait)
+              WALT_SEG_OFF="cycle-counter"
+              grep -qx '# CONFIG_WALT_INIT_ONLY is not set' out/.config
+              grep -qx '# CONFIG_WALT_COMPILE_ONLY is not set' out/.config
+              ;;
+            compile-only)
+              grep -qx 'CONFIG_WALT_COMPILE_ONLY=y' out/.config || {
+                echo "::error::compile-only 变体缺少 CONFIG_WALT_COMPILE_ONLY=y"
+                exit 1
+              }
+              grep -qx '# CONFIG_WALT_INIT_ONLY is not set' out/.config || {
+                echo "::error::init-only 与 compile-only 开关互斥"
+                exit 1
+              }
+              ;;
+            no-exports|no-exports-hollow)
+              grep -qx 'CONFIG_WALT_COMPILE_ONLY=y' out/.config || {
+                echo "::error::变体 D/E 缺少 CONFIG_WALT_COMPILE_ONLY=y"
+                exit 1
+              }
+              grep -qx 'CONFIG_WALT_NO_EXPORTS=y' out/.config || {
+                echo "::error::变体 D/E 缺少 CONFIG_WALT_NO_EXPORTS=y"
+                exit 1
+              }
+              grep -qx '# CONFIG_WALT_INIT_ONLY is not set' out/.config
+              ;;
+            crc-align)
+              grep -qx 'CONFIG_WALT_CRC_ALIGN=y' out/.config || {
+                echo "::error::变体 F 缺少 CONFIG_WALT_CRC_ALIGN=y"
+                exit 1
+              }
+              grep -qx '# CONFIG_WALT_NO_EXPORTS is not set' out/.config
+              grep -qx '# CONFIG_WALT_COMPILE_ONLY is not set' out/.config
+              grep -qx '# CONFIG_WALT_INIT_ONLY is not set' out/.config
+              ;;
+            segmented)
+              grep -qx '# CONFIG_WALT_INIT_ONLY is not set' out/.config
+              grep -qx '# CONFIG_WALT_COMPILE_ONLY is not set' out/.config
+              WALT_SEG_OFF=$(printf '%s' "${WALT_SEG_DISABLE:-}" | tr ', ' '\n\n' | sed '/^$/d')
+              for seg in $WALT_SEG_OFF; do
+                seg_cfg "$seg" >/dev/null || {
+                  echo "::error::WALT_SEG_DISABLE 里有未知段名 $seg"
+                  exit 1
+                }
+                echo "segmented 关闭段：$seg"
+              done
+              ;;
+            *)
+              grep -qx '# CONFIG_WALT_INIT_ONLY is not set' out/.config || {
+                echo "::error::默认构建误开了 CONFIG_WALT_INIT_ONLY"
+                exit 1
+              }
+              grep -qx '# CONFIG_WALT_COMPILE_ONLY is not set' out/.config || {
+                echo "::error::默认构建误开了 CONFIG_WALT_COMPILE_ONLY"
+                exit 1
+              }
+              grep -qx '# CONFIG_WALT_NO_EXPORTS is not set' out/.config || {
+                echo "::error::默认构建误开了 CONFIG_WALT_NO_EXPORTS"
+                exit 1
+              }
+              grep -qx '# CONFIG_WALT_CRC_ALIGN is not set' out/.config || {
+                echo "::error::默认构建误开了 CONFIG_WALT_CRC_ALIGN"
+                exit 1
+              }
+              ;;
+          esac
+          for seg in init-clusters update-topology config cycle-counter sysctl-debugfs; do
+            cfg=$(seg_cfg "$seg")
+            off=0
+            for seg_off in $WALT_SEG_OFF; do
+              [ "$seg_off" = "$seg" ] && off=1
+            done
+            if [ "$off" = "1" ]; then
+              grep -qx "# $cfg is not set" out/.config || {
+                echo "::error::$cfg 没按变体关掉（开关与配置不一致）"
+                exit 1
+              }
+              grep -x "# $cfg is not set" out/.config
+            else
+              grep -qx "$cfg=y" out/.config || {
+                echo "::error::out/.config 缺少 $cfg=y"
+                exit 1
+              }
+              grep -x "$cfg=y" out/.config
+            fi
+          done
+          grep -qx 'CONFIG_SCHED_WALT=y' out/.config
+          # 观测包（E2，输入 enable_panic_capture=true）：oops/lockup/hung task
+          # 全部转 panic、panic 后 10s 自动重启，并把 pstore 的前置配置固定住。
+          if [ "${PANIC_CAPTURE:-0}" = "1" ]; then
+            for cfg in CONFIG_PANIC_ON_OOPS=y CONFIG_PANIC_TIMEOUT=10 \
+                       CONFIG_BOOTPARAM_SOFTLOCKUP_PANIC=y \
+                       CONFIG_BOOTPARAM_HUNG_TASK_PANIC=y \
+                       CONFIG_PSTORE=y CONFIG_PSTORE_RAM=y CONFIG_PSTORE_CONSOLE=y; do
+              if ! grep -qx "$cfg" out/.config; then
+                echo "::error::E2 观测包缺少 $cfg（开关与配置不一致）"
+                exit 1
+              fi
+              grep -x "$cfg" out/.config
+            done
+            # WALT_PANIC 是 BUG_ON(condition)；PANIC_ON_OOPS=y 时内容必须在
+            # auto.conf 里落成 PANIC_ON_OOPS_VALUE=1，BUG_ON 才会走 oops→panic。
+            if ! grep -qx 'CONFIG_PANIC_ON_OOPS_VALUE=1' out/include/config/auto.conf; then
+              echo "::error::PANIC_ON_OOPS 没有生效（auto.conf 缺 PANIC_ON_OOPS_VALUE=1）"
+              exit 1
+            fi
+            grep -x 'CONFIG_PANIC_ON_OOPS_VALUE=1' out/include/config/auto.conf
+            grep -n 'BUG_ON(condition)' kernel/sched/walt/walt.h
+            grep -n 'panic_on_oops' kernel/panic.c
+          else
+            for cfg in CONFIG_PANIC_TIMEOUT=10 CONFIG_BOOTPARAM_SOFTLOCKUP_PANIC=y \
+                       CONFIG_BOOTPARAM_HUNG_TASK_PANIC=y; do
+              if grep -qx "$cfg" out/.config; then
+                echo "::error::默认构建误开了观测配置 $cfg（开关与配置不一致）"
+                exit 1
+              fi
+            done
           fi
 
       - name: 🧪 ABI precheck (刷机前 ABI 预检)
@@ -1219,14 +1687,61 @@ jobs:
           set -euo pipefail
           # GitHub artifact 会把 AnyKernel3/ 目录整体打成 AK3 zip，
           # 所以标记文件直接放进目录，不要试图找内层 zip。
+          WALT_MODE="${WALT_INIT_MODE:-full}"
+          WALT_SEG_OFF=""
+          case "$WALT_MODE" in
+            skip-cycle-wait)
+              WALT_SEG_OFF="cycle-counter"
+              ;;
+            segmented)
+              WALT_SEG_OFF=$(printf '%s' "${WALT_SEG_DISABLE:-}" | tr ', ' '\n\n' | sed '/^$/d' | paste -sd, -)
+              ;;
+          esac
           printf 'hmbird_builtin=CONFIG_OPLUS_BSP_SCHED_EXT=y\n' \
             > AnyKernel3/hmbird_builtin.txt
+          printf 'walt_init_mode=%s\n' "$WALT_MODE" \
+            >> AnyKernel3/hmbird_builtin.txt
+          printf 'walt_init_only=%s\n' "$([[ "$WALT_MODE" == "init-only" ]] && echo y || echo n)" \
+            >> AnyKernel3/hmbird_builtin.txt
+          printf 'walt_compile_only=%s\n' "$(case "$WALT_MODE" in compile-only|no-exports|no-exports-hollow) echo y ;; *) echo n ;; esac)" \
+            >> AnyKernel3/hmbird_builtin.txt
+          printf 'walt_no_exports=%s\n' "$(case "$WALT_MODE" in no-exports|no-exports-hollow) echo y ;; *) echo n ;; esac)" \
+            >> AnyKernel3/hmbird_builtin.txt
+          printf 'walt_crc_align=%s\n' "$([[ "$WALT_MODE" == "crc-align" ]] && echo y || echo n)" \
+            >> AnyKernel3/hmbird_builtin.txt
+          printf 'walt_vendor_ko=%s\n' "$([[ "$WALT_MODE" == "no-exports" ]] && echo stock || echo hollow)" \
+            >> AnyKernel3/hmbird_builtin.txt
+          printf 'walt_cycle_counter=%s\n' "$(echo ",$WALT_SEG_OFF," | grep -q ',cycle-counter,' && echo skipped || echo enabled)" \
+            >> AnyKernel3/hmbird_builtin.txt
+          printf 'walt_seg_disable=%s\n' "${WALT_SEG_OFF:-none}" \
+            >> AnyKernel3/hmbird_builtin.txt
+          printf 'panic_capture=%s\n' "$([[ "${PANIC_CAPTURE:-0}" == "1" ]] && echo y || echo n)" \
+            >> AnyKernel3/hmbird_builtin.txt
+          if [ "${PANIC_CAPTURE:-0}" = "1" ]; then
+            printf 'panic_capture_config=CONFIG_PANIC_ON_OOPS=y,CONFIG_PANIC_TIMEOUT=10,CONFIG_BOOTPARAM_SOFTLOCKUP_PANIC=y,CONFIG_BOOTPARAM_HUNG_TASK_PANIC=y\n' \
+              >> AnyKernel3/hmbird_builtin.txt
+          fi
+          # 标记必须与构建变体一致：产物名的后缀和包内标记同源。
+          grep -qx "walt_init_mode=$WALT_MODE" AnyKernel3/hmbird_builtin.txt
+          grep -qx "walt_seg_disable=${WALT_SEG_OFF:-none}" AnyKernel3/hmbird_builtin.txt
+          if [ "$WALT_MODE" = "compile-only" ] || [ "$WALT_MODE" = "no-exports" ] || \
+             [ "$WALT_MODE" = "no-exports-hollow" ]; then
+            grep -qx 'walt_compile_only=y' AnyKernel3/hmbird_builtin.txt
+          fi
+          case "$WALT_MODE" in
+            no-exports|no-exports-hollow)
+              grep -qx 'walt_no_exports=y' AnyKernel3/hmbird_builtin.txt
+              ;;
+          esac
+          if [ "$WALT_MODE" = "no-exports" ]; then
+            grep -qx 'walt_vendor_ko=stock' AnyKernel3/hmbird_builtin.txt
+          fi
           cat AnyKernel3/hmbird_builtin.txt
 
       - name: 📤 Upload AnyKernel3 (上传 Anykernel3)
         uses: actions/upload-artifact@v6
         with:
-         name: AK3_${{ env.KSUVER }}_${{ env.DEVICES_NAME }}_BakaSU
+         name: AK3_${{ env.KSUVER }}_${{ env.DEVICES_NAME }}${{ env.WALT_VARIANT_SUFFIX }}${{ env.PANIC_SUFFIX }}_BakaSU
          path: ./AnyKernel3/*
 
   upload_rekernel:

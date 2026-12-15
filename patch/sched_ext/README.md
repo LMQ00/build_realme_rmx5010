@@ -23,6 +23,8 @@ patch/sched_ext/
 │   └── include_trace_events_sched_ext.h
 ├── module/                         # hmbird_II 源码（编进 drivers/oplus/sched_ext）
 ├── RUNTIME.md                      # 运行期调用链 / 场景 / 真机生效判定与差距
+├── ROLLBACK_DOUBLE_ADD.md          # D 基线 attach 回滚 double list_add 的根因、反汇编对位与修法
+├── SCX_DISPATCH_STARVE.md          # scx 窗口普通任务不派发（6.6 balance 范围漏 ext）的根因与修法
 └── SHA256SUMS
 
 # WALT 共存（独立目录）
@@ -80,8 +82,11 @@ WALT 目录由 `patch/walt612/apply_walt612.sh` 单独幂等安装。
 - `kernel/sched/ext.h`：调度类接入声明。
 - sched core 接入（`sched_ext_core.patch`）：
   - `struct rq` 增加 `scx_rq`，`task_struct` 增加 `sched_ext_entity`；
-  - 调度类顺序 `fair → hmbird → ext → idle`，`next_active_class()` 同时跳过
-    未启用的 hmbird/ext；
+  - 调度类顺序 `fair → hmbird → ext → idle`，`next_active_class()` 跳过
+    未启用的 ext；`put_prev_task_balance()` 在 `CONFIG_SCHED_CLASS_EXT` 下
+    仅在 `scx_enabled()` 时把低于 ext 的 prev（idle）钳到 ext 起点，并在
+    `scx_switched_all()` 时跳过 fair，保证每次调度（含 idle 唤醒/RT 退出）
+    都先跑 `balance_scx()` → `ops.dispatch()`；scx 未启用时不改变起点；
   - `sched_fork/sched_cgroup_fork/sched_post_fork/sched_cancel_fork`、
     `__setscheduler_prio`、`scheduler_tick`、`__pick_next_task`、
     `sched_can_stop_tick`、`ttwu_queue_cond`、`sched_show_task`、CPU
@@ -217,6 +222,23 @@ docker run --rm -v <tree>:/work -w /work rmx-kbuild:clang18 bash -lc '
   hmbird 的选择保护，此路径不使用 in-tree hmbird）；
 - `false`：保持原来的 Ace 6 路径不变。
 
+另外，`Check sched_ext symbols` 步骤现在还会静态核对 D 基线回滚双插闸门
+（见 [ROLLBACK_DOUBLE_ADD.md](ROLLBACK_DOUBLE_ADD.md)）：`kernel/sched/fair.c`
+里 `trace_android_rvh_replace_next_task_fair()` 只允许出现在
+`fair_pick_replace_next_task()` 里，且该 wrapper 必须带 `!scx_enabled()`
+判据；`pick_next_task_fair()` 的 `done` 路径 `list_move` 必须有
+`if (p->se.on_rq)` 守卫。任一不满足 CI 直接失败。
+
+同一检查步骤还固定了 scx 普通任务派发闸门（见
+[SCX_DISPATCH_STARVE.md](SCX_DISPATCH_STARVE.md)）：
+`kernel/sched/core.c` 的 `put_prev_task_balance()` 在
+`CONFIG_SCHED_CLASS_EXT` 下必须在 `scx_enabled() && prev->sched_class >
+&ext_sched_class` 时钳到 `&ext_sched_class` 起点（未启用时不起点 ext），
+同一 balance 循环必须在 `scx_switched_all()` 时跳过 fair；同时保留
+idle kick 闸门：`ext.c` 的 `scx_kick_cpu_if_idle()` 必须走
+`scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE)`，`hb_bpf_kick_cpu_if_idle()` 必须调用
+它，不能退回空实现。
+
 ## 可刷组合（vendor KO 强制加载 + 内置 hmbird_II）
 
 `tools/flash/build_flash_kit.py` 把下面三件产物组装成一个目录并生成
@@ -334,6 +356,51 @@ walt_update_task_ravg ← walt_irq_work`）证明厂商预编译 `sched-walt.ko`
 对 KO 内部的 `walt_irq_work` 路径无效）；`WALT_VERIFY.md` 也移到
 [../walt612/WALT_VERIFY.md](../walt612/WALT_VERIFY.md)。移植口径、逐文件
 6.6 适配、厂商 KO 影响面见 [../walt612/README.md](../walt612/README.md)。
+
+## D 基线：attach 回滚的 `list_add double add`（2026-12-14）
+
+D 保留 stock `sched-walt.ko`（不空心化）时，它把 fair 的 next-task 选择
+转发给同样没有 `task_on_scx()` 过滤的 stock `sched_assist.ko`；后者会把
+已经被 sched_ext 接管的 ext 任务交给 fair，`pick_next_task_fair()` 的
+`done` 路径把这个 `se->on_rq == 0` 的 `group_node` `list_move()` 进
+`rq->cfs_tasks`。回滚时 `enqueue_task_fair() -> account_entity_enqueue()`
+对同一节点再 `list_add()` → `lib/list_debug.c` 的
+`list_add double add` panic。
+
+修法（`sched_ext_core.patch`，`kernel/sched/fair.c`）：`scx_enabled()` 时
+跳过厂商 next-task 替换钩子（`fair_pick_replace_next_task()`）；同时把
+fair 的 MRU `list_move` 收在 `if (p->se.on_rq)` 里，并对 ext 任务留一次
+`WARN_ON_ONCE`。不 attach 的日常使用不变。反汇编对位、排除项、以后同类
+问题的查法和上机验证顺序见
+[ROLLBACK_DOUBLE_ADD.md](ROLLBACK_DOUBLE_ADD.md)。
+
+## scx 窗口普通 SCHED_OTHER 任务不派发（2026-12-15）
+
+现象：scx 开启窗口内普通 `SCHED_OTHER` 任务整段得不到调度，只有 RT 类
+（manager `SCHED_FIFO 89` 看门狗）还能跑，5s 看门狗自动 detach。
+
+第一版归因（idle kick）已被真机复测推翻：反汇编 + BTF.ext 行号对位确认
+`hb_bpf_kick_cpu_if_idle()` 只在 `hmbird_II_enqueue` 内联的 top-app boost
+路径（`hmbird_II.bpf.c:95-155`，要求 `top_app_boost` 非 0 且
+`is_top_app(p) && demand_scaled > topapp_boost_tbl[0].demand`）调用，
+`topapp_boost` 默认 0，普通任务 enqueue 根本不经过它；普通任务走
+per-cluster 用户 DSQ，靠 `hmbird_II_dispatch` → `scx_bpf_consume()` 搬到
+local DSQ。
+
+真正根因：6.6 core 的 `put_prev_task_balance()` 在
+`CONFIG_HMBIRD_SCHED=n` 下走 `for_class_range(class, prev->sched_class,
+&idle_sched_class)`，prev 是 idle 时起点==终点，循环为空，`balance_scx()`
+根本不被调用；同时 balance 循环没在 `scx_switched_all()` 时跳过 fair，
+`balance_fair()` 见 `rq->nr_running`（含 ext 任务）返回 1 就 break，也会截断
+`balance_scx()`。`ext_sched_class.pick_next_task` 只从 local DSQ
+取任务，不负责 dispatch，于是 per-cluster DSQ 里的普通任务永远不被消费。
+
+修法：`put_prev_task_balance()` 在 `CONFIG_SCHED_CLASS_EXT` 下把
+`prev->sched_class > &ext_sched_class` 钳到 `&ext_sched_class` 起点；
+balance 循环在 `scx_switched_all()` 时跳过 fair。idle-kick 的
+`SCX_KICK_IDLE` 实现保留（top-app boost 路径语义正确）。根因证据、反汇编
+对位、验证路径与残留风险见
+[SCX_DISPATCH_STARVE.md](SCX_DISPATCH_STARVE.md)。
 
 ## 风险（必读）
 
