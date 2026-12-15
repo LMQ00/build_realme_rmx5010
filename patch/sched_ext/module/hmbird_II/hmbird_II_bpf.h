@@ -27,12 +27,24 @@
 #define HMBIRD_SCHED_PROP_PREFER_CPU_SET        BIT(23)
 #define HMBIRD_SCHED_PROP_DSQ_SHIFT             (24)
 #define HMBIRD_SCHED_PROP_DSQ_IDX_MASK          (0xffUL << HMBIRD_SCHED_PROP_DSQ_SHIFT)
+#define HMBIRD_SCHED_PROP_BOOST_UCLAMP          BIT(22)
 #define HMBIRD_SCHED_PROP_PREFER_PREEMPT        BIT(32)
 #define HMBIRD_SCHED_PROP_PREFER_IDLE           BIT(33)
 #define HMBIRD_SCHED_PROP_SET_UCLAMP            BIT(34)
 #define HMBIRD_SCHED_PROP_UCLAMP_KEEP_FREQ      BIT(35)
 #define HMBIRD_SCHED_PROP_UCLAMP_VAL_SHIFT      (36)
 #define HMBIRD_SCHED_PROP_UCLAMP_VAL_MASK       (0x7ffUL << HMBIRD_SCHED_PROP_UCLAMP_VAL_SHIFT)
+/* 17.0: prefer_pri / prefer_preempt2pri / prefer_cpu2pri 共用的 2-bit 字段 */
+#define HMBIRD_SCHED_PROP_PREFER_PRI_SHIFT      (50)
+#define HMBIRD_SCHED_PROP_PREFER_PRI0           BIT(50)
+#define HMBIRD_SCHED_PROP_PREFER_PRI1           BIT(51)
+#define HMBIRD_SCHED_PROP_PREFER_PRI_MASK       (BIT(50) | BIT(51))
+#define HMBIRD_SCHED_PROP_PREFER_PREEMPT_0      (BIT(32) | BIT(51))
+#define HMBIRD_SCHED_PROP_PREFER_PREEMPT_1      (BIT(32) | BIT(50))
+/* 17.0: sched_prop 高位标记任务归属哪个 scene（hmbird_II / Camera） */
+#define HMBIRD_SCHED_PROP_SCENE_II              BIT(61)
+#define HMBIRD_SCHED_PROP_SCENE_CAM             BIT(62)
+#define HMBIRD_SCHED_PROP_SCENE_MASK            (BIT(61) | BIT(62))
 
 #define HMBIRD_CPUFREQ_PERF_FLAG_MASK        0xff
 /* freq update from ebpf scheduler. */

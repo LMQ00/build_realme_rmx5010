@@ -61,6 +61,13 @@ struct hmbird_sched_cluster {
 	struct cpumask		cpus;
 	int 			id;
 };
+
+/* 17.0 /proc/sys/hmbird_II/topapp_boost 的表项，布局与 stock KO/BPF 一致。 */
+struct topapp_boost_ctl {
+	u16 demand;
+	int cpu;
+	struct cpumask cpus;
+};
 #define INVAILD_CLUSTER_ID 	-1
 #define MAX_NR_CLUSTER		6
 #define MAX_NR_CPUS			8
@@ -170,6 +177,14 @@ static inline void hmbird_sched_prop_set_prefer_preempt(struct task_struct *p, b
 		scx->sched_prop &= ~HMBIRD_SCHED_PROP_PREFER_PREEMPT;
 }
 
+extern void hmbird_sched_taskset_affinity(struct task_struct *p,
+					unsigned int val, bool is_cpumask);
+extern void hmbird_sched_clear_prefer_cluster(struct task_struct *p);
+extern unsigned int cfg_lpm_disallow_window_get(void);
+extern unsigned int get_hmbird_feature_param(unsigned int index);
+extern void hmbird_get_topapp_boost_tbl(int *nr_tbl, struct topapp_boost_ctl *tbl);
+extern bool hmbird_lpm_disallowed_time(int cpu);
+
 static inline void hmbird_sched_prop_set_prefer_cluster(struct task_struct *p,
 					unsigned int clusters, bool set)
 {
@@ -179,13 +194,21 @@ static inline void hmbird_sched_prop_set_prefer_cluster(struct task_struct *p,
 	if (unlikely(!scx))
 		return;
 
-	if (set)
+	/*
+	 * 16.0 的 BPF 插件读 sched_prop 的 cluster 位；17.0 改走
+	 * hb_bpf_get_allow_mask，用 scx_entity 的 affinity_mask。
+	 * 两套位同时维护，16.0/17.0 manager 都能用。
+	 */
+	if (set) {
 		scx->sched_prop = (scx->sched_prop & ~HMBIRD_SCHED_PROP_PREFER_CLUSTER_MASK) |
-				(clusters & HMBIRD_SCHED_PROP_PREFER_CLUSTER_MASK) |
+				((unsigned long)clusters & HMBIRD_SCHED_PROP_PREFER_CLUSTER_MASK) |
 				HMBIRD_SCHED_PROP_PREFER_CLUSTER_SET;
-	else
+		hmbird_sched_taskset_affinity(p, clusters, false);
+	} else {
 		scx->sched_prop &= ~(HMBIRD_SCHED_PROP_PREFER_CLUSTER_MASK
 					| HMBIRD_SCHED_PROP_PREFER_CLUSTER_SET);
+		hmbird_sched_clear_prefer_cluster(p);
+	}
 }
 
 static inline void hmbird_sched_prop_set_prefer_cpu(struct task_struct *p,
@@ -203,6 +226,87 @@ static inline void hmbird_sched_prop_set_prefer_cpu(struct task_struct *p,
 				| HMBIRD_SCHED_PROP_PREFER_CPU_SET;
 	else
 		scx->sched_prop &= ~(HMBIRD_SCHED_PROP_PREFER_CPU_MASK | HMBIRD_SCHED_PROP_PREFER_CPU_SET);
+}
+
+static inline void hmbird_sched_prop_set_prefer_pri(struct task_struct *p,
+					unsigned int val)
+{
+	struct scx_entity *scx;
+
+	scx = get_oplus_ext_entity(p);
+	if (unlikely(!scx))
+		return;
+
+	scx->sched_prop &= ~HMBIRD_SCHED_PROP_PREFER_PRI_MASK;
+	scx->sched_prop |= ((unsigned long)val << HMBIRD_SCHED_PROP_PREFER_PRI_SHIFT) &
+				HMBIRD_SCHED_PROP_PREFER_PRI_MASK;
+}
+
+static inline void hmbird_sched_prop_set_prefer_preempt2pri(struct task_struct *p,
+					bool set)
+{
+	struct scx_entity *scx;
+
+	scx = get_oplus_ext_entity(p);
+	if (unlikely(!scx))
+		return;
+
+	if (set) {
+		scx->sched_prop &= ~HMBIRD_SCHED_PROP_PREFER_PRI_MASK;
+		scx->sched_prop |= HMBIRD_SCHED_PROP_PREFER_PREEMPT |
+					HMBIRD_SCHED_PROP_PREFER_PRI0;
+	} else {
+		scx->sched_prop &= ~(HMBIRD_SCHED_PROP_PREFER_PREEMPT |
+					HMBIRD_SCHED_PROP_PREFER_PRI_MASK);
+	}
+}
+
+static inline void hmbird_sched_prop_set_prefer_cpu2pri(struct task_struct *p,
+					unsigned int cpus, bool set)
+{
+	struct scx_entity *scx;
+
+	hmbird_sched_prop_set_prefer_cpu(p, cpus, set);
+	scx = get_oplus_ext_entity(p);
+	if (unlikely(!scx))
+		return;
+
+	if (set) {
+		scx->sched_prop &= ~HMBIRD_SCHED_PROP_PREFER_PRI_MASK;
+		scx->sched_prop |= HMBIRD_SCHED_PROP_PREFER_PRI1;
+	} else {
+		scx->sched_prop &= ~HMBIRD_SCHED_PROP_PREFER_PRI_MASK;
+	}
+}
+
+static inline void hmbird_sched_prop_set_boost_uclamp(struct task_struct *p,
+					unsigned int val)
+{
+	struct scx_entity *scx;
+
+	scx = get_oplus_ext_entity(p);
+	if (unlikely(!scx))
+		return;
+
+	if (val) {
+		scx->sched_prop = (scx->sched_prop & ~HMBIRD_SCHED_PROP_UCLAMP_VAL_MASK) |
+			(((unsigned long)val << HMBIRD_SCHED_PROP_UCLAMP_VAL_SHIFT) &
+				HMBIRD_SCHED_PROP_UCLAMP_VAL_MASK) |
+			HMBIRD_SCHED_PROP_BOOST_UCLAMP;
+	} else {
+		scx->sched_prop &= ~HMBIRD_SCHED_PROP_BOOST_UCLAMP;
+	}
+}
+
+static inline void hmbird_sched_prop_set_scene(struct task_struct *p, unsigned long scene)
+{
+	struct scx_entity *scx;
+
+	scx = get_oplus_ext_entity(p);
+	if (unlikely(!scx))
+		return;
+
+	scx->sched_prop |= scene;
 }
 
 static inline void hmbird_sched_prop_set_sched_prop_directly(struct task_struct *p,

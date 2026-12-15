@@ -1286,7 +1286,7 @@ out:
 	trace_walt_oscillate(p, src_cpu, dst_cpu, oscillate_cpu, no_oscillate_reason);
 	return;
 }
-EXPORT_SYMBOL_GPL(sched_walt_oscillate);
+WALT_EXPORT_SYMBOL_GPL(sched_walt_oscillate);
 
 static void walt_find_new_ilb(void *unused, struct cpumask *nohz_idle_cpus_mask,
 		int *ilb)

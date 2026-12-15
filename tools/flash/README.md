@@ -14,6 +14,13 @@
 里面才是 `lz4kds-ksu-6.6.118.zip`；本工具要的是内层模块 zip。
 hmbird_II 已编进 vmlinux，不再有独立模块 zip。
 
+AK3 里的 `hmbird_builtin.txt` 还决定 `FLASH.md` 的 WALT 首启判据：
+`walt_init_mode=full|init-only|skip-cycle-wait|compile-only|segmented|no-exports|no-exports-hollow|crc-align`
+（老包没有这一行按 `full`），以及 `walt_compile_only`、`walt_no_exports`、
+`walt_vendor_ko`、`walt_crc_align`、`walt_cycle_counter`、`walt_seg_disable`
+辅助标记。工具据此改写 §4.1 的期望值并插入该变体的“能起/还是卡/下一步”判据；
+A/B/C 见 `patch/walt612/WALT_VERIFY.md` §0.3，D/E/F 见 §0.4。
+
 ## 用法
 
 ```bash
@@ -44,6 +51,49 @@ out/flash-kit/
 
 工具只写普通文件：不调用 `fastboot`、不挂载/写入任何分区。
 
+## D 验收整包（`build_accept_kit.py`）
+
+`build_flash_kit.py` 只负责通用组装；当前可开机基线是 **D**
+（`walt_init_mode=no-exports`：in-tree WALT 编进 vmlinux 但不导出、不初始化，
+厂商 `sched-walt.ko` 原样 stock）。需要发布可验收整包时用：
+
+```bash
+python3 tools/hmbird/build_feeder_module.py \
+  --javac javac \
+  --d8 "$ANDROID_HOME/build-tools/36.0.0/d8" \
+  --android-jar "$ANDROID_HOME/platforms/android-36/android.jar" \
+  --out tmp/feeder
+
+python3 tools/flash/build_accept_kit.py \
+  --stock-dtbo /path/dtbo.img \
+  --ak3 /path/AK3_..._walt-no-exports_BakaSU.zip \
+  --hmbird-userspace /path/hmbird_userspace_ksu-6.6.118-17.zip \
+  --lz4-ksu /path/lz4kds-ksu-6.6.118.zip \
+  --feeder-module tmp/feeder/hmbird_feeder_ksu-6.6.118.zip \
+  --dtc /path/dtc \
+  --out out/rmx5010-hmbird-kit-d-accept
+```
+
+它比通用组装多做的事：
+
+- 逐项校验 AK3 的 `hmbird_builtin.txt` 必须是 D（`walt_init_mode=no-exports`、
+  `walt_no_exports=y`、`walt_compile_only=y`、`walt_vendor_ko=stock` 等）；
+  E（`no-exports-hollow`）/full/init-only 等一律拒绝；
+- 从原厂 dtbo 重新注入并断言输出 sha256 =
+  `9364ec93e092d8b684e8995dd70e0d8f9c055b5f99c21ad697e317d6c6ea22a1`；
+- 只接受 17.0 用户态模块（stub 路径已改 `/data/adb/hm/libhmbirdm.so`）；
+- 校验 feeder 模块包含客户端场景心跳（`feeder.sh` 的 `HmHeartbeat` /
+  `HMBIRD_SCENE_HEARTBEAT`，dex 里有 `HmHeartbeat` 类），防止把只发一次 type=1
+  的旧包混进验收整包；当前新版 feeder 的 `attach` 先起 `HmHeartbeat` 再发
+  `type=1`；
+- 额外放入 `ARCHIVE.md`、`VERIFY.md`（验收清单/失败映射）、
+  `verify_hmbird.sh` 和 feeder 模块，并生成覆盖全部文件的 `sha256sums.txt`，
+  写完立即 `sha256sum -c` 自证。
+
+模板在 `tools/flash/acceptance/`。旧 D 包的 FLASH 里
+`/proc/sys/walt/sched_ravg_window=20000000` 是错误判据（D 真机无此节点），
+新模板已改用 `sched_ravg_window_hmbird=0` / `sched_ravg_window_nr_ticks=4`。
+
 ## 刷写顺序（完整说明见生成的 FLASH.md）
 
 1. 备份 boot / init_boot / dtbo / vendor_boot / vendor_dlkm。
@@ -52,13 +102,13 @@ out/flash-kit/
 4. 开机确认内核与 DT 节点，再安装 LZ4KDS（可选）和 hmbird 用户态模块，重启。
    17.0 与 16.0 用户态模块同一个 id，装另一个 zip 即完成版本切换/回退。
 5. 用 `FLASH.md` 第 5 节的命令确认 `config_type=HMBIRD_EXT`、
-  `/proc/sys/hmbird_II` 存在（内置 hmbird_II）、
-   `scaling_governor=hmbird`。
-6. 确认 WALT 是内核内实现（不是厂商 KO）：`lsmod` 里 `sched_walt` 的
-   `Used by` 必须是 0、`/proc/sys/walt` 存在、dmesg 有
-   `sched_walt: vendor copy loaded without init`。vendor_boot 的
-   `modules.dep` 把 `ufs_qcom` 等硬挂在它上面，所以本版不拒绝 insmod，
-   而是跳过 init/摘掉导出。attach 后的稳定/崩溃判据见
+  `/proc/sys/hmbird_II` 存在（内置 hmbird_II）。空闲时 governor 可以是
+  `walt`，要等场景 attach 后才看 `hmbird`。
+6. 确认刷的是 D（不是 E/full）：`lsmod` 里 `sched_walt` 在且 `Used by` 非 0、
+   `/proc/sys/walt` 存在、dmesg **没有** `vendor copy loaded without init`、
+   也**没有** in-tree 的 `walt: init registered` 日志。full/in-tree 包才是
+   `Used by=0` + `vendor copy loaded without init`；E 空心化则会 `Used by=0` 且
+   丢失 WALT 初始化。attach 后的稳定/崩溃判据见
    `patch/walt612/WALT_VERIFY.md`（用 `SYSTEM_LAST_KMSG.txt`，不要用 pstore
    副本或 panic.count）。
 

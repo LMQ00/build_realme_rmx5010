@@ -1,0 +1,25 @@
+diff --git a/include/trace/hooks/sched.h b/include/trace/hooks/sched.h
+--- a/include/trace/hooks/sched.h
++++ b/include/trace/hooks/sched.h
+@@ -446,6 +446,10 @@
+ 	TP_PROTO(struct task_struct *p, int enable),
+ 	TP_ARGS(p, enable));
+ 
++DECLARE_HOOK(android_vh_scx_sched_lpm_disallowed_time,
++	TP_PROTO(int cpu, int *disallow),
++	TP_ARGS(cpu, disallow));
++
+ DECLARE_HOOK(android_vh_sched_setaffinity_early,
+ 	TP_PROTO(struct task_struct *p, const struct cpumask *new_mask, bool *retval),
+ 	TP_ARGS(p, new_mask, retval));
+diff --git a/kernel/sched/vendor_hooks.c b/kernel/sched/vendor_hooks.c
+--- a/kernel/sched/vendor_hooks.c
++++ b/kernel/sched/vendor_hooks.c
+@@ -24,6 +24,7 @@
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_scx_enabled);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_scx_set_cpus_allowed);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_scx_task_switch_finish);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_scx_sched_lpm_disallowed_time);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_switching_to_scx);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_enqueue_task);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_dequeue_task);

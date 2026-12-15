@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<scene id="00" description="hmbird_game">
+    <fullwindow>
+        <packagename value="vendor.oplus.hardware.gameopt-service" split="false"/>
+    </fullwindow>
+    <baseconfig>
+        <sched bpf="0" game="1">
+            <hmbird state="true"/>
+        </sched>
+    </baseconfig>
+</scene>

@@ -331,23 +331,12 @@ __bpf_kfunc int hb_bpf_snap_dsq_update(u64 easy_dsq_id, u64 runnable_at, u64 dsq
  * oplus_bsp_sched_ext.ko（6.12）的反汇编；6.6 上缺少的实现用安全值兜底，
  * 具体降级项见 patch/sched_ext/RUNTIME.md。
  */
-struct topapp_boost_ctl {
-	u16 demand;
-	int cpu;
-	struct cpumask cpus;
-};
-
 unsigned int hb_busy_pct = 100;
 unsigned int hb_hmbird_feat;
 unsigned int hb_qos_min_boost_khz;
 
 static DEFINE_PER_CPU(unsigned long, hb_lpm_disallow_jiffies);
 static DEFINE_PER_CPU(u8, hb_sched_hook_excuting);
-
-#define HMBIRD_TOPAPP_BOOST_TBL_SIZE 2
-static DEFINE_SPINLOCK(hb_topapp_lock);
-static struct topapp_boost_ctl hb_topapp_tbl[HMBIRD_TOPAPP_BOOST_TBL_SIZE];
-static int hb_topapp_cnt;
 
 __bpf_kfunc unsigned int hb_bpf_cfg_busy_pct_get(void)
 {
@@ -362,22 +351,7 @@ __bpf_kfunc unsigned int hb_bpf_cfg_hmbird_feat_get(void)
 __bpf_kfunc void hb_bpf_get_topapp_boost_tbl(int *nr_tbl,
 					     struct topapp_boost_ctl *tbl)
 {
-	unsigned long flags;
-	int nr;
-
-	if (!nr_tbl || !tbl)
-		return;
-
-	spin_lock_irqsave(&hb_topapp_lock, flags);
-	nr = hb_topapp_cnt;
-	if (nr > HMBIRD_TOPAPP_BOOST_TBL_SIZE)
-		nr = HMBIRD_TOPAPP_BOOST_TBL_SIZE;
-	if (nr > 0)
-		tbl[0] = hb_topapp_tbl[0];
-	if (nr > 1)
-		tbl[1] = hb_topapp_tbl[1];
-	*nr_tbl = nr;
-	spin_unlock_irqrestore(&hb_topapp_lock, flags);
+	hmbird_get_topapp_boost_tbl(nr_tbl, tbl);
 }
 
 __bpf_kfunc int hb_bpf_task_prio_type(struct task_struct *p)
@@ -417,12 +391,18 @@ __bpf_kfunc int hb_bpf_task_prio_type(struct task_struct *p)
 
 __bpf_kfunc void hb_bpf_kick_cpu_if_idle(int cpu)
 {
+	if (!ops_cpu_valid(cpu))
+		return;
+
 	/*
-	 * 降级项：6.6 没有导出 smp_send_reschedule；wake_up_if_idle 会取目标
-	 * rq->lock，而 v2 在 enqueue_task（已持本地 rq->lock）里调用它，会形成
-	 * 跨 rq 锁的 ABBA 风险。这里不做 IPI，只保留 kfunc 以满足 verifier；
-	 * 17.0 的 per-CPU 唤醒位图实现没有搬到 6.6。
+	 * BPF 在 enqueue 路径（已持本地 rq->lock）调用本 kfunc；这里不能
+	 * 直接取目标 rq 锁，否则与目标 CPU 的 enqueue 路径互相等待（ABBA）。
+	 * 复用 sched_ext 的 SCX_KICK_IDLE：irq_work 在 enqueue 返回并释放
+	 * 本地 rq 锁后再锁目标 rq，确认 idle 后 resched_curr()。空实现会
+	 * 让被派发到远端 per-CPU DSQ 的任务永远等不到 idle CPU 的 dispatch，
+	 * 表现为 scx 窗口内普通 SCHED_OTHER 任务整段不运行。
 	 */
+	scx_kick_cpu_if_idle(cpu);
 }
 
 __bpf_kfunc void hb_bpf_lpm_disallow_touch(int cpu)
@@ -431,6 +411,25 @@ __bpf_kfunc void hb_bpf_lpm_disallow_touch(int cpu)
 		return;
 
 	per_cpu(hb_lpm_disallow_jiffies, cpu) = jiffies;
+}
+
+bool hmbird_lpm_disallowed_time(int cpu)
+{
+	unsigned int window = cfg_lpm_disallow_window_get();
+	unsigned long last;
+
+	if (!window)
+		return false;
+	if (!ops_cpu_valid(cpu))
+		return false;
+
+	last = per_cpu(hb_lpm_disallow_jiffies, cpu);
+	if (!last)
+		return false;
+
+	/* 与 stock scx_sched_lpm_disallowed_time_hook 一致：touch 后 window
+	 * 个 jiffies 内禁止进入深 C-state。 */
+	return (s64)(jiffies - last) < (s64)window;
 }
 
 __bpf_kfunc void hb_bpf_sched_hook_excuting(int cpu)
@@ -469,23 +468,47 @@ __bpf_kfunc unsigned int hb_bpf_cfg_uclamp_ctrl_get(void)
 	return READ_ONCE(hb_uclamp_ctrl);
 }
 
-/* 17.0 feature 参数表尚未搬；返回 0 保持 feature 关闭。 */
 __bpf_kfunc unsigned int hb_bpf_get_hmbird_feature_param(unsigned int index)
 {
-	return 0;
+	return get_hmbird_feature_param(index);
 }
 
 /*
- * 把任务当前允许的 CPU 掩码拷给 BPF。返回值在 17.0 调用点里 0 表示
- * “按掩码继续”，这里只做拷贝，不实现额外的 rq/CPU 限制。
+ * 17.0 的 allow mask：prefer_cluster / taskset_affinity 写入 scx_entity，
+ * 返回 0=无额外限制（整机 possible mask）、1=setaffinity 掩码、2=hmbird 掩码。
+ * 逻辑对齐 stock hb_bpf_get_allow_mask（含 PREFER_CPU_SET 优先与 scene 门）。
  */
 __bpf_kfunc unsigned int hb_bpf_get_allow_mask(struct task_struct *p,
 				       struct cpumask *mask, bool check)
 {
-	if (!p || !mask || !p->cpus_ptr)
-		return 0;
+	struct scx_entity *scx;
 
-	cpumask_copy(mask, p->cpus_ptr);
+	if (!p || !mask)
+		return 0;
+	scx = get_oplus_ext_entity(p);
+	cpumask_clear(mask);
+	if (unlikely(!scx)) {
+		cpumask_copy(mask, cpu_possible_mask);
+		return 0;
+	}
+	if (!(scx->affinity_flags & (SCX_HMBIRD_USER_AFFINITY | SCX_HMBIRD_AFFINITY))) {
+		cpumask_copy(mask, cpu_possible_mask);
+		return 0;
+	}
+	if (!(check && !(hb_camera_sub_scene & scx->sched_prop)) &&
+	    (scx->sched_prop & HMBIRD_SCHED_PROP_PREFER_CPU_SET)) {
+		cpumask_copy(mask, cpu_possible_mask);
+		return 0;
+	}
+	if (scx->affinity_flags & SCX_HMBIRD_AFFINITY) {
+		mask->bits[0] = scx->affinity_mask;
+		return 2;
+	}
+	if (scx->affinity_flags & SCX_HMBIRD_USER_AFFINITY) {
+		mask->bits[0] = scx->user_affinity_mask;
+		return 1;
+	}
+	cpumask_copy(mask, cpu_possible_mask);
 	return 0;
 }
 

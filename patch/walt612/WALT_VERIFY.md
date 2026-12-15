@@ -31,6 +31,201 @@ grep -nE 'kernel BUG at kernel/sched/walt|WALT-BUG|Oops|Kernel panic' SYSTEM_LAS
 kernel/sched/walt/walt.c:` 但栈里没有 `[sched_walt]`（没有模块名后缀）才是
 内核内 WALT 的 BUG，此时按第 6 节留证。
 
+## 0.1 首启判据（第一屏）：刷完这次内核先量这四个
+
+本轮（`out/rmx5010-hmbird-kit-walt3`，`walt_init_mode=full`）的目标只是
+“能过第一屏、adb 能起”。刷后 60–90 s 内按顺序确认，全部只读：
+
+| # | 判据 | 命令 | 期望 |
+|---|---|---|---|
+| 1 | 第一屏是否过 | 看屏幕 / `adb devices -l` | 60–90 s 内出现 `354cbb84 device`；屏幕不再停在一屏 |
+| 2 | UFS/LPM 是否加载（空心化没断依赖链） | `adb shell 'su -c "grep -E \"^(ufs_qcom|qcom_lpm) \" /proc/modules"'` | 两行都在；缺一行说明 `sched_walt` 空心化把 libmodprobe 硬依赖断了 |
+| 3 | WALT 早期初始化走到哪一步 | `adb shell 'su -c "dmesg | grep -E \"walt: (init registered|early init done|scheduler takeover done)\"'` | full 包三条都在：`init registered: ... init_only=0` → `early init done: clusters=<N> ... init_only=0` → `scheduler takeover done` |
+| 4 | WALT 已初始化并接管 | `adb shell 'su -c "ls /proc/sys/walt; cat /proc/sys/walt/sched_ravg_window; cat /sys/devices/system/cpu/cpufreq/policy0/scaling_available_governors"'` | `/proc/sys/walt` 在、窗口 20000000、available governors 里有 `walt` |
+
+`CONFIG_WALT_INIT_ONLY=y` 的对照包（`AK3_<ksuver>_realme_GT7pro_
+walt-init-only_BakaSU`）预期 1、2 过，第 3 项**只有前两条**（`init_only=1`，
+没有 `scheduler takeover done`），第 4 项 `/proc/sys/walt` 存在但
+`scaling_available_governors` 里**没有** `walt`：它只做早期初始化、不接管
+调度，不是可用版本。
+
+两个包的判定：
+
+| full | init-only | 结论 |
+|---|---|---|
+| 过第一屏 | 过第一屏 | 早期初始化与接管调度都不致首屏卡死，回 consumer/空心化侧复查 |
+| 卡第一屏 | 过第一屏 | 早期初始化正常，问题在 WALT 接管调度（hook / stop_machine / governor） |
+| 卡第一屏 | 卡第一屏 | 早期初始化（或空心化/consumer）就会把内核带死；按最后一条 `walt:` 日志定位，下一步按 §0.3 刷 A/B/C |
+
+对照包的构建（不刷机）：workflow_dispatch 传 `walt_init_mode=init-only`，
+产物名 `AK3_<ksuver>_realme_GT7pro_walt-init-only_BakaSU`。A/B/C 的构建、
+上机顺序与判据见 §0.3。
+
+**最短回退**（已验证两次）：恢复 boot 分区即可开机，dtbo/vendor_boot 不用动。
+
+```bash
+adb reboot bootloader
+fastboot flash boot ./rmx5010-backup-boot.img
+fastboot reboot
+```
+
+60–90 s 没有 adb、屏幕 2 min 无变化、`ufs_qcom`/`qcom_lpm` 缺一，就按上面
+回退，不要再等；失败启动通常不留可读的 pstore/LAST_KMSG（见第 0 节）。
+
+## 0.2 观测包（E2：panic capture）的取证顺序
+
+E2 包（`enable_panic_capture=true`，产物名带 `_panic-capture`，
+`hmbird_builtin.txt` 里有 `panic_capture=y`）打开
+`CONFIG_PANIC_ON_OOPS=y`、`CONFIG_PANIC_TIMEOUT=10`、
+`CONFIG_BOOTPARAM_SOFTLOCKUP_PANIC=y`、`CONFIG_BOOTPARAM_HUNG_TASK_PANIC=y`：
+oops / softlockup / hung task 都会转成 panic，panic 后 10 s 自动重启。
+
+1. 失败时不要等太久：`panic_timeout=10` 会自己重启；若屏幕 2 min 没变化，
+   长按电源键重启。**先取证再回刷**。
+2. 恢复后第一件事（**主判据**）：取 `SYSTEM_LAST_KMSG.txt`、bootreason 与
+   pstore 列表。SYSTEM_LAST_KMSG 每次重启覆盖，必须最先取：
+
+   ```bash
+   adb shell 'su -c "cat /data/persist_log/backup/SYSTEM_LAST_KMSG.txt"' > SYSTEM_LAST_KMSG-e2.txt
+   adb shell 'su -c "getprop persist.sys.boot.reason.history; getprop ro.boot.bootreason; cat /proc/sys/kernel/random/boot_id; cat /proc/uptime"' > bootreason-e2.txt
+   adb shell 'su -c "ls -la /sys/fs/pstore/"' > pstore-list-e2.txt
+   grep -nE 'Kernel panic|kernel BUG at kernel/sched/walt|WALT-BUG|walt: (init registered|early init done|scheduler takeover done)' SYSTEM_LAST_KMSG-e2.txt
+   ```
+
+3. pstore 只作**辅助**：本机 `console-ramoops-0` 是字节级损坏副本（见 §0），
+   不要拿它解析栈；它的用途只是“有没有新记录”（mtime/大小变化），以及确认
+   `/sys/fs/pstore/` 里有没有出现 `dmesg-ramoops-*`。本机 DT 的
+   `qcom,ramoops` 没有 `record-size`（`pmsg-size=0x200000` +
+   `console-size=0x40000` 正好占满 0x240000），`dmesg-ramoops-*` 不会出现，
+   这是预期；要它必须改 dtbo（给 ramoops 加 `record-size` 并缩
+   `pmsg-size`/扩 region），会改已验证 dtbo 哈希，另立任务。
+4. 判读：
+   - `SYSTEM_LAST_KMSG-e2.txt` 的 mtime 在本次重启时刻、内容含本 E2 内核的
+     构建时间与 `Kernel panic - not syncing: Fatal exception` /
+     `kernel BUG at kernel/sched/walt/...` → 拿到栈，按栈定位；
+   - 只有上一次启动的旧内容（内核版本/时间不符）→ 这次没 panic：可能是 IRQ
+     关闭的 hard lockup（本内核没开 `CONFIG_HARDLOCKUP_DETECTOR`，没有 NMI
+     watchdog），或 panic 早于 vendor `qcom_dynamic_ramoops.ko` 注册；按
+     第 7 节回刷 boot，保留 SYSTEM_LAST_KMSG 与 pstore 列表；
+   - 栈里最后一条 `walt:` 日志决定卡在 `init registered`（hook 还没触发）/
+     `early init done`（早期初始化之后）还是 `scheduler takeover done`
+     （已接管调度），与 full/init-only 交叉对照。
+5. E2 只负责“让失败留证据”，不改变是否可以开机；回刷条件与第 0.1 节相同。
+
+## 0.3 早期初始化判别变体（A / B / C）：上机顺序、判据与回刷
+
+前提：`full` 与 `init-only` 都卡第一屏（无 panic、USB 整机掉线、死在挂载
+`/data` 与 adbd 之前），所以死点在两者共享的早期路径（或“把 WALT 编进
+vmlinux 本身”）。三个变体都走 `enable_hmbird_ext=true` + workflow_dispatch，
+产物名带后缀，组包脚本按 `hmbird_builtin.txt` 的 `walt_init_mode` 生成对应
+首启判据；刷机前按 §1 备份，判据窗口 60–90 s。
+
+| 变体 | `walt_init_mode` | 产物后缀 | 与 full 的差异 |
+|---|---|---|---|
+| A | `skip-cycle-wait` | `_walt-skip-cycle-wait` | 只跳过 cycle-counter 段（两个 driver 不注册、不等完成量），其余同 full |
+| B | `compile-only` | `_walt-compile-only` | 编进 vmlinux、导出照旧，但不注册 initcall，WALT 一行都不跑 |
+| C | `segmented` | `_walt-segmented` | 五段开关骨架，默认全开 = full；可选 `walt_seg_disable` |
+
+**推荐上机顺序（按信息量/代价）**
+
+1. **A（`skip-cycle-wait`）**：一次刷机直接验证“`walt_get_cycle_counts_cb_completion`
+   永远不来”的假设；如果它能起，既定位了死点，也得到一个可用的无硬件
+   cycle-counter 配置。
+2. **B（`compile-only`）**：一次刷机回答“光把代码/符号/布局放进 vmlinux
+   （consumer 改绑 vmlinux、符号 CRC 变化）会不会致命”。A 起 + B 起 = 等待
+   是死点；A 卡 + B 起 = 共享早期初始化的其它段；B 卡 = 链接/布局/consumer 侧。
+3. **C（`segmented`）**：默认全开时与 full 同判，本身不提供新信息；只在 A/B
+   都卡时作为后续逐段二分的工具（从后往前关：`sysctl-debugfs` →
+   `cycle-counter` → `config` → `update-topology` → `init-clusters`）。
+
+**刷前备份（每个变体刷之前都要有，已有可跳过）**
+
+```bash
+adb shell 'su -c "mkdir -p /sdcard/rmx5010-backup"'
+for p in boot init_boot dtbo vendor_boot vendor_dlkm; do
+  adb shell "su -c \"dd if=/dev/block/by-name/${p}\$(getprop ro.boot.slot_suffix) of=/sdcard/rmx5010-backup/${p}.img\""
+  adb pull "/sdcard/rmx5010-backup/${p}.img" "./rmx5010-backup-${p}.img"
+done
+```
+
+**刷后 60–90 s 判据**
+
+| 变体 | dmesg / 节点期望 | 能过第一屏说明 | 还是卡第一屏说明 |
+|---|---|---|---|
+| A | `walt: init registered` → `walt: early init done` → `walt: cycle-counter segment skipped (CONFIG_WALT_SEG_CYCLE_COUNTER=n)` → `walt: scheduler takeover done`；`/proc/sys/walt` 在、governors 含 `walt` | cycle-counter 的阻塞等待是死点：两个 probe 里任何提前返回（`-ENODEV`/`-EINVAL`，或 `-EPROBE_DEFER` 后不再重试）都不会 `complete()`；下一步给等待加超时并在 probe 失败时 `complete()`，此变体可临时使用（无硬件 cycle counter，`task_exec_scale` 走 `cpu_cur_freq` 回退） | 不是这个等待；刷 B |
+| B | `dmesg \| grep walt:` 为空、`/proc/sys/walt` 不存在、governors 不含 `walt` | 只编进来不致命；结合 A：A 起 = 等待是死点，A 卡 = 早期初始化其它段 | 链接/布局/consumer 绑定就致命；按 LAST_KMSG 定位，停止在 WALT 初始化里猜 |
+| C | 默认全开时同 full 三条日志 | 与 full 同判 | 用 `walt_seg_disable` 逐段关掉重刷 |
+
+**回刷 boot（失败后最短恢复，已验证）**
+
+```bash
+adb reboot bootloader
+fastboot flash boot ./rmx5010-backup-boot.img
+fastboot reboot
+```
+
+dtbo / vendor_boot / init_boot / vendor_dlkm 不用动（本组变体只改 vmlinux）。
+失败启动通常不留可读 pstore/SYSTEM_LAST_KMSG（见 §0）；若用 E2 观测包
+（`enable_panic_capture=true` + 任一变体），先按 §0.2 取 `SYSTEM_LAST_KMSG`
+再回刷。
+
+## 0.4 导出/模块链判别变体（D / E / F）：上机顺序、判据与下一步
+
+前提：full、init-only、skip-cycle-wait、compile-only、segmented 五个包全部卡
+第一屏。连“只编进 vmlinux、不注册 initcall、WALT 一行都不跑”的 compile-only
+也卡，说明死点不在 WALT 的初始化逻辑，而在“vmlinux 里存在这套代码及其导出”
+这一层：consumer 模块在 `find_symbol()` 里先命中 vmlinux 的 `__ksymtab`，按
+厂商 CRC 校验被拒收，或绑定到未初始化的 vmlinux 副本。D/E/F 直接验证这个
+假设，不再在 init 路径里二分。
+
+| 变体 | `walt_init_mode` | 产物后缀 | in-tree 导出 | 厂商 sched-walt.ko |
+|---|---|---|---|---|
+| D | `no-exports` | `_walt-no-exports` | 全部不导出（默认 29 个同名） | 原样（不空心化，仍 init/仍导出） |
+| E | `no-exports-hollow` | `_walt-no-exports-hollow` | 全部不导出（默认 29 个同名） | 空心化（init/导出被清） |
+| F | `crc-align` | `_walt-crc-align` | 保留，29 个同名导出 CRC 对齐厂商 | 空心化 |
+
+D/E 都是 `CONFIG_WALT_COMPILE_ONLY=y` + `CONFIG_WALT_NO_EXPORTS=y`：代码仍在
+vmlinux，但 `walt_init()` 永不运行、厂商同名导出一个都不存在（默认 29 个；
+`game_lpm_disable_cpu` 只在 `CONFIG_OPLUS_FEATURE_GEAS` 下编译）。F 是
+完整初始化 + 导出保留 + CI 链接后改写 `__kcrctab`（数据在
+`patch/walt612/vendor_walt_crc.tsv`）。本地按 F 构建实测：29 个同名导出里只有
+`walt_rq` 与 `sched_get_nr_running_avg` 两个 CRC 与厂商 KO 不同，其余 27 个
+本来就一致；F 的主要观察对象就是这两个符号的 consumer。
+
+**推荐上机顺序：D → E →（D 能起才做）F**
+
+1. **D**：vmlinux 有代码无导出、厂商模块完全 stock。这是“等价原厂”的组合。
+   - **能过第一屏** → 只把 in-tree WALT 代码编进来不致命；凶手是那套同名
+     导出（consumer 按厂商 CRC 被拒收，或绑到未初始化副本）。接着刷 E。
+   - **还是卡第一屏** → 不是导出集；嫌疑转向“整棵树对厂商 KO 的 CRC 拒收”
+     或 in-tree 代码/布局本身。先只读确认 `dmesg | grep -E
+     "sched_walt|disagrees about version"`、`/proc/modules` 里
+     `sched_walt`/`ufs_qcom`/`qcom_lpm` 是否在；下一个实验是“`CONFIG_SCHED_WALT`
+     关掉、厂商 KO stock”的基线包，先证明这棵树本身能起（不在本任务范围）。
+2. **E**：同 D 不导出，但厂商 KO 空心化，系统里没有任何 WALT 导出提供者。
+   - **能过第一屏** → consumer 在首屏前不需要 WALT 导出；D 能起也不能用
+     “consumer 必须绑厂商模块”解释，下一步做 F。
+   - **还是卡第一屏** → 空心化后 consumer 找不到 WALT 导出（或 `modules.dep`
+     依赖链断）是致命的；D 能起只是因为厂商模块原导出/init 还在。下一步不要
+     继续空心化：保留厂商模块导出、只跳过 init，或先把 CRC 对齐（F）再空心化。
+3. **F**（仅 D 能起时）：in-tree 接管 + 导出保留 + CRC 对齐 + 厂商 KO 空心化。
+   - **能过第一屏** → CRC 对齐足够让 consumer 接受 vmlinux 导出，可以同时保留
+     in-tree 实现与消费者加载；把 F 作为主线，逐个确认 consumer 绑定。
+   - **还是卡第一屏** → 对齐没覆盖真正的拒收点（`module_layout`/其它符号/
+     非 CRC 检查），或仍有初始化问题；看 dmesg 的
+     `disagrees about version of symbol` 再决定扩大 CRC 表或 force-load。
+
+**刷后 60–90 s 判据**
+
+| 变体 | 第 2 项 UFS/LPM | 第 3 项 dmesg | 第 4 项 WALT 状态 |
+|---|---|---|---|
+| D | 两行都在（厂商 KO stock） | 没有 in-tree `walt:` 日志；没有 `vendor copy loaded without init` | `/proc/sys/walt` 在（厂商模块）、governors 含 `walt`、`sched_walt` 的 `Used by` 非 0 |
+| E | 两行都在（若 consumer 缺符号则可能缺） | 没有 in-tree `walt:`；若厂商模块加载，有 `vendor copy loaded without init` | `/proc/sys/walt` 不存在、governors 不含 `walt`、`Used by=0` |
+| F | 两行都在 | 三条 in-tree 日志都在（`init_only=0`） | `/proc/sys/walt` 在、窗口 20000000、governors 含 `walt` |
+
+失败回刷与 §0.3 相同：只恢复 boot 分区；dtbo/vendor_boot 不用动。判据窗口
+60–90 s，没有 adb、屏幕 2 min 无变化就回刷，不要在失败启动后继续等日志。
+
 ## 1. 刷入后先确认“换的是内核内 WALT”
 
 ```bash
