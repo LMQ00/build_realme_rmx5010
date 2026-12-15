@@ -15,6 +15,8 @@ patch/sched_ext/
 ├── vendor_ko_force_load.patch      # check_version() 的 CRC mismatch 改为强制加载（taint）
 ├── bpf_core_kfuncs.patch           # 6.6 补 bpf_iter_bits*/bpf_cpumask_weight（hmbird BPF 调度器要用）
 ├── verifier_subprog_args.patch     # 6.6 补 6.12 的静态子程序指针参数 / 子程序 RCU 退出语义
+├── oplusboot_prjname_spoof.patch   # 启动命令行 oplusboot.prjname 24600 -> 24831（云控按一加15下发）
+├── CLOUD_CONTROL.md                # 接入云控的依据、实现、前提与真机验证
 ├── core/                           # 新增的 6.12 文件
 │   ├── ext.c                       # 6.12 kernel/sched/ext.c
 │   ├── kernel_sched_ext.h          # 6.12 kernel/sched/ext.h
@@ -56,6 +58,11 @@ patch/walt612/                      # 6.12 kernel/sched/walt 进树，取代厂�
 7.1 用 `verifier_subprog_args.patch` 补 6.12 的两条 verifier 语义：静态
    子程序可按 BTF 类型接收指针参数；RCU/spin lock 只在最外层退出检查。
    v2 的 `multimedia_select_cpu` 和 `hmbird_II` 子程序缺这两条会 -22。
+7.1.1 用 `oplusboot_prjname_spoof.patch` 在 `setup_command_line()` 之前把
+内核命令行里的 `oplusboot.prjname=24600` 改为 `24831`：让
+`ro.boot.prjname=24831`，COSA 按一加15 下发游戏云控配置，stock
+gameopt 才会对游戏发 `hmbird_game` 的 type=1/9/2。细节与前提见
+[CLOUD_CONTROL.md](CLOUD_CONTROL.md)；
 7.2 WALT 共存不再走 hook guard，改为把 6.12 WALT 源码并进内核：
    `patch/walt612/apply_walt612.sh` 在 `apply_sched_ext.sh` 之后执行，
    安装 `kernel/sched/walt/`、打开 `CONFIG_SCHED_WALT=y` 与

@@ -497,6 +497,12 @@ hmbird（风驰）不是“开机就一直按 hmbird 调频”的常驻 governor
 
 ### 5.8 云控伪装请求可行性（2026-12-11，仅离线，不发送请求）
 
+> 2026-12-15 更新：酷安作者的方法是用内核启动命令行
+> `oplusboot.prjname=24831` 把设备伪装成一加15，让 COSA 按一加15 下发
+> 云控（含游戏的 hmbird 开关）；本仓库已在 `enable_hmbird_ext=true` 内核里
+> 实现，依据/判据/风险见 [CLOUD_CONTROL.md](CLOUD_CONTROL.md)。下面
+> 2026-12-11 的“不向外发请求”离线结论保留作历史记录。
+
 问：能否在电脑上伪装成 PLK110/SM8850 直接向 OTA/RUS 服务器请求
 `sys_hummingbird_scene_config`？离线结论：**从这三个整包里还原不出可发的请求**。
 

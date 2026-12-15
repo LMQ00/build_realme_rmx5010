@@ -133,6 +133,15 @@ libhmbirdm.so 必须重新核对这 4 个 32B 序列**，不能用旧补丁硬�
 `u:r:ksu:s0` 下能否加载 BPF、仓库补的 7 个 kfunc/6 个 tracepoint 是否足够，
 都要刷入后看 `/data/adb/modules/hmbird_userspace/run.log` 与 `dmesg`。
 
+## 云控路径（一加15 项目号伪装）
+
+`ENABLE_HMBIRD_EXT=true` 的内核会把启动命令行里的 `oplusboot.prjname`
+改成 `24831`（一加15），因此 `ro.boot.prjname=24831`，COSA 会按一加15
+给游戏下发云控游戏配置，stock gameopt 可自己发 `hmbird_game` 的
+type=1/9/2。前提、判据、风险与回滚见
+`patch/sched_ext/CLOUD_CONTROL.md`。有云控路径时不要同时让本地 feeder
+守护运行：先 `feeder.sh guard-stop`/停模块，否则两路 type=1/9/2 会叠加。
+
 ## feeder：手动让 hmbird 进入场景并续住心跳
 
 本 ROM 的 framework 从不向 manager 发 `type=1`（`HMBIRD_II_ENTER`），系统场景表

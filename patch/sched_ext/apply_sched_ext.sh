@@ -134,6 +134,21 @@ else
 	die "verifier_jne_bounds.patch 无法应用（源码树不匹配）"
 fi
 
+echo "==> 伪装一加15 项目号，让 COSA 下发 15 的云控策略"
+# RMX5010 的 bootloader 命令行是 oplusboot.prjname=24600；Android init 用它
+# 生成 ro.boot.prjname。改成 24831 后 COSA 按一加15 取云控配置，游戏
+# GameCloudConfig 才会打开 hmbird_II 场景，由 stock gameopt 发 type=1/9/2。
+# 改写必须早于 setup_command_line() 才能同时落到 /proc/cmdline、模块参数和
+# init 读到的 ro.boot.prjname。
+if grep -q 'oplusboot_prjname_spoof' "$KDIR/init/main.c"; then
+	echo "    oplusboot_prjname_spoof.patch 已存在，跳过"
+elif patch -d "$KDIR" -p1 --dry-run --forward -s < "$HERE/oplusboot_prjname_spoof.patch" 2>/dev/null; then
+	patch -d "$KDIR" -p1 --forward -s < "$HERE/oplusboot_prjname_spoof.patch"
+	echo "    oplusboot_prjname_spoof.patch 已应用"
+else
+	die "oplusboot_prjname_spoof.patch 无法应用（源码树不匹配）"
+fi
+
 echo "==> 安装 hmbird_II 源码（编进 vmlinux）"
 install -d "$KDIR/drivers/oplus/sched_ext"
 cp -a "$HERE/module/." "$KDIR/drivers/oplus/sched_ext/"

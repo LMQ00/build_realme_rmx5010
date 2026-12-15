@@ -72,7 +72,12 @@ adb shell 'su -c "cat /sys/devices/system/cpu/cpufreq/policy0/scaling_available_
 
 系统 `sys_hummingbird_scene_config.xml` 里只有相机 `burstcapture`(90) 是
 `hmbird state=true`，4K60(50) 是 false；游戏场景不在表里，framework 也从不发
-`type=1`。要手动让 hmbird 进入场景、确认 attach 后是否接管调频，用
+`type=1`。**云控路径**：`enable_hmbird_ext=true` 的新内核把启动命令行
+`oplusboot.prjname` 伪装为 `24831`（一加15），让 COSA 按一加15 下发游戏
+云控配置，stock gameopt 才会自己发 `hmbird_game` 的 type=1/9/2；用
+`getprop ro.boot.prjname` 确认是 24831，并先停掉本地 feeder 守护，避免
+双路投喂；依据/判据/风险见 `patch/sched_ext/CLOUD_CONTROL.md`。
+需要手动验证或云控未下发时，用
 `tools/hmbird/feeder/` 打出的 `hmbird_feeder` KernelSU 模块：
 
 ```bash

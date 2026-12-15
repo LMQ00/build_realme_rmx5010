@@ -1036,6 +1036,31 @@ jobs:
             echo "::error::WALT sched_lpm_disallowed_time 没有调用 lpm disallow hook"
             exit 1
           }
+          # 云控伪装（见 patch/sched_ext/CLOUD_CONTROL.md）：启动命令行
+          # oplusboot.prjname=24600 必须在 setup_command_line() 之前被改成
+          # 24831，否则 ro.boot.prjname 仍是 24600，COSA 不会按一加15
+          # 给游戏下发启用 hmbird 的云控配置。
+          python3 - <<'PY' || exit 1
+          import re, sys
+          src = open("init/main.c", encoding="utf-8").read()
+          if "oplusboot_prjname_spoof" not in src:
+              print("::error::init/main.c 缺少 oplusboot_prjname_spoof（oplusboot_prjname_spoof.patch 没应用？）")
+              sys.exit(1)
+          if "oplusboot.prjname=" not in src or '"24831"' not in src:
+              print("::error::oplusboot_prjname_spoof 没有把 oplusboot.prjname 改写为 24831")
+              sys.exit(1)
+          m = re.search(
+              r"setup_arch\(&command_line\);\s*"
+              r"setup_boot_config\(\);\s*"
+              r"oplusboot_prjname_spoof\(boot_command_line\);\s*"
+              r"if \(command_line != boot_command_line\)\s*"
+              r"oplusboot_prjname_spoof\(command_line\);\s*"
+              r"setup_command_line\(command_line\);", src, re.S)
+          if not m:
+              print("::error::oplusboot_prjname_spoof 没有在 setup_command_line() 之前执行")
+              sys.exit(1)
+          print("cloud spoof: oplusboot.prjname -> 24831 before setup_command_line()")
+          PY
           if ! grep -qx "CONFIG_OPLUS_BSP_SCHED_EXT=y" out/.config; then
             echo "::error::CONFIG_OPLUS_BSP_SCHED_EXT 不是 y，hmbird_II 没编进 vmlinux"
             exit 1

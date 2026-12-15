@@ -62,6 +62,16 @@ else
 	fail "没有 $DT：dtbo 没刷入 HMBIRD_OGKI/HMBIRD_EXT 注入版"
 fi
 
+section "云控项目号（一加15 伪装）"
+PRJNAME=$(getprop ro.boot.prjname 2>/dev/null)
+CMDPRJ=$(tr ' ' '\n' < /proc/cmdline 2>/dev/null | grep '^oplusboot.prjname=' | tail -n 1)
+info "ro.boot.prjname=${PRJNAME:-<空>} cmdline=${CMDPRJ:-<无>}"
+if [ "$PRJNAME" = "24831" ]; then
+	pass "云控按一加15（24831）下发：ro.boot.prjname=24831"
+else
+	warn "ro.boot.prjname=${PRJNAME:-<空>} 不是 24831：不是带云控伪装的新 AK3，COSA 不会按一加15 下发游戏 hmbird 配置"
+fi
+
 section "内置 hmbird_II"
 if grep -qw hmbird_prepare_and_check /proc/kallsyms 2>/dev/null; then
 	pass "内核含内置 hmbird_II（hmbird_prepare_and_check 在 kallsyms）"

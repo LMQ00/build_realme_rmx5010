@@ -109,7 +109,10 @@ CI 里用 `enable_hmbird_ext=true` 走这条路径（同时跳过 Ace 6）。
   （ufs/iommu/clk/pinctrl 等首阶段模块）以 taint 方式继续加载，而不是
   `-ENOEXEC` 直接拒绝；**这是有意的 ABI 取舍，不是“ABI 兼容”**；
 - 关闭 `CONFIG_HMBIRD_SCHED`，避免 in-tree hmbird 的 `hmbird`/`scx`
-  governor 和 `/proc/sys/hmbird_II` 与 hmbird_II 抢注册。
+  governor 和 `/proc/sys/hmbird_II` 与 hmbird_II 抢注册；
+- 启动命令行把 `oplusboot.prjname` 伪装成 `24831`（一加15），让 COSA 按
+  一加15 下发游戏云控配置，stock gameopt 才会对游戏发 `hmbird_game`
+  type=1/9/2；依据与真机验证见 `patch/sched_ext/CLOUD_CONTROL.md`。
 
 `hmbird_II` 现在用 `CONFIG_OPLUS_BSP_SCHED_EXT=y` **编进 vmlinux**
 （`late_initcall`），不再打独立 KO/KernelSU 模块。原因是 realme 的 vendor
