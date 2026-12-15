@@ -1146,10 +1146,10 @@ jobs:
           # SCHED_OTHER 任务因此卡在 per-cluster DSQ。
           core = open("kernel/sched/core.c", encoding="utf-8").read()
           m = re.search(r"static void put_prev_task_balance\(.*?\n\}", core, re.S)
-          if (not m or "prev->sched_class > &ext_sched_class" not in m.group(0)
+          if (not m or "scx_enabled() && prev->sched_class > &ext_sched_class" not in m.group(0)
                   or "&ext_sched_class : prev->sched_class" not in m.group(0)
                   or "class == &fair_sched_class && scx_switched_all()" not in m.group(0)):
-              print("::error::put_prev_task_balance() 缺少 ext 类起点钳位或 scx_switched_all 跳过 fair（idle 唤醒/RT 退出后不会 balance_scx）")
+              print("::error::put_prev_task_balance() 缺少 scx_enabled() 保护的 ext 起点钳位或 scx_switched_all 跳过 fair")
               sys.exit(1)
           print("scx idle kick 闸门与 ext balance 范围闸门在位")
           PY

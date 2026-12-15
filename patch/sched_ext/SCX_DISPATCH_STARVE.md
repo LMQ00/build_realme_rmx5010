@@ -85,11 +85,13 @@ governor=hmbird，下一次调度只跑 idle 类（或直接没有 ext 任务可
 ## 修法
 
 1. `kernel/sched/core.c` 的 `put_prev_task_balance()` 增加
-   `CONFIG_SCHED_CLASS_EXT && !CONFIG_HMBIRD_SCHED` 分支：prev 低于 ext
-   （`prev->sched_class > &ext_sched_class`，即 idle）时从
-   `&ext_sched_class` 开始做 balance，与 6.12 的
+   `CONFIG_SCHED_CLASS_EXT && !CONFIG_HMBIRD_SCHED` 分支：仅在
+   `scx_enabled()` 且 prev 低于 ext（`prev->sched_class > &ext_sched_class`，
+   即 idle）时从 `&ext_sched_class` 开始做 balance，与 6.12 的
    `for_balance_class_range()` 语义一致，保证每次调度（含从 idle 唤醒）都
-   先跑 `balance_scx()` → `ops.dispatch()`。
+   先跑 `balance_scx()` → `ops.dispatch()`；scx 未启用时不钳位，起点保持
+   `prev->sched_class`（idle 时循环为空），不会调用尚未初始化
+   `global_dsqs` 的 `balance_scx()`。
 2. `kernel/sched/core.c` 的 `put_prev_task_balance()` balance 循环里补上
    `if (class == &fair_sched_class && scx_switched_all()) continue;`，
    与 6.12 一致：全量切到 ext 后跳过 fair 的 balance，避免 `balance_fair()`
@@ -98,14 +100,15 @@ governor=hmbird，下一次调度只跑 idle 类（或直接没有 ext 任务可
 3. 保留 `scx_kick_cpu_if_idle()` / `hb_bpf_kick_cpu_if_idle()` 的
    `SCX_KICK_IDLE` 实现（top-app boost 路径的正确语义；不影响正常路径）。
 4. 文档与 CI：`Check sched_ext symbols` 增加源码闸门，要求 core.c 的
-   `put_prev_task_balance()` 在 `CONFIG_SCHED_CLASS_EXT` 下把低于 ext 的
-   prev 钳到 `&ext_sched_class`，且 balance 循环在 `scx_switched_all()` 时
-   跳过 fair；保留原 idle-kick 闸门。
+   `put_prev_task_balance()` 在 `CONFIG_SCHED_CLASS_EXT` 下用
+   `scx_enabled()` 保护 ext 起点钳位，且 balance 循环在
+   `scx_switched_all()` 时跳过 fair；保留原 idle-kick 闸门。
 
 安全性：`balance_scx()` 在 6.12 就是设计为可在从 idle 唤醒的
 `prev == idle` 上调用（`prev_on_scx` 为 false、`scx_rq_bypassing()` 等检查
-都在），未启用 scx 时 `next_active_class()` 仍跳过 ext，不改变日常路径；
-不 attach 时不调用 `balance_scx()`。
+都在）；钳位本身带 `scx_enabled()` 条件，未启用 scx 时起点保持 idle，循环
+为空，`next_active_class()` 也仍跳过 ext，不改变开机/detach 后日常路径与
+`global_dsqs == NULL` 状态。
 
 ## 验证路径
 

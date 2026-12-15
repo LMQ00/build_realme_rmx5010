@@ -82,7 +82,7 @@
 +	 * 一致：prev 低于 ext 时从 ext 开始做 balance。
 +	 */
 +	for_class_range(class,
-+			prev->sched_class > &ext_sched_class ?
++			(scx_enabled() && prev->sched_class > &ext_sched_class) ?
 +				&ext_sched_class : prev->sched_class,
 +			&idle_sched_class) {
  #else

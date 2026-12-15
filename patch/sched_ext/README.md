@@ -84,9 +84,9 @@ WALT 目录由 `patch/walt612/apply_walt612.sh` 单独幂等安装。
   - `struct rq` 增加 `scx_rq`，`task_struct` 增加 `sched_ext_entity`；
   - 调度类顺序 `fair → hmbird → ext → idle`，`next_active_class()` 跳过
     未启用的 ext；`put_prev_task_balance()` 在 `CONFIG_SCHED_CLASS_EXT` 下
-    把低于 ext 的 prev（idle）钳到 ext 起点，并在 `scx_switched_all()` 时
-    跳过 fair，保证每次调度（含 idle 唤醒/RT 退出）都先跑
-    `balance_scx()` → `ops.dispatch()`；
+    仅在 `scx_enabled()` 时把低于 ext 的 prev（idle）钳到 ext 起点，并在
+    `scx_switched_all()` 时跳过 fair，保证每次调度（含 idle 唤醒/RT 退出）
+    都先跑 `balance_scx()` → `ops.dispatch()`；scx 未启用时不改变起点；
   - `sched_fork/sched_cgroup_fork/sched_post_fork/sched_cancel_fork`、
     `__setscheduler_prio`、`scheduler_tick`、`__pick_next_task`、
     `sched_can_stop_tick`、`ttwu_queue_cond`、`sched_show_task`、CPU
@@ -232,8 +232,9 @@ docker run --rm -v <tree>:/work -w /work rmx-kbuild:clang18 bash -lc '
 同一检查步骤还固定了 scx 普通任务派发闸门（见
 [SCX_DISPATCH_STARVE.md](SCX_DISPATCH_STARVE.md)）：
 `kernel/sched/core.c` 的 `put_prev_task_balance()` 在
-`CONFIG_SCHED_CLASS_EXT` 下必须把 `prev->sched_class > &ext_sched_class`
-（idle）钳到 `&ext_sched_class` 起点，同一 balance 循环必须在 `scx_switched_all()` 时跳过 fair；同时保留
+`CONFIG_SCHED_CLASS_EXT` 下必须在 `scx_enabled() && prev->sched_class >
+&ext_sched_class` 时钳到 `&ext_sched_class` 起点（未启用时不起点 ext），
+同一 balance 循环必须在 `scx_switched_all()` 时跳过 fair；同时保留
 idle kick 闸门：`ext.c` 的 `scx_kick_cpu_if_idle()` 必须走
 `scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE)`，`hb_bpf_kick_cpu_if_idle()` 必须调用
 它，不能退回空实现。
