@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""组装 RMX5010 hmbird **D 验收整包**（dtbo + D 内核 + 17.0 用户态 + feeder）。
+"""组装 RMX5010 hmbird **D 验收整包**或 **D + memcomp 整包**
+（dtbo + 内核 + 17.0 用户态 + feeder）。
 
 与 `build_flash_kit.py` 的区别：
   * 只接受 D（`walt_init_mode=no-exports` + 厂商 sched-walt.ko stock）的 AK3；
+    `--memcomp` 还要求 AK3 带 `memcomp_builtin.txt`（CONFIG_MEMCOMP=y、
+    zram=n、zswap=n、zstd），并且拒绝 LZ4KDS/zram 模块入包；
   * dtbo 重新从原厂镜像注入并断言 sha256 = 9364ec93…（D 基线已验证值）；
   * 额外放入 FLASH.md / ARCHIVE.md / VERIFY.md、只读体检脚本和一个可安装的
     KernelSU 场景投喂工具（feeder），并生成覆盖除自身外全部文件的
-    sha256sums.txt。
+    sha256sums.txt；`--memcomp` 包不包含 feeder（不带王者荣耀本地守护模块）。
 
 只写普通文件；不调用 fastboot、不刷机、不启动手机上的进程。
 """
@@ -53,6 +56,14 @@ CI_RUN = "49466355702"
 CI_BRANCH = "sl-scx-starve-2-d991445b975f"
 CI_COMMIT = "302c3b3fb9bf9b52bc3726a0a33e4ae058fa1562"
 
+# --memcomp：CI 在 AK3 内写入的 memcomp 标记；必须全部匹配（硬互斥配置）。
+MEMCOMP_MARKER = {
+    "memcomp_builtin": "CONFIG_MEMCOMP=y",
+    "memcomp_compressor": "zstd",
+    "zram": "n",
+    "zswap": "n",
+}
+
 
 def die(msg, code=2):
     print("error: %s" % msg, file=sys.stderr)
@@ -92,6 +103,37 @@ def inspect_d_ak3(path):
     if bad:
         die("%s 不是 D 基线 AK3：\n  %s" % (path, "\n  ".join(bad)))
     return dict(info, marker=marker)
+
+
+def _parse_marker_text(text, path, name):
+    marker = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        marker[k.strip()] = v.strip()
+    if not marker:
+        die("%s 里的 %s 为空" % (path, name))
+    return marker
+
+
+def inspect_memcomp_ak3(path):
+    info = inspect_d_ak3(path)
+    try:
+        with zipfile.ZipFile(path) as z:
+            text = z.read("memcomp_builtin.txt").decode("utf-8", "replace")
+    except (KeyError, zipfile.BadZipFile):
+        die("%s 不是 memcomp AK3（缺 memcomp_builtin.txt 标记）" % path)
+    marker = _parse_marker_text(text, path, "memcomp_builtin.txt")
+    bad = []
+    for k, want in MEMCOMP_MARKER.items():
+        got = marker.get(k)
+        if got != want:
+            bad.append("%s=%s（期望 %s）" % (k, got, want))
+    if bad:
+        die("%s 不是 D+memcomp AK3 标记：\n  %s" % (path, "\n  ".join(bad)))
+    return dict(info, memcomp_marker=marker)
 
 
 def inspect_dtbo(path):
@@ -217,11 +259,73 @@ def render_docs(out, ctx):
         (out / name).write_text(tpl, encoding="utf-8")
 
 
-def write_sums(out):
+def render_memcomp_docs(out, ctx):
+    order = ["dtbo_hmbird_ext.img", ctx["ak3_name"], ctx["userspace_name"],
+             "verify_hmbird.sh"]
+    files = [out / name for name in order]
+    repl = {
+        "{{KIT_NAME}}": out.name,
+        "{{BUILT_AT}}": ctx["built_at"],
+        "{{AK3}}": ctx["ak3_name"],
+        "{{AK3_SHA256}}": ctx["ak3"]["sha256"],
+        "{{AK3_BYTES}}": _fmt_size(ctx["ak3"]["bytes"]),
+        "{{DTBO}}": "dtbo_hmbird_ext.img",
+        "{{DTBO_SHA256}}": ctx["dtbo"]["sha256"],
+        "{{DTBO_BYTES}}": _fmt_size(ctx["dtbo"]["bytes"]),
+        "{{DTBO_TOTAL}}": str(ctx["dtbo"]["total_size"]),
+        "{{USERSPACE}}": ctx["userspace_name"],
+        "{{USERSPACE_SHA256}}": ctx["userspace"]["sha256"],
+        "{{VERIFY_SH_SHA256}}": ctx["verify_sh_sha256"],
+        "{{STOCK_DTBO_SHA256}}": ctx["stock_sha256"],
+        "{{CI_RUN}}": ctx["ci"]["run"],
+        "{{CI_BRANCH}}": ctx["ci"]["branch"],
+        "{{CI_COMMIT}}": ctx["ci"]["commit"],
+        "{{INVENTORY}}": _inventory_memcomp(files),
+    }
+    templates = {
+        "FLASH.md": "FLASH_MEMCOMP.md",
+        "ARCHIVE.md": "ARCHIVE_MEMCOMP.md",
+        "VERIFY.md": "VERIFY_MEMCOMP.md",
+    }
+    for name, tpl_name in templates.items():
+        tpl = (TEMPLATES / tpl_name).read_text(encoding="utf-8")
+        for k, v in repl.items():
+            tpl = tpl.replace(k, v)
+        left = re.findall(r"\{\{[A-Z0-9_]+\}\}", tpl)
+        if left:
+            die("%s 里还有未替换的占位符：%s" % (tpl_name, ", ".join(sorted(set(left)))))
+        (out / name).write_text(tpl, encoding="utf-8")
+
+
+def _role_memcomp(name):
+    if name.startswith("AK3_"):
+        return "D + memcomp 内核（AnyKernel3）"
+    if name.startswith("dtbo"):
+        return "dtbo（HMBIRD_OGKI + HMBIRD_EXT）"
+    if name.startswith("hmbird_userspace"):
+        return "17.0 用户态 manager（KernelSU 模块）"
+    if name == "verify_hmbird.sh":
+        return "只读体检脚本"
+    return "文档"
+
+
+def _inventory_memcomp(files):
+    rows = ["| 文件 | 大小 | sha256 | 作用 |", "|---|---|---|---|"]
+    for p in files:
+        rows.append("| `%s` | %s | `%s` | %s |"
+                    % (p.name, _fmt_size(p.stat().st_size), sha256(p),
+                       _role_memcomp(p.name)))
+    return "\n".join(rows)
+
+
+def write_sums(out, title="rmx5010 hmbird D acceptance kit", ci=None):
     sums = out / "sha256sums.txt"
+    if ci is None:
+        ci = {"run": CI_RUN, "branch": CI_BRANCH, "commit": CI_COMMIT}
     lines = [
-        "# rmx5010 hmbird D acceptance kit",
-        "# kernel CI run %s branch %s commit %s" % (CI_RUN, CI_BRANCH, CI_COMMIT),
+        "# %s" % title,
+        "# kernel CI run %s branch %s commit %s"
+        % (ci["run"], ci["branch"], ci["commit"]),
     ]
     names = sorted(p.name for p in out.iterdir() if p.is_file() and p.name != sums.name)
     for name in names:
@@ -235,23 +339,51 @@ def write_sums(out):
 
 
 def build(args):
+    memcomp = bool(getattr(args, "memcomp", False))
     stock = pathlib.Path(args.stock_dtbo)
     ak3 = pathlib.Path(args.ak3)
     userspace = pathlib.Path(args.hmbird_userspace)
-    lz4 = pathlib.Path(args.lz4_ksu)
-    feeder = pathlib.Path(args.feeder_module)
-    for p in (stock, ak3, userspace, lz4, feeder):
+    lz4_arg = getattr(args, "lz4_ksu", "") or ""
+    feeder_arg = getattr(args, "feeder_module", "") or ""
+    if memcomp:
+        if lz4_arg:
+            die("memcomp 与 LZ4KDS/zram 互斥：--memcomp 不能传 --lz4-ksu")
+        if feeder_arg:
+            die("按当前需求，memcomp 包不包含 feeder/王者荣耀本地守护模块，不能传 --feeder-module")
+        ci = {
+            "run": getattr(args, "ci_run", "") or "",
+            "branch": getattr(args, "ci_branch", "") or "",
+            "commit": getattr(args, "ci_commit", "") or "",
+        }
+        for k, v in ci.items():
+            if not v:
+                die("--memcomp 需要 --ci-run/--ci-branch/--ci-commit（文档写明内核出处），缺少 %s" % k)
+        feeder = None
+        inputs = (stock, ak3, userspace)
+    else:
+        if not lz4_arg:
+            die("D 验收包必须提供 --lz4-ksu（memcomp 包才不带 LZ4KDS）")
+        if not feeder_arg:
+            die("D 验收包必须提供 --feeder-module")
+        lz4 = pathlib.Path(lz4_arg)
+        feeder = pathlib.Path(feeder_arg)
+        ci = None
+        inputs = (stock, ak3, userspace, lz4, feeder)
+    for p in inputs:
         if not p.is_file():
             die("输入不存在: %s" % p)
 
     out = pathlib.Path(args.out)
     if out.exists() and any(out.iterdir()) and not args.force:
         die("%s 不是空目录；加 --force 覆盖" % out)
+    if memcomp and out.exists() and args.force:
+        # 避免旧 LZ4KDS 或其他残留文件混进 memcomp 刷机包。
+        shutil.rmtree(out)
 
-    ak3_info = inspect_d_ak3(ak3)
+    ak3_info = inspect_memcomp_ak3(ak3) if memcomp else inspect_d_ak3(ak3)
     userspace_info = inspect_userspace(userspace)
-    lz4_info = inspect_lz4(lz4)
-    feeder_info = inspect_feeder(feeder)
+    lz4_info = None if memcomp else inspect_lz4(lz4)
+    feeder_info = None if memcomp else inspect_feeder(feeder)
     stock_sha = sha256(stock)
     if stock_sha != STOCK_DTBO_SHA256:
         print("warning: 原厂 dtbo sha256=%s 与 D 基线的 %s 不同，仍按输出哈希校验"
@@ -264,43 +396,63 @@ def build(args):
     dtbo_info = inspect_dtbo(dtbo_out)
     shutil.copy2(ak3, out / ak3.name)
     shutil.copy2(userspace, out / userspace.name)
-    shutil.copy2(lz4, out / lz4.name)
-    shutil.copy2(feeder, out / feeder.name)
+    if lz4_info:
+        shutil.copy2(lz4, out / lz4.name)
+    if feeder:
+        shutil.copy2(feeder, out / feeder.name)
     shutil.copy2(VERIFY_SH, out / "verify_hmbird.sh")
 
     ctx = {
         "ak3": ak3_info, "ak3_name": ak3.name,
         "userspace": userspace_info, "userspace_name": userspace.name,
-        "lz4": lz4_info, "lz4_name": lz4.name,
-        "feeder": feeder_info, "feeder_name": feeder.name,
+        "lz4": lz4_info, "lz4_name": lz4.name if lz4_info else "",
+        "feeder": feeder_info, "feeder_name": feeder.name if feeder else "",
         "dtbo": dtbo_info, "stock_sha256": stock_sha,
         "verify_sh_sha256": sha256(out / "verify_hmbird.sh"),
         "built_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+        "ci": ci or {"run": CI_RUN, "branch": CI_BRANCH, "commit": CI_COMMIT},
     }
-    render_docs(out, ctx)
-    write_sums(out)
+    if memcomp:
+        render_memcomp_docs(out, ctx)
+        write_sums(out, title="rmx5010 hmbird D+memcomp kit", ci=ci)
+    else:
+        render_docs(out, ctx)
+        write_sums(out)
+    if memcomp:
+        leftovers = [p.name for p in out.iterdir()
+                     if "lz4" in p.name.lower() or p.name.startswith("hmbird_feeder")]
+        if leftovers:
+            die("memcomp 包里出现禁止的 LZ4KDS/feeder 残留：%s" % ", ".join(leftovers))
 
     print(inject_log)
     print("ok: %s" % out)
     print("  dtbo        %s" % dtbo_info["sha256"])
     print("  AK3         %s  %s" % (ak3_info["sha256"], ak3.name))
     print("  userspace   %s  %s" % (userspace_info["sha256"], userspace.name))
-    print("  feeder      %s  %s" % (feeder_info["sha256"], feeder.name))
-    print("  lz4         %s  %s" % (lz4_info["sha256"], lz4.name))
+    if feeder_info:
+        print("  feeder      %s  %s" % (feeder_info["sha256"], feeder.name))
+    if lz4_info:
+        print("  lz4         %s  %s" % (lz4_info["sha256"], lz4.name))
+    if memcomp:
+        print("  memcomp     CONFIG_MEMCOMP=y compressor=zstd zram=n zswap=n (no LZ4KDS)")
     print("  docs        FLASH.md ARCHIVE.md VERIFY.md sha256sums.txt")
     return out
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="组装 RMX5010 hmbird D 验收整包")
+    ap = argparse.ArgumentParser(description="组装 RMX5010 hmbird D / D+memcomp 整包")
     ap.add_argument("--stock-dtbo", required=True, help="原厂 dtbo.img（整分区）")
-    ap.add_argument("--ak3", required=True, help="D 变体 AK3（walt_init_mode=no-exports）")
+    ap.add_argument("--ak3", required=True, help="D 变体 AK3（walt_init_mode=no-exports；--memcomp 时还要 memcomp_builtin.txt）")
     ap.add_argument("--hmbird-userspace", required=True, help="17.0 用户态 KernelSU 模块 zip")
-    ap.add_argument("--lz4-ksu", required=True, help="LZ4KDS KernelSU 模块 zip（可选组件，但入包）")
-    ap.add_argument("--feeder-module", required=True, help="hmbird_feeder_ksu-*.zip")
+    ap.add_argument("--lz4-ksu", default="", help="LZ4KDS KernelSU 模块 zip（D 包必填；--memcomp 禁止）")
+    ap.add_argument("--feeder-module", default="", help="hmbird_feeder_ksu-*.zip（D 包必填；--memcomp 包禁止携带）")
     ap.add_argument("--out", required=True, help="输出目录")
     ap.add_argument("--dtc", default="dtc", help="dtc >= 1.7.1")
     ap.add_argument("--force", action="store_true", help="输出目录非空时覆盖")
+    ap.add_argument("--memcomp", action="store_true", help="组装 D + memcomp 包（不含 LZ4KDS/zram，文档写 memcomp 校验）")
+    ap.add_argument("--ci-run", default="", help="--memcomp 必填：产出该 AK3 的 CI run id")
+    ap.add_argument("--ci-branch", default="", help="--memcomp 必填：CI 分支")
+    ap.add_argument("--ci-commit", default="", help="--memcomp 必填：CI commit")
     build(ap.parse_args(argv))
 
 

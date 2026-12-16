@@ -20,6 +20,8 @@
 - DTBO 注入 `oplus,hmbird/version_type = HMBIRD_OGKI` 与
   `oplus,hmbird/config_type = HMBIRD_EXT`（仅 0x6018 的两个 overlay）
 - 可选 BakaSU、SUSFS、BBG、ADIOS、Re-Kernel、Droidspaces；输出 AnyKernel3 与 LZ4KDS 模块
+- 可选实验性 memcomp 内存压缩回移（`enable_memcomp=true`，内核内建、只读 sysfs；
+  与 ZRAM/ZSWAP 及 LZ4KDS 侧载 zram 模块互斥），见 `patch/memcomp/`
 - 源码固定到 `2a4726b11594dd57d0779d2685fad5c81e5ed553`，避免分支漂移破坏移植锚点
 
 ## 目录
@@ -29,6 +31,7 @@
 patch/lz4kds/                          # LZ4KDS 实现（intree/driver/module/abi/scripts）
 patch/fengchi/                         # Ace 6 风驰补丁、提取文件、apply 脚本
 patch/sched_ext/                       # 6.12 sched_ext 回移 + 内置 hmbird_II
+patch/memcomp/                         # memcomp RFC v1 回移到 6.6.118（含 apply 脚本/补丁/校验和）
 patch/Fix_Screen_Flickering.patch      # 6.6.118 屏幕闪烁修复
 patch/adios_ioscheduler_6.6.patch      # 可选 ADIOS
 tools/dtbo/patch_hmbird_dtbo.py        # DTBO 注入工具（本地）
@@ -52,8 +55,10 @@ tools/hmbird/verify_hmbird.sh          # 真机只读体检：hmbird 到底有�
 | `enable_ReKernel` | false | Re-Kernel |
 | `enable_Adios` | true | ADIOS IO 调度器 |
 | `enable_bbg` | true | BBG 基带守护 |
+| `enable_memcomp` | false | 实验性 memcomp 回移；强制 `CONFIG_MEMCOMP=y`、ZRAM/ZSWAP=n，跳过 LZ4KDS 模块 |
 
-产物：`AK3_<ksuver>_realme_GT7pro_BakaSU` 与 `LZ4KDS_module_realme_GT7pro`。
+产物：`AK3_<ksuver>_realme_GT7pro_BakaSU` 与 `LZ4KDS_module_realme_GT7pro`；
+打开 `enable_memcomp` 时 AK3 产物名带 `_memcomp`，且不再产出 LZ4KDS 模块。
 
 ## LZ4KDS（照搬参考实现）
 
@@ -116,6 +121,23 @@ CI 里用 `enable_hmbird_ext=true` 走这条路径（同时跳过 Ace 6）。
 模块 BTF 与本内核 BTF 不匹配，libbpf 加载模块 BTF 时会中途失败，用户态
 manager 解析不到 `hb_bpf_*`；编进内核后 kfunc 直接在内核 BTF 里。细节、
 基线对比和风险见 `patch/sched_ext/README.md`。
+
+## memcomp（实验性内存压缩，可选）
+
+`patch/memcomp/apply_memcomp.sh` 把
+[nakixii/memcomp](https://github.com/nakixii/memcomp) RFC v1（原系列基于
+Linux 6.12.23）回移到 6.6.118，并调整 `gki_defconfig`：
+
+- 内核内建 `CONFIG_MEMCOMP=y`（不是模块）；硬性要求 `CONFIG_SWAP=y`、
+  `CONFIG_ZRAM=n`、`CONFIG_ZSWAP=n`，select `ZSMALLOC`/`CRYPTO_ACOMP`/`XXHASH`。
+- 默认 compressor 为 `zstd`，启动参数 `memcomp.compressor=<name>` 可覆盖；
+  等待注册最多 10s，失败回退 zstd，再失败禁用。
+- 运行时只有只读 sysfs `/sys/kernel/mm/memcomp/stat` 与 `/compressor`，
+  没有运行时开关、云控或用户态控制面；`CONFIG_MEMCOMP_DEBUG_STATS` 默认关闭。
+- 与 zram/zswap 互斥：CI 打开 `enable_memcomp=true` 时会关闭 ZRAM/ZSWAP，
+  并跳过 LZ4KDS 侧载 zram 模块构建（产物名带 `_memcomp`）。
+- 回移细节、6.6 适配、未移植的 6.12 前置提交与验证边界见
+  [patch/memcomp/README.md](patch/memcomp/README.md)。
 
 ## DTBO：HMBIRD_OGKI
 
@@ -215,4 +237,5 @@ adb shell su -c 'sh -s' < tools/hmbird/verify_hmbird.sh
 - LZ4KDS 实现、ABI 表、工作流骨架：LMQ00/build_oneplus_sm8750（GPL-3.0）
 - 风驰 SCX 补丁：Numbersf/SCHED_PATCH
 - 6.6.118 源码：cctv18 / OnePlusOSS
+- memcomp RFC v1：nakixii（GPL-2.0）
 - 脚本与文档：GPL-3.0；内核代码：GPL-2.0

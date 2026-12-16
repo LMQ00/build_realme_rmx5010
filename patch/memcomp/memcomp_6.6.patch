@@ -1,0 +1,3014 @@
+diff --git a/Documentation/admin-guide/kernel-parameters.txt b/Documentation/admin-guide/kernel-parameters.txt
+index f6153c3b6..de0f91f7b 100644
+--- a/Documentation/admin-guide/kernel-parameters.txt
++++ b/Documentation/admin-guide/kernel-parameters.txt
+@@ -3213,6 +3213,16 @@
+ 			[KNL,SH] Allow user to override the default size for
+ 			per-device physically contiguous DMA buffers.
+ 
++	memcomp.compressor=
++			[KNL] Set the crypto compression algorithm used by
++			CONFIG_MEMCOMP. The default is
++			CONFIG_MEMCOMP_DEFAULT_COMPRESSOR. memcomp
++			waits up to ten seconds for an algorithm that is not
++			registered by late_initcall; if it does not appear,
++			or memcomp cannot be set up on it, memcomp
++			falls back to "zstd", and is disabled if that
++			fails too.
++
+ 	memhp_default_state=online/offline/online_kernel/online_movable
+ 			[KNL] Set the initial state for the memory hotplug
+ 			onlining policy. If not specified, the default value is
+diff --git a/Documentation/admin-guide/mm/index.rst b/Documentation/admin-guide/mm/index.rst
+index 1f883abf3..ff2d10f38 100644
+--- a/Documentation/admin-guide/mm/index.rst
++++ b/Documentation/admin-guide/mm/index.rst
+@@ -30,6 +30,7 @@ the Linux memory management.
+    hugetlbpage
+    idle_page_tracking
+    ksm
++   memcomp
+    memory-hotplug
+    multigen_lru
+    nommu-mmap
+diff --git a/Documentation/mm/index.rst b/Documentation/mm/index.rst
+index 31d2ac306..f34aebf84 100644
+--- a/Documentation/mm/index.rst
++++ b/Documentation/mm/index.rst
+@@ -48,6 +48,7 @@ above structured documentation, or deleted if it has served its purpose.
+    hwpoison
+    hugetlbfs_reserv
+    ksm
++   memcomp
+    memory-model
+    mmu_notifier
+    multigen_lru
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 994463920..41b9e9479 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -13760,6 +13760,18 @@ F:	mm/memblock.c
+ F:	mm/mm_init.c
+ F:	tools/testing/memblock/
+ 
++MEMCOMP IN-MEMORY COMPRESSION
++M:	nakixii <nakixii@gmail.com>
++L:	linux-mm@kvack.org
++S:	Experimental
++F:	Documentation/ABI/testing/sysfs-kernel-mm-memcomp
++F:	Documentation/admin-guide/mm/memcomp.rst
++F:	Documentation/mm/memcomp.rst
++F:	include/linux/memcomp.h
++F:	mm/memcomp.c
++F:	mm/memcomp/
++F:	tools/testing/selftests/mm/memcomp.c
++
+ MEMORY CONTROLLER DRIVERS
+ M:	Krzysztof Kozlowski <krzysztof.kozlowski@linaro.org>
+ L:	linux-kernel@vger.kernel.org
+diff --git a/fs/proc/task_mmu.c b/fs/proc/task_mmu.c
+index e4380b37f..e61bd3665 100644
+--- a/fs/proc/task_mmu.c
++++ b/fs/proc/task_mmu.c
+@@ -16,6 +16,7 @@
+ #include <linux/swap.h>
+ #include <linux/sched/mm.h>
+ #include <linux/swapops.h>
++#include <linux/memcomp.h>
+ #include <linux/mmu_notifier.h>
+ #include <linux/page_idle.h>
+ #include <linux/page_size_compat.h>
+@@ -552,7 +553,26 @@ static void smaps_pte_entry(pte_t *pte, unsigned long addr,
+ 	} else if (is_swap_pte(ptent)) {
+ 		swp_entry_t swpent = pte_to_swp_entry(ptent);
+ 
++#ifdef CONFIG_MEMCOMP
++		if (is_memcomp_entry(swpent)) {
++			int mapcount;
++
++			if (memcomp_entry_stat(swp_offset(swpent),
++					       NULL, &mapcount)) {
++				mss->swap += PAGE_SIZE;
++				if (mapcount >= 2) {
++					u64 pss_delta = (u64)PAGE_SIZE << PSS_SHIFT;
++
++					do_div(pss_delta, mapcount);
++					mss->swap_pss += pss_delta;
++				} else {
++					mss->swap_pss += (u64)PAGE_SIZE << PSS_SHIFT;
++				}
++			}
++		} else if (!non_swap_entry(swpent)) {
++#else
+ 		if (!non_swap_entry(swpent)) {
++#endif
+ 			int mapcount;
+ 
+ 			mss->swap += PAGE_SIZE;
+diff --git a/include/kunit/test.h b/include/kunit/test.h
+index 68ff01aee..fd01bc76d 100644
+--- a/include/kunit/test.h
++++ b/include/kunit/test.h
+@@ -471,6 +471,11 @@ static inline void *kunit_kcalloc(struct kunit *test, size_t n, size_t size, gfp
+ 	return kunit_kmalloc_array(test, n, size, gfp | __GFP_ZERO);
+ }
+ 
++unsigned long kunit_vm_mmap(struct kunit *test, struct file *file,
++			    unsigned long addr, unsigned long len,
++			    unsigned long prot, unsigned long flag,
++			    unsigned long offset);
++
+ void kunit_cleanup(struct kunit *test);
+ 
+ void __printf(2, 3) kunit_log_append(char *log, const char *fmt, ...);
+diff --git a/include/linux/memcontrol.h b/include/linux/memcontrol.h
+index 3d400a0f2..3fdbd8f80 100644
+--- a/include/linux/memcontrol.h
++++ b/include/linux/memcontrol.h
+@@ -706,6 +706,24 @@ static inline int mem_cgroup_charge(struct folio *folio, struct mm_struct *mm,
+ int mem_cgroup_swapin_charge_folio(struct folio *folio, struct mm_struct *mm,
+ 				  gfp_t gfp, swp_entry_t entry);
+ 
++#ifdef CONFIG_MEMCOMP
++/*
++ * Caller stabilizes the source folio's memcg. Root has a real ID and needs put.
++ * Production reserve uses the checked form: an online pin failure is an error.
++ * ID 0 means disabled or already retired identity and needs no put.
++ */
++int mem_cgroup_memcomp_id_get_checked(struct folio *folio, unsigned short *id);
++unsigned short mem_cgroup_memcomp_id_get(struct folio *folio);
++/* Duplicate a nonzero, caller-pinned ID for an independently owned key. */
++bool mem_cgroup_memcomp_id_get_ref(unsigned short id);
++void mem_cgroup_memcomp_id_put(unsigned short id);
++int mem_cgroup_memcomp_charge(struct folio *folio, struct mm_struct *mm,
++			      gfp_t gfp, unsigned short id);
++#ifdef CONFIG_MEMCOMP_KUNIT_TEST
++unsigned long memcg_events(struct mem_cgroup *memcg, int event);
++#endif
++#endif
++
+ void mem_cgroup_swapin_uncharge_swap(swp_entry_t entry, unsigned int nr_pages);
+ 
+ void __mem_cgroup_uncharge(struct folio *folio);
+@@ -1293,6 +1311,36 @@ static inline int mem_cgroup_swapin_charge_folio(struct folio *folio,
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_MEMCOMP
++static inline int mem_cgroup_memcomp_id_get_checked(struct folio *folio,
++						    unsigned short *id)
++{
++	*id = 0;
++	return 0;
++}
++
++static inline unsigned short mem_cgroup_memcomp_id_get(struct folio *folio)
++{
++	return 0;
++}
++
++static inline bool mem_cgroup_memcomp_id_get_ref(unsigned short id)
++{
++	return !id;
++}
++
++static inline void mem_cgroup_memcomp_id_put(unsigned short id)
++{
++}
++
++static inline int mem_cgroup_memcomp_charge(struct folio *folio,
++					    struct mm_struct *mm,
++					    gfp_t gfp, unsigned short id)
++{
++	return 0;
++}
++#endif
++
+ static inline void mem_cgroup_swapin_uncharge_swap(swp_entry_t entry, unsigned int nr)
+ {
+ }
+diff --git a/include/linux/swap.h b/include/linux/swap.h
+index 78b40d1aa..0a4d34906 100644
+--- a/include/linux/swap.h
++++ b/include/linux/swap.h
+@@ -74,7 +74,8 @@ static inline int current_is_kswapd(void)
+  */
+ #define SWP_PTE_MARKER_NUM 1
+ #define SWP_PTE_MARKER     (MAX_SWAPFILES + SWP_HWPOISON_NUM + \
+-			    SWP_MIGRATION_NUM + SWP_DEVICE_NUM)
++			    SWP_MIGRATION_NUM + SWP_DEVICE_NUM + \
++			    SWP_MEMCOMP_NUM)
+ 
+ /*
+  * Unaddressable device memory support. See include/linux/hmm.h and
+@@ -98,6 +99,14 @@ static inline int current_is_kswapd(void)
+ #define SWP_DEVICE_NUM 0
+ #endif
+ 
++#ifdef CONFIG_MEMCOMP
++#define SWP_MEMCOMP_NUM 1
++#define SWP_MEMCOMP (MAX_SWAPFILES + SWP_HWPOISON_NUM + \
++			 SWP_MIGRATION_NUM + SWP_DEVICE_NUM)
++#else
++#define SWP_MEMCOMP_NUM 0
++#endif
++
+ /*
+  * Page migration support.
+  *
+@@ -128,7 +137,7 @@ static inline int current_is_kswapd(void)
+ 
+ #define MAX_SWAPFILES \
+ 	((1 << MAX_SWAPFILES_SHIFT) - SWP_DEVICE_NUM - \
+-	SWP_MIGRATION_NUM - SWP_HWPOISON_NUM - \
++	SWP_MIGRATION_NUM - SWP_HWPOISON_NUM - SWP_MEMCOMP_NUM - \
+ 	SWP_PTE_MARKER_NUM)
+ 
+ /*
+@@ -310,6 +319,10 @@ struct swap_info_struct {
+ 	signed char	type;		/* strange name for an index */
+ 	unsigned int	max;		/* extent of the swap_map */
+ 	unsigned char *swap_map;	/* vmalloc'ed array of usage counts */
++#ifdef CONFIG_MEMCOMP
++	/* One bit per swap offset: 32 KiB for 1 GiB at 4 KiB/page. */
++	unsigned long *memcomp_transport;
++#endif
+ 	struct swap_cluster_info *cluster_info; /* cluster info. Only for SSD */
+ 	struct list_head free_clusters; /* free clusters list */
+ 	struct list_head nonfull_clusters[SWAP_NR_ORDERS];
+@@ -358,6 +371,37 @@ struct swap_info_struct {
+ 					   */
+ };
+ 
++#ifdef CONFIG_MEMCOMP
++/* The caller keeps the device alive and owns the allocated swap slot. */
++static inline void swap_memcomp_transport_set(struct swap_info_struct *si,
++					      unsigned long offset)
++{
++	set_bit(offset, si->memcomp_transport);
++}
++
++static inline void swap_memcomp_transport_clear(struct swap_info_struct *si,
++						unsigned long offset,
++						unsigned int nr)
++{
++	unsigned int i;
++
++	/* Adjacent slots can be freed concurrently under different cluster locks. */
++	for (i = 0; i < nr; i++)
++		clear_bit(offset + i, si->memcomp_transport);
++}
++
++/* A locked swapcache folio holds SWAP_HAS_CACHE, so the bit is stable. */
++static inline bool swap_memcomp_transport_test(struct swap_info_struct *si,
++					       unsigned long offset)
++{
++	return test_bit(offset, si->memcomp_transport);
++}
++
++/* Only an inactive device may allocate or release its transport bitmap. */
++int swap_memcomp_transport_alloc(struct swap_info_struct *si);
++void swap_memcomp_transport_free(struct swap_info_struct *si);
++#endif
++
+ static inline swp_entry_t page_swap_entry(struct page *page)
+ {
+ 	struct folio *folio = page_folio(page);
+@@ -372,6 +416,10 @@ bool workingset_test_recent(void *shadow, bool file, bool *workingset,
+ 				bool flush);
+ void workingset_age_nonresident(struct lruvec *lruvec, unsigned long nr_pages);
+ void *workingset_eviction(struct folio *folio, struct mem_cgroup *target_memcg);
++#ifdef CONFIG_MEMCOMP
++void *workingset_memcomp_eviction(struct folio *folio,
++				  struct mem_cgroup *target_memcg);
++#endif
+ void workingset_refault(struct folio *folio, void *shadow);
+ void workingset_activation(struct folio *folio);
+ 
+diff --git a/include/linux/swapops.h b/include/linux/swapops.h
+index a5c560a2f..3e6e82df9 100644
+--- a/include/linux/swapops.h
++++ b/include/linux/swapops.h
+@@ -109,6 +109,28 @@ static inline pgoff_t swp_offset(swp_entry_t entry)
+ 	return entry.val & SWP_OFFSET_MASK;
+ }
+ 
++#ifdef CONFIG_MEMCOMP
++static inline bool is_memcomp_entry(swp_entry_t entry)
++{
++	return swp_type(entry) == SWP_MEMCOMP;
++}
++
++static inline swp_entry_t make_memcomp_entry(pgoff_t offset)
++{
++	return swp_entry(SWP_MEMCOMP, offset);
++}
++#else
++static inline bool is_memcomp_entry(swp_entry_t entry)
++{
++	return false;
++}
++
++static inline swp_entry_t make_memcomp_entry(pgoff_t offset)
++{
++	return swp_entry(0, 0);
++}
++#endif
++
+ /*
+  * This should only be called upon a pfn swap entry to get the PFN stored
+  * in the swap entry.  Please refers to is_pfn_swap_entry() for definition
+diff --git a/lib/kunit/Makefile b/lib/kunit/Makefile
+index 46f75f23d..a9fc64f28 100644
+--- a/lib/kunit/Makefile
++++ b/lib/kunit/Makefile
+@@ -7,7 +7,8 @@ kunit-objs +=				test.o \
+ 					assert.o \
+ 					try-catch.o \
+ 					executor.o \
+-					attributes.o
++					attributes.o \
++					user_alloc.o
+ 
+ ifeq ($(CONFIG_KUNIT_DEBUGFS),y)
+ kunit-objs +=				debugfs.o
+diff --git a/mm/Kconfig b/mm/Kconfig
+index 80808301e..c596a2a2c 100644
+--- a/mm/Kconfig
++++ b/mm/Kconfig
+@@ -171,6 +171,81 @@ config ZSWAP_ZPOOL_DEFAULT
+        default "zsmalloc" if ZSWAP_ZPOOL_DEFAULT_ZSMALLOC
+        default ""
+ 
++config MEMCOMP
++	bool "Compress reclaimed pages in memory (memcomp)"
++	#
++	# SWAP: memcomp installs swap PTEs of its own type, hooks swapoff,
++	# and writes cold payloads back through real swap.  Without it the
++	# file does not even compile.
++	#
++	# ZRAM=n: !ZRAM also permits ZRAM=m for this bool, so require it off.
++	#
++	# zsmalloc is selected below because memcomp is built-in code and needs
++	# its allocator available in the same kernel.
++	#
++	# 64BIT: two independent 64-bit assumptions.  Tokens are u32 and
++	# allocated across the whole range, but a 32-bit swp_offset carries
++	# only BITS_PER_XA_VALUE - MAX_SWAPFILES_SHIFT = 26 bits, so a token
++	# past 64M could not round-trip through a PTE.  And the load and
++	# refresh paths map a multi-page folio with kmap_local_folio(folio, 0)
++	# and then address nr_pages * PAGE_SIZE through it, which is only the
++	# whole folio because a 64-bit kernel has no highmem.
++	#
++	depends on MMU && 64BIT && CRYPTO && SWAP && ZRAM=n && !ZSWAP
++	select ZSMALLOC
++	select CRYPTO_ACOMP
++	select XXHASH
++	default n
++	help
++	  Enable direct in-memory compression for reclaimed anonymous and
++	  shmem/tmpfs pages.
++
++	  Pages are compressed into RAM and mapped through a special
++	  non-swap PTE entry type. This does not require swap block I/O as
++	  the first storage layer. When real swap is enabled, memcomp
++	  may lazily write cold compressed entries back under memory pressure.
++
++	  If unsure, say N.
++
++config MEMCOMP_DEFAULT_COMPRESSOR
++	string "Default memcomp compressor"
++	depends on MEMCOMP
++	default "zstd"
++	help
++	  The crypto compression algorithm memcomp uses unless
++	  memcomp.compressor= names another. If the selected algorithm is
++	  unavailable, memcomp waits up to 10 seconds from initialization
++	  for registration before trying zstd. Setup failures also fall back
++	  to zstd. Memcomp stays disabled if neither can be set up.
++
++	  The synchronous algorithm choice is final. A matching asynchronous
++	  implementation registered later can enable batched compression
++	  without changing that choice.
++
++config MEMCOMP_DEBUG_STATS
++	bool "Debug statistics for memcomp"
++	depends on MEMCOMP
++	default n
++	help
++	  Collect and export memcomp debug counters beyond the core
++	  stat and compressor attributes.
++
++	  These counters add hot-path accounting and are intended for
++	  diagnosis and tuning.  If unsure, say N.
++
++config MEMCOMP_KUNIT_TEST
++	bool "KUnit tests for memcomp" if !KUNIT_ALL_TESTS
++	depends on MEMCOMP && KUNIT=y
++	select MEMCOMP_DEBUG_STATS
++	default KUNIT_ALL_TESTS
++	help
++	  Build unit tests for memcomp token bounds, reference lifetime,
++	  compression execution admission, payload states, allocation flags and
++	  failure attribution, same-filled pages and swap writeback selection.
++	  The tests run at boot and do not require a swap file.
++
++	  If unsure, say N.
++
+ config ZBUD
+ 	tristate "2:1 compression allocator (zbud)"
+ 	depends on ZSWAP
+diff --git a/mm/Makefile b/mm/Makefile
+index 29037c2c8..08e51b82e 100644
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -78,6 +78,7 @@ endif
+ 
+ obj-$(CONFIG_SWAP)	+= page_io.o swap_state.o swapfile.o swap_slots.o
+ obj-$(CONFIG_ZSWAP)	+= zswap.o
++obj-$(CONFIG_MEMCOMP)	+= memcomp.o
+ obj-$(CONFIG_HAS_DMA)	+= dmapool.o
+ obj-$(CONFIG_HUGETLBFS)	+= hugetlb.o
+ obj-$(CONFIG_HUGETLB_PAGE_OPTIMIZE_VMEMMAP)	+= hugetlb_vmemmap.o
+diff --git a/mm/hmm.c b/mm/hmm.c
+index a36e1b404..92568da5e 100644
+--- a/mm/hmm.c
++++ b/mm/hmm.c
+@@ -273,6 +273,9 @@ static int hmm_vma_handle_pte(struct mm_walk *walk, unsigned long addr,
+ 		if (is_device_exclusive_entry(entry))
+ 			goto fault;
+ 
++		if (is_memcomp_entry(entry))
++			goto fault;
++
+ 		if (is_migration_entry(entry)) {
+ 			pte_unmap(ptep);
+ 			hmm_vma_walk->last = addr;
+diff --git a/mm/huge_memory.c b/mm/huge_memory.c
+index 6e7629472..ca4696f62 100644
+--- a/mm/huge_memory.c
++++ b/mm/huge_memory.c
+@@ -38,6 +38,9 @@
+ #include <linux/sched/sysctl.h>
+ #include <linux/memory-tiers.h>
+ #include <linux/compat.h>
++#ifdef CONFIG_MEMCOMP
++#include <linux/memcomp.h>
++#endif
+ 
+ #include <asm/tlb.h>
+ #include <asm/pgalloc.h>
+@@ -3406,6 +3409,14 @@ int split_huge_page_to_list(struct page *page, struct list_head *list)
+ 
+ 	if (folio_test_writeback(folio))
+ 		return -EBUSY;
++#ifdef CONFIG_MEMCOMP
++	if (is_anon && folio_test_swapbacked(folio) &&
++	    !folio_test_swapcache(folio) &&
++	    folio_memcomp_reserved(folio)) {
++		memcomp_count_split_refused(folio);
++		return -EBUSY;
++	}
++#endif
+ 
+ 	if (is_anon) {
+ 		/*
+@@ -3657,6 +3668,36 @@ void deferred_split_folio(struct folio *folio, bool partially_mapped)
+ 	spin_unlock_irqrestore(&ds_queue->split_queue_lock, flags);
+ }
+ 
++#ifdef CONFIG_MEMCOMP
++/*
++ * Every page of @folio is mapped again, as when memcomp puts back the
++ * PTEs that reclaim replaced with its tokens before a store failed.  Undo
++ * deferred_split_folio(folio, true), so that neither reclaim nor the
++ * shrinker splits the folio as partially mapped; the shrinker drops it
++ * from the queue once it finds it no longer is.
++ *
++ * Called with the folio locked, which keeps split_folio() away.  The
++ * mapped count is read under split_queue_lock: an unmap that the read
++ * misses sets the flag again under that lock once it is dropped.
++ */
++void deferred_split_folio_remapped(struct folio *folio)
++{
++	struct deferred_split *ds_queue;
++	unsigned long flags;
++
++	VM_WARN_ON_ONCE_FOLIO(!folio_test_locked(folio), folio);
++	if (!folio_test_partially_mapped(folio))
++		return;
++
++	ds_queue = get_deferred_split_queue(folio);
++	spin_lock_irqsave(&ds_queue->split_queue_lock, flags);
++	if (folio_test_partially_mapped(folio) &&
++	    folio_nr_pages_mapped(folio) == folio_nr_pages(folio))
++		__folio_clear_partially_mapped(folio);
++	spin_unlock_irqrestore(&ds_queue->split_queue_lock, flags);
++}
++#endif
++
+ static unsigned long deferred_split_count(struct shrinker *shrink,
+ 		struct shrink_control *sc)
+ {
+diff --git a/mm/internal.h b/mm/internal.h
+index 3fb4222fc..247358989 100644
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -15,9 +15,85 @@
+ #include <linux/swapops.h>
+ #include <linux/swap_cgroup.h>
+ #include <linux/tracepoint-defs.h>
++#include <linux/xxhash.h>
+ 
+ struct folio_batch;
+ 
++#ifdef CONFIG_MEMCOMP
++unsigned int memcomp_pte_batch(pte_t *start_pte, unsigned int max_nr);
++#else
++static inline unsigned int memcomp_pte_batch(pte_t *start_pte,
++					     unsigned int max_nr)
++{
++	return 0;
++}
++#endif
++
++/*
++ * Outside the swap cache, folio->swap of an anonymous folio is memcomp's:
++ * it names the first token of the span reclaim reserved for the folio, if
++ * any.  Tokens are 32-bit, so an offset with MEMCOMP_INCOMPRESSIBLE set
++ * is never one.  That bit, and a hash of the contents below it, mark a folio
++ * whose contents did not compress, so that reclaim stops compressing them
++ * while they hash the same.  The mark goes when the folio is reserved again,
++ * added to the swap cache or freed, and migration carries it over with the
++ * contents.  A split leaves it on the first page, where it no longer matches.
++ */
++#define MEMCOMP_INCOMPRESSIBLE	BIT_ULL(32)
++
++static inline bool memcomp_entry_is_mark(swp_entry_t entry)
++{
++	return is_memcomp_entry(entry) &&
++	       (swp_offset(entry) & MEMCOMP_INCOMPRESSIBLE);
++}
++
++/* Whether folio->swap names a span reclaim holds for the anonymous @folio. */
++static inline bool folio_memcomp_reserved(struct folio *folio)
++{
++	return is_memcomp_entry(folio->swap) &&
++	       !memcomp_entry_is_mark(folio->swap);
++}
++
++/* Not a file folio's private, which may look like a mark. */
++static inline bool folio_test_incompressible(struct folio *folio)
++{
++	return folio_test_anon(folio) &&
++	       memcomp_entry_is_mark(folio->swap);
++}
++
++/* @folio is locked and holds no reservation. */
++static inline void folio_set_incompressible(struct folio *folio, u32 hash)
++{
++	VM_WARN_ON_ONCE_FOLIO(!folio_test_anon(folio) ||
++			      folio_test_swapcache(folio), folio);
++	folio->swap = make_memcomp_entry(MEMCOMP_INCOMPRESSIBLE | hash);
++}
++
++/*
++ * The contents of the locked @folio, hashed for the mark.  The length goes
++ * into the hash, so the first page of a split folio no longer matches.
++ */
++static inline u32 memcomp_folio_hash(struct folio *folio)
++{
++	void *src = kmap_local_folio(folio, 0);
++	u32 hash;
++
++	hash = xxh64(src, folio_size(folio), 0);
++	kunmap_local(src);
++	return hash;
++}
++
++static inline u32 folio_incompressible_hash(struct folio *folio)
++{
++	return (u32)swp_offset(folio->swap);
++}
++
++static inline void folio_clear_incompressible(struct folio *folio)
++{
++	VM_WARN_ON_ONCE_FOLIO(!folio_test_incompressible(folio), folio);
++	folio->swap.val = 0;
++}
++
+ /*
+  * The set of flags that only affect watermark checking and reclaim
+  * behaviour. This is used by the MM to obey the caller constraints
+@@ -686,6 +762,14 @@ static inline bool folio_unqueue_deferred_split(struct folio *folio)
+ 	return __folio_unqueue_deferred_split(folio);
+ }
+ 
++#ifdef CONFIG_TRANSPARENT_HUGEPAGE
++void deferred_split_folio_remapped(struct folio *folio);
++#else
++static inline void deferred_split_folio_remapped(struct folio *folio)
++{
++}
++#endif
++
+ static inline struct folio *page_rmappable_folio(struct page *page)
+ {
+ 	struct folio *folio = (struct folio *)page;
+diff --git a/mm/madvise.c b/mm/madvise.c
+index 26ac589ab..716b038f6 100644
+--- a/mm/madvise.c
++++ b/mm/madvise.c
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include <linux/mman.h>
++#include <linux/memcomp.h>
+ #include <linux/pagemap.h>
+ #include <linux/syscalls.h>
+ #include <linux/mempolicy.h>
+@@ -724,7 +725,14 @@ static int madvise_free_pte_range(pmd_t *pmd, unsigned long addr,
+ 			swp_entry_t entry;
+ 
+ 			entry = pte_to_swp_entry(ptent);
+-			if (!non_swap_entry(entry)) {
++			if (is_memcomp_entry(entry)) {
++				max_nr = (end - addr) / PAGE_SIZE;
++				nr = memcomp_pte_batch(pte, max_nr);
++				nr_swap -= nr;
++				memcomp_invalidate_nr(swp_offset(entry), nr);
++				clear_not_present_full_ptes(mm, addr, pte, nr,
++							    tlb->fullmm);
++			} else if (!non_swap_entry(entry)) {
+ 				max_nr = (end - addr) / PAGE_SIZE;
+ 				nr = swap_pte_batch(pte, max_nr, ptent);
+ 				nr_swap -= nr;
+diff --git a/mm/memcontrol.c b/mm/memcontrol.c
+index 7d208e0bf..cc8f167ae 100644
+--- a/mm/memcontrol.c
++++ b/mm/memcontrol.c
+@@ -972,7 +972,7 @@ void __count_memcg_events(struct mem_cgroup *memcg, enum vm_event_item idx,
+ 	memcg_stats_unlock();
+ }
+ 
+-static unsigned long memcg_events(struct mem_cgroup *memcg, int event)
++unsigned long memcg_events(struct mem_cgroup *memcg, int event)
+ {
+ 	int index = memcg_events_index(event);
+ 
+@@ -5366,6 +5366,79 @@ struct mem_cgroup *mem_cgroup_from_id(unsigned short id)
+ }
+ EXPORT_SYMBOL_GPL(mem_cgroup_from_id);
+ 
++#ifdef CONFIG_MEMCOMP
++/*
++ * The caller stabilizes an ordinary anon/shmem folio's memcg binding, e.g.
++ * with the folio lock. Unlike objcg, this identity must not follow reparenting.
++ * Uncharged folios belong to root, which has a real, independently pinned ID.
++ * ID 0 selects the fault mm only for disabled or already retired identities.
++ * An online identity that cannot be pinned must fail reserve, not become ID 0.
++ */
++int mem_cgroup_memcomp_id_get_checked(struct folio *folio, unsigned short *id)
++{
++	struct mem_cgroup *memcg;
++	int ret = 0;
++
++	*id = 0;
++	if (mem_cgroup_disabled())
++		return 0;
++
++	rcu_read_lock();
++	memcg = folio_memcg(folio);
++	if (!memcg)
++		memcg = root_mem_cgroup;
++	if (refcount_inc_not_zero(&memcg->id.ref)) {
++		*id = mem_cgroup_id(memcg);
++	} else if (css_tryget_online(&memcg->css)) {
++		/* Online state normally already owns an ID reference. */
++		css_put(&memcg->css);
++		ret = -EAGAIN;
++	}
++	rcu_read_unlock();
++	return ret;
++}
++
++/* Convenience for callers with an already known, available source identity. */
++unsigned short mem_cgroup_memcomp_id_get(struct folio *folio)
++{
++	unsigned short id;
++
++	WARN_ON_ONCE(mem_cgroup_memcomp_id_get_checked(folio, &id));
++	return id;
++}
++
++/* The caller keeps its existing ID reference until this operation returns. */
++bool mem_cgroup_memcomp_id_get_ref(unsigned short id)
++{
++	struct mem_cgroup *memcg;
++	bool got;
++
++	if (!id)
++		return true;
++	if (mem_cgroup_disabled())
++		return false;
++
++	rcu_read_lock();
++	memcg = mem_cgroup_from_id(id);
++	got = memcg && refcount_inc_not_zero(&memcg->id.ref);
++	rcu_read_unlock();
++	return got;
++}
++
++void mem_cgroup_memcomp_id_put(unsigned short id)
++{
++	struct mem_cgroup *memcg;
++
++	if (!id || mem_cgroup_disabled())
++		return;
++	rcu_read_lock();
++	memcg = mem_cgroup_from_id(id);
++	if (!WARN_ON_ONCE(!memcg))
++		mem_cgroup_id_put(memcg);
++	rcu_read_unlock();
++}
++#endif
++
+ #ifdef CONFIG_SHRINKER_DEBUG
+ struct mem_cgroup *mem_cgroup_get_from_ino(unsigned long ino)
+ {
+@@ -7273,6 +7346,32 @@ int mem_cgroup_swapin_charge_folio(struct folio *folio, struct mm_struct *mm,
+ 	return ret;
+ }
+ 
++#ifdef CONFIG_MEMCOMP
++/*
++ * Same charge and offline fallback as swapin, without a real swap entry or
++ * any swap accounting. The source ID is kept alive by the slot's key.
++ */
++int mem_cgroup_memcomp_charge(struct folio *folio, struct mm_struct *mm,
++			      gfp_t gfp, unsigned short id)
++{
++	struct mem_cgroup *memcg;
++	int ret;
++
++	if (mem_cgroup_disabled())
++		return 0;
++
++	rcu_read_lock();
++	memcg = mem_cgroup_from_id(id);
++	if (!memcg || !css_tryget_online(&memcg->css))
++		memcg = get_mem_cgroup_from_mm(mm);
++	rcu_read_unlock();
++
++	ret = charge_memcg(folio, memcg, gfp);
++	css_put(&memcg->css);
++	return ret;
++}
++#endif
++
+ /*
+  * mem_cgroup_swapin_uncharge_swap - uncharge swap slot
+  * @entry: the first swap entry for which the pages are charged
+diff --git a/mm/memory.c b/mm/memory.c
+index 51646a051..834f1ba0f 100644
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -82,6 +82,7 @@
+ #include <linux/vmalloc.h>
+ #include <linux/sched/sysctl.h>
+ #include <linux/zswap.h>
++#include <linux/memcomp.h>
+ 
+ #include <trace/events/kmem.h>
+ #include <trace/hooks/mm.h>
+@@ -820,6 +821,29 @@ copy_nonpresent_pte(struct mm_struct *dst_mm, struct mm_struct *src_mm,
+ 			set_pte_at(src_mm, addr, src_pte, pte);
+ 		}
+ 		rss[MM_SWAPENTS]++;
++	} else if (is_memcomp_entry(entry)) {
++		/*
++		 * Not -EIO.  That tells copy_pte_range() a swap count needs a
++		 * continuation page, and it answers by calling
++		 * add_swap_count_continuation() on this entry - whose type is
++		 * past MAX_SWAPFILES, so get_swap_device() logs a bad-entry
++		 * error and returns NULL, add_swap_count_continuation()
++		 * returns 0 rather than a failure, and the loop retries the
++		 * same pte for ever, one pr_err() per pass.
++		 *
++		 * A live memcomp pte holds a reference, so a failed lookup
++		 * here should not be possible; say so, and fail the fork
++		 * rather than hang it.
++		 */
++		if (!memcomp_entry_get(swp_offset(entry))) {
++			VM_WARN_ON_ONCE(1);
++			return -EBUSY;
++		}
++		rss[MM_SWAPENTS]++;
++		if (pte_swp_exclusive(orig_pte)) {
++			pte = pte_swp_clear_exclusive(orig_pte);
++			set_pte_at(src_mm, addr, src_pte, pte);
++		}
+ 	} else if (is_migration_entry(entry)) {
+ 		folio = pfn_swap_entry_folio(entry);
+ 
+@@ -1654,6 +1678,15 @@ static unsigned long zap_pte_range(struct mmu_gather *tlb,
+ 			if (bypass)
+ 				goto skip;
+ 			free_swap_and_cache_nr(entry, nr);
++		} else if (is_memcomp_entry(entry)) {
++			max_nr = (end - addr) / PAGE_SIZE;
++			nr = memcomp_pte_batch(pte, max_nr);
++			if (!nr)
++				nr = 1;
++			if (!should_zap_cows(details))
++				continue;
++			rss[MM_SWAPENTS] -= nr;
++			memcomp_invalidate_nr(swp_offset(entry), nr);
+ 		} else if (is_migration_entry(entry)) {
+ 			folio = pfn_swap_entry_folio(entry);
+ 			if (!should_zap_folio(details, folio))
+@@ -4173,7 +4206,14 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
+ 
+ 	entry = pte_to_swp_entry(vmf->orig_pte);
+ 	if (unlikely(non_swap_entry(entry))) {
+-		if (is_migration_entry(entry)) {
++		if (is_memcomp_entry(entry)) {
++			if (vmf->flags & FAULT_FLAG_VMA_LOCK) {
++				vma_end_read(vma);
++				ret = VM_FAULT_RETRY;
++				goto out;
++			}
++			ret = memcomp_load(vmf, NULL);
++		} else if (is_migration_entry(entry)) {
+ 			migration_entry_wait(vma->vm_mm, vmf->pmd,
+ 					     vmf->address);
+ 		} else if (is_device_exclusive_entry(entry)) {
+diff --git a/mm/migrate.c b/mm/migrate.c
+index e9e46b357..43e41fe1a 100644
+--- a/mm/migrate.c
++++ b/mm/migrate.c
+@@ -50,6 +50,7 @@
+ #include <linux/random.h>
+ #include <linux/sched/sysctl.h>
+ #include <linux/memory-tiers.h>
++#include <linux/memcomp.h>
+ 
+ #include <asm/tlbflush.h>
+ 
+@@ -698,13 +699,26 @@ int migrate_folio_extra(struct address_space *mapping, struct folio *dst,
+ 		struct folio *src, enum migrate_mode mode, int extra_count)
+ {
+ 	int rc;
++#ifdef CONFIG_MEMCOMP
++	int memcomp_migrated;
++#endif
+ 
+ 	BUG_ON(folio_test_writeback(src));	/* Writeback must be complete */
+ 
++#ifdef CONFIG_MEMCOMP
++	memcomp_migrated = memcomp_migrate_folio(dst, src);
++	if (memcomp_migrated < 0)
++		return memcomp_migrated;
++#endif
+ 	rc = folio_migrate_mapping(mapping, dst, src, extra_count);
+ 
+-	if (rc != MIGRATEPAGE_SUCCESS)
++	if (rc != MIGRATEPAGE_SUCCESS) {
++#ifdef CONFIG_MEMCOMP
++		if (memcomp_migrated > 0)
++			memcomp_migrate_folio_rollback(dst, src);
++#endif
+ 		return rc;
++	}
+ 
+ 	if (mode != MIGRATE_SYNC_NO_COPY)
+ 		folio_migrate_copy(dst, src);
+diff --git a/mm/mincore.c b/mm/mincore.c
+index fcc19bb31..c1479b090 100644
+--- a/mm/mincore.c
++++ b/mm/mincore.c
+@@ -19,7 +19,7 @@
+ #include <linux/hugetlb.h>
+ #include <linux/pgtable.h>
+ #include <linux/page_size_compat.h>
+-
++#include <linux/memcomp.h>
+ #include <linux/uaccess.h>
+ #include "swap.h"
+ 
+@@ -50,6 +50,35 @@ static int mincore_hugetlb(pte_t *pte, unsigned long hmask, unsigned long addr,
+  * and is up to date; i.e. that no page-in operation would be required
+  * at this time if an application were to map and access this page.
+  */
++#ifdef CONFIG_MEMCOMP
++/* The XA guard, not the unreferenced value returned by filemap, pins token. */
++static int mincore_memcomp_page(struct address_space *mapping, pgoff_t index)
++{
++	struct memcomp_ref ref = { };
++	unsigned long token;
++	void *entry;
++	bool pinned, stable;
++	int present;
++
++	xa_lock_irq(&mapping->i_pages);
++	entry = xa_load(&mapping->i_pages, index);
++	if (!is_memcomp_shadow(entry)) {
++		xa_unlock_irq(&mapping->i_pages);
++		return -EAGAIN;
++	}
++	token = memcomp_shadow_token(entry);
++	pinned = !token || memcomp_entry_get_ref(token, &ref);
++	xa_unlock_irq(&mapping->i_pages);
++
++	present = pinned && memcomp_mincore(token);
++	xa_lock_irq(&mapping->i_pages);
++	stable = xa_load(&mapping->i_pages, index) == entry;
++	xa_unlock_irq(&mapping->i_pages);
++	memcomp_entry_put_ref(&ref);
++	return stable ? present : -EAGAIN;
++}
++#endif
++
+ static unsigned char mincore_page(struct address_space *mapping, pgoff_t index)
+ {
+ 	unsigned char present = 0;
+@@ -61,7 +90,21 @@ static unsigned char mincore_page(struct address_space *mapping, pgoff_t index)
+ 	 * any other file mapping (ie. marked !present and faulted in with
+ 	 * tmpfs's .fault). So swapped out tmpfs mappings are tested here.
+ 	 */
++#ifdef CONFIG_MEMCOMP
++again:
++#endif
+ 	folio = filemap_get_incore_folio(mapping, index);
++#ifdef CONFIG_MEMCOMP
++	if (folio == ERR_PTR(-EEXIST)) {
++		int ret = mincore_memcomp_page(mapping, index);
++
++		if (ret < 0) {
++			cond_resched();
++			goto again;
++		}
++		return ret;
++	}
++#endif
+ 	if (!IS_ERR(folio)) {
+ 		present = folio_test_uptodate(folio);
+ 		folio_put(folio);
+@@ -98,6 +141,41 @@ static int mincore_unmapped_range(unsigned long addr, unsigned long end,
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_MEMCOMP
++/* Enter with PTL held; return with a fresh mapping, or NULL for ACTION_AGAIN. */
++static int mincore_memcomp_pte(pmd_t *pmd, unsigned long addr,
++			       struct mm_walk *walk, pte_t orig,
++			       pte_t **ptepp, spinlock_t **ptlp)
++{
++	struct memcomp_ref ref = { };
++	bool compressed = is_swap_pte(orig) &&
++		is_memcomp_entry(pte_to_swp_entry(orig));
++	unsigned long token = compressed ? swp_offset(pte_to_swp_entry(orig)) : 0;
++	bool pinned = true, stable;
++	unsigned char present = 0;
++
++	if (compressed && token)
++		pinned = memcomp_entry_get_ref(token, &ref);
++	pte_unmap_unlock(*ptepp, *ptlp);
++	if (compressed)
++		present = pinned && memcomp_mincore(token);
++	else
++		__mincore_unmapped_range(addr, addr + PAGE_SIZE, walk->vma, &present);
++
++	*ptepp = pte_offset_map_lock(walk->mm, pmd, addr, ptlp);
++	stable = *ptepp && pte_same(ptep_get(*ptepp), orig);
++	if (*ptepp)
++		pte_unmap_unlock(*ptepp, *ptlp);
++	/* A changed PTE may have dropped the last owner: put outside PTL. */
++	memcomp_entry_put_ref(&ref);
++	if (!*ptepp)
++		return -EAGAIN;
++	/* The first validation is the snapshot; do not retain a stale ptep. */
++	*ptepp = pte_offset_map_lock(walk->mm, pmd, addr, ptlp);
++	return stable ? present : -EAGAIN;
++}
++#endif
++
+ static int mincore_pte_range(pmd_t *pmd, unsigned long addr, unsigned long end,
+ 			struct mm_walk *walk)
+ {
+@@ -120,8 +198,29 @@ static int mincore_pte_range(pmd_t *pmd, unsigned long addr, unsigned long end,
+ 		return 0;
+ 	}
+ 	for (; addr != end; ptep++, addr += PAGE_SIZE) {
++#ifdef CONFIG_MEMCOMP
++again:
++		;
++#endif
+ 		pte_t pte = ptep_get(ptep);
+ 
++#ifdef CONFIG_MEMCOMP
++		if ((is_swap_pte(pte) && is_memcomp_entry(pte_to_swp_entry(pte))) ||
++		    (pte_none_mostly(pte) && vma->vm_file &&
++		     shmem_mapping(vma->vm_file->f_mapping))) {
++			int ret = mincore_memcomp_pte(pmd, addr, walk, pte, &ptep, &ptl);
++
++			if (!ptep) {
++				walk->action = ACTION_AGAIN;
++				return 0;
++			}
++			if (ret < 0)
++				goto again;
++			*vec = ret;
++			goto next;
++		}
++#endif
++
+ 		/* We need to do cache lookup too for pte markers */
+ 		if (pte_none_mostly(pte))
+ 			__mincore_unmapped_range(addr, addr + PAGE_SIZE,
+@@ -147,6 +246,9 @@ static int mincore_pte_range(pmd_t *pmd, unsigned long addr, unsigned long end,
+ #endif
+ 			}
+ 		}
++#ifdef CONFIG_MEMCOMP
++next:
++#endif
+ 		vec++;
+ 	}
+ 	pte_unmap_unlock(ptep - 1, ptl);
+@@ -180,6 +282,27 @@ static const struct mm_walk_ops mincore_walk_ops = {
+ 	.walk_lock		= PGWALK_RDLOCK,
+ };
+ 
++#ifdef CONFIG_MEMCOMP_KUNIT_TEST
++#define MC16_MINCORE_DECLARE_TEST_API
++#include "memcomp/tests/mincore_test.h"
++#undef MC16_MINCORE_DECLARE_TEST_API
++#endif
++
++#ifdef CONFIG_MEMCOMP_KUNIT_TEST
++/* Test-only entry points retain the real cache lookup and PTE walk. */
++unsigned char memcomp_test_mincore_page(struct address_space *mapping,
++					pgoff_t index)
++{
++	return mincore_page(mapping, index);
++}
++
++int memcomp_test_mincore_walk(struct mm_struct *mm, unsigned long start,
++			      unsigned long end, unsigned char *vec)
++{
++	return walk_page_range(mm, start, end, &mincore_walk_ops, vec);
++}
++#endif
++
+ /*
+  * Do a chunk of "sys_mincore()". We've already checked
+  * all the arguments, we hold the mmap semaphore: we should
+diff --git a/mm/page_io.c b/mm/page_io.c
+index ce37b0227..05eebb504 100644
+--- a/mm/page_io.c
++++ b/mm/page_io.c
+@@ -520,6 +520,38 @@ static void swap_readpage_bdev_async(struct folio *folio,
+ 	submit_bio(bio);
+ }
+ 
++#ifdef CONFIG_MEMCOMP
++static void swap_readpage_common(struct page *page, struct swap_iocb **plug,
++				 struct swap_info_struct *sis, bool synchronous)
++{
++	struct folio *folio = page_folio(page);
++
++	if (zswap_load(folio)) {
++		folio_mark_uptodate(folio);
++		folio_unlock(folio);
++	} else if (data_race(sis->flags & SWP_FS_OPS)) {
++		swap_readpage_fs(page, plug);
++	} else if (synchronous || (sis->flags & SWP_SYNCHRONOUS_IO)) {
++		swap_readpage_bdev_sync(folio, sis);
++	} else {
++		swap_readpage_bdev_async(folio, sis);
++	}
++}
++
++/* The outer memcomp user-folio read accounts for this transport operation. */
++void swap_read_folio_memcomp(struct folio *folio, struct swap_iocb **plug)
++{
++	struct swap_info_struct *sis = swp_swap_info(folio->swap);
++	bool synchronous = sis->flags & SWP_SYNCHRONOUS_IO;
++
++	VM_BUG_ON_FOLIO(!folio_test_swapcache(folio) && !synchronous, folio);
++	VM_BUG_ON_FOLIO(!folio_test_locked(folio), folio);
++	VM_BUG_ON_FOLIO(folio_test_uptodate(folio), folio);
++
++	swap_readpage_common(&folio->page, plug, sis, synchronous);
++}
++#endif
++
+ void swap_readpage(struct page *page, bool synchronous, struct swap_iocb **plug)
+ {
+ 	struct folio *folio = page_folio(page);
+@@ -543,6 +575,9 @@ void swap_readpage(struct page *page, bool synchronous, struct swap_iocb **plug)
+ 	}
+ 	delayacct_swapin_start();
+ 
++#ifdef CONFIG_MEMCOMP
++	swap_readpage_common(page, plug, sis, synchronous);
++#else
+ 	if (zswap_load(folio)) {
+ 		folio_mark_uptodate(folio);
+ 		folio_unlock(folio);
+@@ -553,6 +588,7 @@ void swap_readpage(struct page *page, bool synchronous, struct swap_iocb **plug)
+ 	} else {
+ 		swap_readpage_bdev_async(folio, sis);
+ 	}
++#endif
+ 
+ 	if (workingset) {
+ 		delayacct_thrashing_end(&in_thrashing);
+diff --git a/mm/rmap.c b/mm/rmap.c
+index 2d7be8626..9f86e5f41 100755
+--- a/mm/rmap.c
++++ b/mm/rmap.c
+@@ -76,6 +76,7 @@
+ #include <linux/userfaultfd_k.h>
+ #include <linux/mm_inline.h>
+ #include <linux/oom.h>
++#include <linux/memcomp.h>
+ 
+ #include <asm/tlbflush.h>
+ 
+@@ -1651,6 +1652,8 @@ static inline bool can_batch_unmap_folio_ptes(unsigned long addr,
+ 			       NULL, NULL) == max_nr;
+ }
+ 
++#include "memcomp_rmap.h"
++
+ /*
+  * @arg: enum ttu_flags will be passed to this argument
+  */
+@@ -1740,6 +1743,16 @@ static bool try_to_unmap_one(struct folio *folio, struct vm_area_struct *vma,
+ 
+ 		/* Unexpected PMD-mapped THP? */
+ 		VM_BUG_ON_FOLIO(!pvmw.pte, folio);
++#ifdef CONFIG_MEMCOMP
++		{
++			int nr = memcomp_unmap_ptes(&pvmw, folio, vma, flags);
++
++			if (nr < 0)
++				goto walk_abort;
++			if (nr > 1)
++				continue;
++		}
++#endif
+ 
+ 		pfn = pte_pfn(ptep_get(pvmw.pte));
+ 		subpage = folio_page(folio, pfn - folio_pfn(folio));
+@@ -1859,17 +1872,26 @@ static bool try_to_unmap_one(struct folio *folio, struct vm_area_struct *vma,
+ 			dec_mm_counter(mm, mm_counter(folio));
+ 		} else if (folio_test_anon(folio)) {
+ 			swp_entry_t entry = page_swap_entry(subpage);
++			/* A reserved token, not an incompressible mark. */
++			bool reserved = folio_memcomp_reserved(folio);
+ 			pte_t swp_pte;
+ 			/*
+ 			 * Store the swap location in the pte.
+ 			 * See handle_pte_fault() ...
+ 			 */
+ 			if (unlikely(folio_test_swapbacked(folio) !=
+-					folio_test_swapcache(folio))) {
++					folio_test_swapcache(folio)) && !reserved) {
+ 				WARN_ON_ONCE(1);
+ 				goto walk_abort;
+ 			}
+ 
++			/* Swapbacked folios take their token reference below. */
++			if (reserved && !folio_test_swapbacked(folio) &&
++			    !memcomp_entry_present(swp_offset(entry))) {
++				set_pte_at(mm, address, pvmw.pte, pteval);
++				goto walk_abort;
++			}
++
+ 			/* MADV_FREE page check */
+ 			if (!folio_test_swapbacked(folio)) {
+ 				int ref_count, map_count;
+@@ -1915,12 +1937,20 @@ static bool try_to_unmap_one(struct folio *folio, struct vm_area_struct *vma,
+ 				goto discard;
+ 			}
+ 
+-			if (swap_duplicate(entry) < 0) {
++			if (reserved) {
++				if (!memcomp_entry_get(swp_offset(entry))) {
++					set_pte_at(mm, address, pvmw.pte, pteval);
++					goto walk_abort;
++				}
++			} else if (swap_duplicate(entry) < 0) {
+ 				set_pte_at(mm, address, pvmw.pte, pteval);
+ 				goto walk_abort;
+ 			}
+ 			if (arch_unmap_one(mm, vma, address, pteval) < 0) {
+-				swap_free(entry);
++				if (reserved)
++					memcomp_invalidate(swp_offset(entry));
++				else
++					swap_free(entry);
+ 				set_pte_at(mm, address, pvmw.pte, pteval);
+ 				goto walk_abort;
+ 			}
+@@ -1928,7 +1958,10 @@ static bool try_to_unmap_one(struct folio *folio, struct vm_area_struct *vma,
+ 			/* See folio_try_share_anon_rmap(): clear PTE first. */
+ 			if (anon_exclusive &&
+ 			    folio_try_share_anon_rmap_pte(folio, subpage)) {
+-				swap_free(entry);
++				if (reserved)
++					memcomp_invalidate(swp_offset(entry));
++				else
++					swap_free(entry);
+ 				set_pte_at(mm, address, pvmw.pte, pteval);
+ 				goto walk_abort;
+ 			}
+diff --git a/mm/shmem.c b/mm/shmem.c
+index 4226225d4..73c57ba5f 100644
+--- a/mm/shmem.c
++++ b/mm/shmem.c
+@@ -84,6 +84,9 @@ static struct vfsmount *shm_mnt;
+ #include <linux/uuid.h>
+ #include <linux/quotaops.h>
+ #include <linux/android_vendor.h>
++#ifdef CONFIG_MEMCOMP
++#include <linux/memcomp.h>
++#endif
+ 
+ #include <linux/uaccess.h>
+ 
+@@ -774,7 +777,7 @@ static unsigned long shmem_unused_huge_shrink(struct shmem_sb_info *sbinfo,
+ static int shmem_add_to_page_cache(struct folio *folio,
+ 				   struct address_space *mapping,
+ 				   pgoff_t index, void *expected, gfp_t gfp,
+-				   struct mm_struct *charge_mm)
++				   struct mm_struct *charge_mm, bool precharged)
+ {
+ 	XA_STATE_ORDER(xas, &mapping->i_pages, index, folio_order(folio));
+ 	long nr = folio_nr_pages(folio);
+@@ -789,7 +792,7 @@ static int shmem_add_to_page_cache(struct folio *folio,
+ 	folio->mapping = mapping;
+ 	folio->index = index;
+ 
+-	if (!folio_test_swapcache(folio)) {
++	if (!folio_test_swapcache(folio) && !precharged) {
+ 		error = mem_cgroup_charge(folio, charge_mm, gfp);
+ 		if (error) {
+ 			if (folio_test_pmd_mappable(folio)) {
+@@ -846,15 +849,42 @@ static void shmem_delete_from_page_cache(struct folio *folio, void *radswap)
+ 	struct address_space *mapping = folio->mapping;
+ 	long nr = folio_nr_pages(folio);
+ 	int error;
++#ifdef CONFIG_MEMCOMP
++	struct memcomp_ref mc_ref = { };
++	swp_entry_t mc_entry = radix_to_swp_entry(radswap);
++
++	/*
++	 * Pin before replacing XA: a truncate may remove its new cache owner
++	 * immediately after unlock, before workingset publication below.
++	 */
++	if (is_memcomp_entry(mc_entry) && swp_offset(mc_entry))
++		BUG_ON(!memcomp_load_folio_pin(swp_offset(mc_entry), &mc_ref));
++#endif
+ 
+ 	xa_lock_irq(&mapping->i_pages);
+ 	error = shmem_replace_entry(mapping, folio->index, folio, radswap);
++#ifdef CONFIG_MEMCOMP
++	if (!error) {
++		swp_entry_t entry = radix_to_swp_entry(radswap);
++
++		/* Publish ownership before any reader can remove this shadow. */
++		if (is_memcomp_entry(entry) && !swp_offset(entry))
++			memcomp_publish_cache_zero();
++	}
++#endif
+ 	trace_android_vh_shmem_mod_shmem(folio->mapping, -nr);
+ 	folio->mapping = NULL;
+ 	mapping->nrpages -= nr;
+ 	__lruvec_stat_mod_folio(folio, NR_FILE_PAGES, -nr);
+ 	__lruvec_stat_mod_folio(folio, NR_SHMEM, -nr);
+ 	xa_unlock_irq(&mapping->i_pages);
++#ifdef CONFIG_MEMCOMP
++	if (mc_ref.slot) {
++		if (!error)
++			memcomp_publish_cache_eviction(folio, &mc_ref);
++		memcomp_load_folio_abort(&mc_ref);
++	}
++#endif
+ 	folio_put(folio);
+ 	BUG_ON(error);
+ }
+@@ -865,12 +895,22 @@ static void shmem_delete_from_page_cache(struct folio *folio, void *radswap)
+ static int shmem_free_swap(struct address_space *mapping,
+ 			   pgoff_t index, void *radswap)
+ {
++#ifdef CONFIG_MEMCOMP
++	swp_entry_t entry = radix_to_swp_entry(radswap);
++#endif
+ 	void *old;
+ 
+ 	old = xa_cmpxchg_irq(&mapping->i_pages, index, radswap, NULL, 0);
+ 	if (old != radswap)
+ 		return -ENOENT;
++#ifdef CONFIG_MEMCOMP
++	if (is_memcomp_entry(entry))
++		memcomp_invalidate_cache(swp_offset(entry));
++	else
++		free_swap_and_cache(entry);
++#else
+ 	free_swap_and_cache(radix_to_swp_entry(radswap));
++#endif
+ 	return 0;
+ }
+ 
+@@ -893,8 +933,22 @@ unsigned long shmem_partial_swap_usage(struct address_space *mapping,
+ 	xas_for_each(&xas, page, max) {
+ 		if (xas_retry(&xas, page))
+ 			continue;
++#ifdef CONFIG_MEMCOMP
++		if (xa_is_value(page)) {
++			swp_entry_t entry = radix_to_swp_entry(page);
++
++			if (is_memcomp_entry(entry)) {
++				if (memcomp_entry_stat(swp_offset(entry),
++						       NULL, NULL))
++					swapped += PAGE_SIZE;
++			} else {
++				swapped += PAGE_SIZE;
++			}
++		}
++#else
+ 		if (xa_is_value(page))
+ 			swapped++;
++#endif
+ 		if (xas.xa_index == max)
+ 			break;
+ 		if (need_resched()) {
+@@ -905,7 +959,11 @@ unsigned long shmem_partial_swap_usage(struct address_space *mapping,
+ 
+ 	rcu_read_unlock();
+ 
++#ifdef CONFIG_MEMCOMP
++	return swapped;
++#else
+ 	return swapped << PAGE_SHIFT;
++#endif
+ }
+ 
+ /*
+@@ -933,6 +991,15 @@ unsigned long shmem_swap_usage(struct vm_area_struct *vma)
+ 	if (!swapped)
+ 		return 0;
+ 
++#ifdef CONFIG_MEMCOMP
++	/*
++	 * info->swapped counts a memcomp entry as one page, which is what
++	 * shmem_partial_swap_usage() also reports for it, so the whole-object
++	 * answer is still exact without the walk.  Restoring this matters:
++	 * smaps_rollup is polled continuously, and the walk is an RCU pass
++	 * over every entry of the mapping with an xa_load per memcomp one.
++	 */
++#endif
+ 	if (!vma->vm_pgoff && vma->vm_end - vma->vm_start >= inode->i_size)
+ 		return swapped << PAGE_SHIFT;
+ 
+@@ -1321,6 +1388,10 @@ static int shmem_find_swap_entries(struct address_space *mapping,
+ 			continue;
+ 
+ 		entry = radix_to_swp_entry(folio);
++#ifdef CONFIG_MEMCOMP
++		if (is_memcomp_entry(entry))
++			continue;
++#endif
+ 		/*
+ 		 * swapin error entries can be found in the mapping. But they're
+ 		 * deliberately ignored here as we've done everything we can do.
+@@ -1461,6 +1532,10 @@ static int shmem_writepage(struct page *page, struct writeback_control *wbc)
+ 	struct shmem_sb_info *sbinfo = SHMEM_SB(inode->i_sb);
+ 	swp_entry_t swap;
+ 	pgoff_t index;
++#ifdef CONFIG_MEMCOMP
++	unsigned long mc_token;
++	bool memcomp_attempted = false;
++#endif
+ 
+ 	/*
+ 	 * Our capabilities prevent regular writeback or sync from ever calling
+@@ -1475,8 +1550,58 @@ static int shmem_writepage(struct page *page, struct writeback_control *wbc)
+ 	if (WARN_ON_ONCE((info->flags & VM_LOCKED) || sbinfo->noswap))
+ 		goto redirty;
+ 
++#ifdef CONFIG_MEMCOMP
++	/*
++	 * Only an uptodate folio.  The !uptodate handling below is what gives
++	 * shmem_fallocate() its backpressure and what zeroes a folio whose
++	 * contents were never initialised.  Keep the memcomp attempt past that
++	 * handling.
++	 */
++	if (memcomp_available() && !folio_test_large(folio) &&
++	    folio_test_uptodate(folio)) {
++		memcomp_count_initial_compress();
++		goto try_memcomp;
++	}
++	goto try_swap;
++
++try_memcomp:
++	memcomp_attempted = true;
++	if (!folio_test_large(folio)) {
++		if (memcomp_store_cache(folio, &mc_token)) {
++			swp_entry_t mc_entry = make_memcomp_entry(mc_token);
++
++			mutex_lock(&shmem_swaplist_mutex);
++			if (list_empty(&info->swaplist))
++				list_add(&info->swaplist, &shmem_swaplist);
++			mutex_unlock(&shmem_swaplist_mutex);
++
++			/* Raise swapped before nrpages is lowered, as swap does. */
++			shmem_recalc_inode(inode, 0, 1);
++			trace_android_vh_shmem_mod_swapped(folio->mapping, 1);
++			shmem_delete_from_page_cache(folio,
++						     swp_to_radix_entry(mc_entry));
++			if (folio_test_dirty(folio))
++				folio_clear_dirty(folio);
++			/*
++			 * Leave the token on the folio; shrink_folio_list()
++			 * credits nr_reclaimed only for a folio it frees, and
++			 * keys its recovery arm on page_swap_entry().
++			 */
++			folio->swap = mc_entry;
++			folio_unlock(folio);
++			return 0;
++		}
++	}
++
++try_swap:
++	/* This is the regular shmem fallback, not memcomp writeback. */
++#endif
+ 	if (!total_swap_pages)
+ 		goto redirty;
++#ifdef CONFIG_MEMCOMP
++	if (memcomp_attempted)
++		memcomp_count_normal_swap_fallback();
++#endif
+ 
+ 	/*
+ 	 * If /sys/kernel/mm/transparent_hugepage/shmem_enabled is "always" or
+@@ -1527,8 +1652,16 @@ static int shmem_writepage(struct page *page, struct writeback_control *wbc)
+ 	}
+ 
+ 	swap = folio_alloc_swap(folio);
+-	if (!swap.val)
++	if (!swap.val) {
++#ifdef CONFIG_MEMCOMP
++		if (!memcomp_attempted && memcomp_available() &&
++		    !folio_test_large(folio)) {
++			memcomp_count_initial_compress();
++			goto try_memcomp;
++		}
++#endif
+ 		goto redirty;
++	}
+ 
+ 	/*
+ 	 * Add inode to shmem_unuse()'s list of swapped-out inodes,
+@@ -1558,6 +1691,13 @@ static int shmem_writepage(struct page *page, struct writeback_control *wbc)
+ 
+ 	mutex_unlock(&shmem_swaplist_mutex);
+ 	put_swap_folio(folio, swap);
++#ifdef CONFIG_MEMCOMP
++	if (!memcomp_attempted && memcomp_available() &&
++	    !folio_test_large(folio)) {
++		memcomp_count_initial_compress();
++		goto try_memcomp;
++	}
++#endif
+ redirty:
+ 	folio_mark_dirty(folio);
+ 	if (wbc->for_reclaim)
+@@ -1867,6 +2007,85 @@ static int shmem_swapin_folio(struct inode *inode, pgoff_t index,
+ 
+ 	if (is_poisoned_swp_entry(swap))
+ 		return -EIO;
++#ifdef CONFIG_MEMCOMP
++
++	if (is_memcomp_entry(swap)) {
++		struct memcomp_ref mc_ref = { };
++		unsigned long token = swp_offset(swap);
++
++		if (!shmem_confirm_swap(mapping, index, swap))
++			return -EEXIST;
++		/* Keep the source identity stable across allocation and charge. */
++		if (token && !memcomp_load_folio_pin(token, &mc_ref))
++			return -EEXIST;
++		error = shmem_inode_acct_block(inode, 1);
++		if (error) {
++			error = -ENOSPC;
++			goto mc_put;
++		}
++		folio = shmem_alloc_folio(gfp, info, index);
++		if (!folio) {
++			error = -ENOMEM;
++			goto mc_unacct;
++		}
++		__folio_set_locked(folio);
++		__folio_set_swapbacked(folio);
++
++		error = token ?
++			memcomp_charge_folio(&mc_ref, folio, charge_mm,
++					     gfp & GFP_RECLAIM_MASK) :
++			mem_cgroup_charge(folio, charge_mm, gfp & GFP_RECLAIM_MASK);
++		if (error)
++			goto mc_folio;
++		if (!shmem_confirm_swap(mapping, index, swap)) {
++			error = -EEXIST;
++			goto mc_folio;
++		}
++
++		error = token ? memcomp_load_folio(&mc_ref, folio) :
++			memcomp_load_folio_zero(folio);
++		if (error) {
++			if (error == -EAGAIN ||
++			    !shmem_confirm_swap(mapping, index, swap))
++				error = -EEXIST;
++			goto mc_folio;
++		}
++		/* Token0 is a fresh zero page, not a nonresident user load. */
++		if (token && fault_type) {
++			*fault_type |= VM_FAULT_MAJOR;
++			count_vm_event(PGMAJFAULT);
++			count_memcg_event_mm(charge_mm, PGMAJFAULT);
++		}
++
++		error = shmem_add_to_page_cache(folio, mapping, index,
++						swp_to_radix_entry(swap), gfp,
++						charge_mm, true);
++		if (error)
++			goto mc_folio;
++
++		shmem_recalc_inode(inode, 1, -1);
++		trace_android_vh_shmem_mod_swapped(folio->mapping, -1);
++		if (sgp == SGP_WRITE)
++			folio_mark_accessed(folio);
++		folio_mark_dirty(folio);
++		if (token)
++			memcomp_load_folio_commit(&mc_ref);
++		else
++			memcomp_invalidate_cache(0);
++		folio_add_lru(folio);
++		*foliop = folio;
++		return 0;
++
++mc_folio:
++		folio_unlock(folio);
++		folio_put(folio);
++mc_unacct:
++		shmem_inode_unacct_blocks(inode, 1);
++mc_put:
++		memcomp_load_folio_abort(&mc_ref);
++		return error;
++	}
++#endif
+ 
+ 	si = get_swap_device(swap);
+ 	if (!si) {
+@@ -1922,7 +2141,7 @@ static int shmem_swapin_folio(struct inode *inode, pgoff_t index,
+ 
+ 	error = shmem_add_to_page_cache(folio, mapping, index,
+ 					swp_to_radix_entry(swap), gfp,
+-					charge_mm);
++					charge_mm, false);
+ 	if (error)
+ 		goto failed;
+ 
+@@ -2089,7 +2308,7 @@ static int shmem_get_folio_gfp(struct inode *inode, pgoff_t index,
+ 
+ 	error = shmem_add_to_page_cache(folio, mapping, hindex,
+ 					NULL, gfp & GFP_RECLAIM_MASK,
+-					charge_mm);
++					charge_mm, false);
+ 	if (error)
+ 		goto unacct;
+ 
+@@ -2676,7 +2895,8 @@ int shmem_mfill_atomic_pte(pmd_t *dst_pmd,
+ 		goto out_release;
+ 
+ 	ret = shmem_add_to_page_cache(folio, mapping, pgoff, NULL,
+-				      gfp & GFP_RECLAIM_MASK, dst_vma->vm_mm);
++				      gfp & GFP_RECLAIM_MASK, dst_vma->vm_mm,
++				      false);
+ 	if (ret)
+ 		goto out_release;
+ 
+diff --git a/mm/swap.h b/mm/swap.h
+index 500f99202..68e41e5cd 100644
+--- a/mm/swap.h
++++ b/mm/swap.h
+@@ -9,6 +9,10 @@
+ int sio_pool_init(void);
+ struct swap_iocb;
+ void swap_readpage(struct page *page, bool do_poll, struct swap_iocb **plug);
++#ifdef CONFIG_MEMCOMP
++/* Transport I/O: the user-folio caller owns PSI and delay accounting. */
++void swap_read_folio_memcomp(struct folio *folio, struct swap_iocb **plug);
++#endif
+ void __swap_read_unplug(struct swap_iocb *plug);
+ static inline void swap_read_unplug(struct swap_iocb *plug)
+ {
+diff --git a/mm/swap_state.c b/mm/swap_state.c
+index d12dedc52..9297d821c 100644
+--- a/mm/swap_state.c
++++ b/mm/swap_state.c
+@@ -407,6 +407,11 @@ struct folio *filemap_get_incore_folio(struct address_space *mapping,
+ 		return ERR_PTR(-ENOENT);
+ 
+ 	swp = radix_to_swp_entry(folio);
++#ifdef CONFIG_MEMCOMP
++	/* A compressed value is not a folio; mincore queries it outside PTL. */
++	if (is_memcomp_entry(swp))
++		return ERR_PTR(-EEXIST);
++#endif
+ 	/* There might be swapin error entries in shmem mapping. */
+ 	if (non_swap_entry(swp))
+ 		return ERR_PTR(-ENOENT);
+diff --git a/mm/swapfile.c b/mm/swapfile.c
+index 5a8c7cd45..c7ff39375 100644
+--- a/mm/swapfile.c
++++ b/mm/swapfile.c
+@@ -42,6 +42,7 @@
+ #include <linux/completion.h>
+ #include <linux/suspend.h>
+ #include <linux/zswap.h>
++#include <linux/memcomp.h>
+ #include <linux/page_size_compat.h>
+ 
+ #include <asm/tlbflush.h>
+@@ -988,6 +989,22 @@ static void add_to_avail_list(struct swap_info_struct *p)
+ 	spin_unlock(&swap_avail_lock);
+ }
+ 
++#ifdef CONFIG_MEMCOMP
++int swap_memcomp_transport_alloc(struct swap_info_struct *si)
++{
++	/* Use virtual fallback for large swap areas, just like zeromap. */
++	si->memcomp_transport = kvcalloc(BITS_TO_LONGS((unsigned long)si->max),
++					 sizeof(unsigned long), GFP_KERNEL);
++	return si->memcomp_transport ? 0 : -ENOMEM;
++}
++
++void swap_memcomp_transport_free(struct swap_info_struct *si)
++{
++	kvfree(si->memcomp_transport);
++	si->memcomp_transport = NULL;
++}
++#endif
++
+ static void swap_range_free(struct swap_info_struct *si, unsigned long offset,
+ 			    unsigned int nr_entries)
+ {
+@@ -1018,6 +1035,9 @@ static void swap_range_free(struct swap_info_struct *si, unsigned long offset,
+ 			swap_slot_free_notify(si->bdev, offset);
+ 		offset++;
+ 	}
++#ifdef CONFIG_MEMCOMP
++	swap_memcomp_transport_clear(si, begin, nr_entries);
++#endif
+ 	clear_shadow_from_swap_cache(si->type, begin, end);
+ }
+ 
+@@ -1660,6 +1680,11 @@ void swap_free_nr(swp_entry_t entry, int nr_pages)
+ 	struct swap_info_struct *sis;
+ 	unsigned long offset = swp_offset(entry);
+ 
++	if (is_memcomp_entry(entry)) {
++		memcomp_invalidate_nr(offset, nr_pages);
++		return;
++	}
++
+ 	sis = _swap_info_get(entry);
+ 	if (!sis)
+ 		return;
+@@ -1924,6 +1949,11 @@ void free_swap_and_cache_nr(swp_entry_t entry, int nr)
+ 	bool any_only_cache = false;
+ 	unsigned long offset;
+ 
++	if (is_memcomp_entry(entry)) {
++		memcomp_invalidate_nr(swp_offset(entry), nr);
++		return;
++	}
++
+ 	if (non_swap_entry(entry))
+ 		return;
+ 
+@@ -2438,6 +2468,10 @@ static int try_to_unuse(unsigned int type)
+ 	if (retval)
+ 		return retval;
+ 
++	retval = memcomp_swapoff(type);
++	if (retval)
++		return retval;
++
+ 	prev_mm = &init_mm;
+ 	mmget(prev_mm);
+ 
+@@ -2913,6 +2947,10 @@ SYSCALL_DEFINE1(swapoff, const char __user *, specialfile)
+ 	free_percpu(p->cluster_next_cpu);
+ 	p->cluster_next_cpu = NULL;
+ 	vfree(swap_map);
++#ifdef CONFIG_MEMCOMP
++	/* Device users and scans have drained; SWP_USED still prevents reuse. */
++	swap_memcomp_transport_free(p);
++#endif
+ 	kvfree(cluster_info);
+ 	/* Destroy swap account information */
+ 	swap_cgroup_swapoff(p->type);
+@@ -3555,6 +3593,17 @@ SYSCALL_DEFINE2(swapon, const char __user *, specialfile, int, swap_flags)
+ 		goto bad_swap_unlock_inode;
+ 	}
+ 
++#ifdef CONFIG_MEMCOMP
++	/*
++	 * 6.6 assigns p->max inside setup_swap_map_and_extents(); allocate the
++	 * transport bitmap only after that and before enable_swap_info() publishes
++	 * the device.  The bitmap is indexed by swap offset.
++	 */
++	error = swap_memcomp_transport_alloc(p);
++	if (error)
++		goto bad_swap_unlock_inode;
++#endif
++
+ 	if ((swap_flags & SWAP_FLAG_DISCARD) &&
+ 	    p->bdev && bdev_max_discard_sectors(p->bdev)) {
+ 		/*
+@@ -3659,6 +3708,10 @@ SYSCALL_DEFINE2(swapon, const char __user *, specialfile, int, swap_flags)
+ 	inode = NULL;
+ 	destroy_swap_extents(p);
+ 	swap_cgroup_swapoff(p->type);
++#ifdef CONFIG_MEMCOMP
++	/* Clear the pointer before flags allow alloc_swap_info to reuse this si. */
++	swap_memcomp_transport_free(p);
++#endif
+ 	spin_lock(&swap_lock);
+ 	p->swap_file = NULL;
+ 	p->flags = 0;
+
+diff --git a/mm/userfaultfd.c b/mm/userfaultfd.c
+index 222b9b452..ed91319aa 100644
+--- a/mm/userfaultfd.c
++++ b/mm/userfaultfd.c
+@@ -15,6 +15,7 @@
+ #include <linux/mmu_notifier.h>
+ #include <linux/hugetlb.h>
+ #include <linux/shmem_fs.h>
++#include <linux/memcomp.h>
+ #include <asm/tlbflush.h>
+ #include <asm/tlb.h>
+ #include "internal.h"
+@@ -1138,6 +1139,31 @@ static long move_present_ptes(struct mm_struct *mm,
+ 	return src_addr > src_start ? src_addr - src_start : err;
+ }
+ 
++static int move_memcomp_pte(struct mm_struct *mm,
++			    struct vm_area_struct *dst_vma,
++			    unsigned long dst_addr, unsigned long src_addr,
++			    pte_t *dst_pte, pte_t *src_pte,
++			    pte_t orig_dst_pte, pte_t orig_src_pte,
++			    spinlock_t *dst_ptl, spinlock_t *src_ptl)
++{
++	double_pt_lock(dst_ptl, src_ptl);
++
++	if (!pte_same(ptep_get(src_pte), orig_src_pte) ||
++	    !pte_same(ptep_get(dst_pte), orig_dst_pte)) {
++		double_pt_unlock(dst_ptl, src_ptl);
++		return -EAGAIN;
++	}
++
++	orig_src_pte = ptep_get_and_clear(mm, src_addr, src_pte);
++#ifdef CONFIG_MEM_SOFT_DIRTY
++	orig_src_pte = pte_swp_mksoft_dirty(orig_src_pte);
++#endif
++	set_pte_at(mm, dst_addr, dst_pte, orig_src_pte);
++	double_pt_unlock(dst_ptl, src_ptl);
++
++	return PAGE_SIZE;
++}
++
+ static int move_swap_pte(struct mm_struct *mm, struct vm_area_struct *dst_vma,
+ 			 unsigned long dst_addr, unsigned long src_addr,
+ 			 pte_t *dst_pte, pte_t *src_pte,
+@@ -1251,6 +1277,9 @@ static long move_pages_ptes(struct mm_struct *mm, pmd_t *dst_pmd, pmd_t *src_pmd
+ 	struct folio *src_folio = NULL;
+ 	struct mmu_notifier_range range;
+ 	long ret = 0;
++	swp_entry_t memcomp_checked_entry = { };
++	bool memcomp_token_checked = false;
++	struct memcomp_ref memcomp_checked_ref = { };
+ 
+ 	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR, 0, mm,
+ 				src_addr, src_addr + len);
+@@ -1325,6 +1354,7 @@ static long move_pages_ptes(struct mm_struct *mm, pmd_t *dst_pmd, pmd_t *src_pmd
+ 		 */
+ 		if (!src_folio) {
+ 			struct folio *folio;
++			struct page *page;
+ 			bool locked;
+ 
+ 			/*
+@@ -1338,8 +1368,19 @@ static long move_pages_ptes(struct mm_struct *mm, pmd_t *dst_pmd, pmd_t *src_pmd
+ 				goto out;
+ 			}
+ 
+-			folio = vm_normal_folio(src_vma, src_addr, orig_src_pte);
+-			if (!folio || !PageAnonExclusive(&folio->page)) {
++			/*
++			 * Check the page to be moved, not the first of its
++			 * folio.  try_to_unmap() unshares a large folio page
++			 * by page into swap entries, so while reclaim holds
++			 * it, or after reclaim gave up partway, the first
++			 * page can have lost its exclusive flag when this
++			 * one has not.  While reclaim still holds the folio,
++			 * the trylock below sends a large one back with
++			 * -EAGAIN; once the folio is split they are the same.
++			 */
++			page = vm_normal_page(src_vma, src_addr, orig_src_pte);
++			folio = page ? page_folio(page) : NULL;
++			if (!folio || !PageAnonExclusive(page)) {
+ 				spin_unlock(src_ptl);
+ 				ret = -EBUSY;
+ 				goto out;
+@@ -1404,6 +1445,78 @@ static long move_pages_ptes(struct mm_struct *mm, pmd_t *dst_pmd, pmd_t *src_pmd
+ 		struct folio *folio = NULL;
+ 
+ 		entry = pte_to_swp_entry(orig_src_pte);
++		if (is_memcomp_entry(entry)) {
++			int resident;
++
++			if (!pte_swp_exclusive(orig_src_pte)) {
++				ret = -EBUSY;
++				goto out;
++			}
++			/*
++			 * A resident token must be faulted back where its
++			 * folio's rmap expects it; the present-pte path then
++			 * moves the folio.  Any other token carries no
++			 * address and moves like a swap entry.
++			 *
++			 * pte_offset_map_nolock() leaves us in an RCU read-side
++			 * section.  Drop both mappings before querying the token:
++			 * memcomp_entry_resident_get() may take the token mutex when
++			 * it wins its trylock, and lockdep quite correctly rejects
++			 * even that conditional mutex acquisition in this context.
++			 * The PTEs are revalidated by retry before either move path.
++			 */
++			/* Zero is a pure value: MOVE keeps its logical owner count. */
++			if (!swp_offset(entry)) {
++				ret = move_memcomp_pte(mm, dst_vma, dst_addr,
++						       src_addr, dst_pte, src_pte,
++						       orig_dst_pte, orig_src_pte,
++						       dst_ptl, src_ptl);
++				goto out;
++			}
++			if (!memcomp_token_checked ||
++			    memcomp_checked_entry.val != entry.val) {
++				if (memcomp_checked_ref.slot)
++					memcomp_entry_resident_put(&memcomp_checked_ref);
++				pte_unmap(src_pte);
++				pte_unmap(dst_pte);
++				dst_pte = NULL;
++				src_pte = NULL;
++				resident = memcomp_entry_resident_get(swp_offset(entry),
++								      &memcomp_checked_ref);
++				if (resident < 0) {
++					ret = resident;
++					goto out;
++				}
++				if (resident) {
++					struct vm_fault vmf = {
++						.vma = src_vma,
++						.address = src_addr,
++						.pgoff = linear_page_index(src_vma, src_addr),
++						.pmd = src_pmd,
++						.orig_pte = orig_src_pte,
++					};
++
++					ret = memcomp_restore_resident(&vmf,
++								       &memcomp_checked_ref);
++					memcomp_token_checked = false;
++					if (!ret)
++						goto retry;
++					goto out;
++				}
++				if (!memcomp_checked_ref.slot) {
++					/* Do not move a stale token without a stable entry. */
++					ret = -EAGAIN;
++					goto out;
++				}
++				memcomp_checked_entry = entry;
++				memcomp_token_checked = true;
++				goto retry;
++			}
++			ret = move_memcomp_pte(mm, dst_vma, dst_addr, src_addr,
++					       dst_pte, src_pte, orig_dst_pte,
++					       orig_src_pte, dst_ptl, src_ptl);
++			goto out;
++		}
+ 		if (non_swap_entry(entry)) {
+ 			if (is_migration_entry(entry)) {
+ 				pte_unmap(src_pte);
+@@ -1466,6 +1579,8 @@ static long move_pages_ptes(struct mm_struct *mm, pmd_t *dst_pmd, pmd_t *src_pmd
+ 	}
+ 
+ out:
++	if (memcomp_checked_ref.slot)
++		memcomp_entry_resident_put(&memcomp_checked_ref);
+ 	if (src_folio) {
+ 		folio_unlock(src_folio);
+ 		folio_put(src_folio);
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index 367549baf..d48ea0633 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -57,6 +57,10 @@
+ #include <linux/khugepaged.h>
+ #include <linux/rculist_nulls.h>
+ #include <linux/random.h>
++#include <linux/mmu_notifier.h>
++#ifdef CONFIG_MEMCOMP
++#include <linux/memcomp.h>
++#endif
+ 
+ #include <asm/tlbflush.h>
+ #include <asm/div64.h>
+@@ -186,6 +190,69 @@ struct scan_control {
+ 	ANDROID_VENDOR_DATA(1);
+ };
+ 
++#ifdef CONFIG_MEMCOMP
++
++static bool memcomp_fresh_reservation(struct folio *folio)
++{
++	return memcomp_reserve_eligible(folio) &&
++	       !folio_memcomp_reserved(folio);
++}
++
++static bool
++memcomp_precheck_fresh_ctx(struct folio *folio, unsigned int nr_pages,
++			   enum memcomp_reclaim_source source)
++{
++	if (!memcomp_fresh_reservation(folio))
++		return true;
++
++	return memcomp_reclaim_ctx_precheck(nr_pages, source);
++}
++
++static void memcomp_count_unmap_fail(unsigned int nr_pages)
++{
++	memcomp_count_anon_fail(MEMCOMP_ANON_UNMAP_FAIL, nr_pages);
++}
++
++static void memcomp_count_finish_fail(unsigned int nr_pages)
++{
++	memcomp_count_anon_fail(MEMCOMP_ANON_FINISH_FAIL, nr_pages);
++}
++
++static void memcomp_count_incompressible_skip(unsigned int nr_pages)
++{
++	memcomp_count_anon_fail(MEMCOMP_ANON_INCOMPRESSIBLE_SKIP,
++				nr_pages);
++}
++
++/*
++ * Reclaim stored the locked @folio but keeps it after all, normally because
++ * someone else holds a reference.  Whoever drops that reference last frees
++ * the folio with nothing to release its span, which would leave the entries
++ * owned by a folio that is gone, so drop its hold on them now.  Its PTEs
++ * already name the stored payloads; reclaimed again, it is stored afresh.
++ */
++static void memcomp_finish_fail(struct folio *folio,
++				unsigned int nr_pages)
++{
++	memcomp_count_finish_fail(nr_pages);
++	memcomp_invalidate_folio(folio);
++}
++
++static bool
++memcomp_swap_permitted(bool may_swap, unsigned long nr_swap,
++		       gfp_t gfp_mask)
++{
++	return may_swap && nr_swap && (gfp_mask & __GFP_IO);
++}
++
++/* A memcomp fallback must obey the same reclaim permission as swap. */
++static bool memcomp_can_swap(struct scan_control *sc)
++{
++	return memcomp_swap_permitted(sc->may_swap, total_swap_pages,
++					 sc->gfp_mask);
++}
++#endif
++
+ #ifdef ARCH_HAS_PREFETCHW
+ #define prefetchw_prev_lru_folio(_folio, _base, _field)			\
+ 	do {								\
+@@ -635,6 +702,11 @@ static inline bool can_reclaim_anon_pages(struct mem_cgroup *memcg,
+ 					  int nid,
+ 					  struct scan_control *sc)
+ {
++#ifdef CONFIG_MEMCOMP
++	if (memcomp_available())
++		return true;
++
++#endif
+ 	if (memcg == NULL) {
+ 		/*
+ 		 * For non-memcg reclaim, is there
+@@ -1470,7 +1542,13 @@ static int __remove_mapping(struct address_space *mapping, struct folio *folio,
+ 	if (folio_test_swapcache(folio)) {
+ 		swp_entry_t swap = folio->swap;
+ 
++#ifdef CONFIG_MEMCOMP
++		if (reclaimed && !mapping_exiting(mapping) &&
++		    !swap_memcomp_transport_test(swp_swap_info(swap),
++					 swp_offset(swap)))
++#else
+ 		if (reclaimed && !mapping_exiting(mapping))
++#endif
+ 			shadow = workingset_eviction(folio, target_memcg);
+ 		__delete_from_swap_cache(folio, swap, shadow);
+ 		mem_cgroup_swapout(folio, swap);
+@@ -1771,9 +1849,230 @@ static bool may_enter_fs(struct folio *folio, gfp_t gfp_mask)
+ 	return !data_race(folio_swap_flags(folio) & SWP_FS_OPS);
+ }
+ 
++#ifdef CONFIG_MEMCOMP
++/*
++ * Anonymous folios shrink_folio_list() has reserved and unmapped for
++ * memcomp, kept back to be compressed together on a compressor that
++ * works on its own; see memcomp_async_get().  The reclaimer flushes the
++ * TLB once for all of them and sleeps once while they compress, instead of
++ * having a CPU spin through each page.  These batches serve direct reclaim,
++ * kswapd or MADV_PAGEOUT in the task performing the reclaim.
++ *
++ * A full batch is handed to the compressor and left with it while the next
++ * is unmapped; the one before is stored then, once this one is also with the
++ * compressor.  So the CPU unmaps and stores while the compressor compresses,
++ * instead of each waiting for the other.
++ *
++ * The context lease each store needs is taken after the wait, so a batch
++ * does not hold the limited store contexts while it compresses.  Failure
++ * to acquire a lease fails the store; an unmapped folio cannot fall back
++ * to swap without first restoring its mappings.
++ */
++struct memcomp_deferred_batch {
++	struct list_head folios;
++	unsigned int nr_pages;
++	struct memcomp_async *async;
++};
++
++struct memcomp_deferred {
++	/* The batch being filled, and the one before, with the compressor. */
++	struct memcomp_deferred_batch fill;
++	struct memcomp_deferred_batch busy;
++	enum memcomp_reclaim_source source;
++	struct mem_cgroup *target_memcg;
++	/* Where shrink_folio_list() puts what it frees and what it keeps. */
++	struct list_head *free_folios;
++	struct list_head *ret_folios;
++	struct reclaim_stat *stat;
++	unsigned int nr_reclaimed;
++};
++
++/*
++ * Whether a folio about to be unmapped for its store can be kept back in @d,
++ * which takes a batch for it if it has none.  memcomp_defer() then keeps
++ * it back once it is unmapped.
++ */
++static bool memcomp_may_defer(struct memcomp_deferred *d,
++			      struct folio *folio)
++{
++	if (folio_nr_pages(folio) > MEMCOMP_ASYNC_PAGES)
++		return false;
++	if (!d->fill.async)
++		d->fill.async = memcomp_async_get();
++	return d->fill.async;
++}
++
++static void memcomp_store_deferred(struct memcomp_deferred *d,
++				   struct memcomp_async *async,
++				   struct folio *folio)
++{
++	unsigned int nr_pages = folio_nr_pages(folio);
++	struct memcomp_reclaim_ctx *ctx;
++
++	if (folio_mapped(folio)) {
++		memcomp_count_unmap_fail(nr_pages);
++		memcomp_rollback_folio(folio);
++		goto activate;
++	}
++	/*
++	 * The lease is not held through the wait; there are few of them.  A
++	 * folio of a batch too small to have been submitted is compressed here.
++	 */
++	ctx = memcomp_reclaim_ctx_get(nr_pages, d->source);
++	if (!ctx || !memcomp_store_after_unmap_async(folio, &ctx, async)) {
++		memcomp_rollback_folio(folio);
++		goto activate;
++	}
++	if (folio_test_dirty(folio))
++		folio_clear_dirty(folio);
++
++	/* As shrink_folio_list() goes on with a stored folio. */
++	if (folio_maybe_dma_pinned(folio)) {
++		memcomp_finish_fail(folio, nr_pages);
++		goto activate;
++	}
++	if (!memcomp_release_folio_reclaim(folio, d->target_memcg)) {
++		memcomp_finish_fail(folio, nr_pages);
++		goto keep;
++	}
++	folio_unlock(folio);
++	d->nr_reclaimed += nr_pages;
++	folio_unqueue_deferred_split(folio);
++	trace_android_vh_folio_trylock_clear(folio);
++	if (unlikely(folio_test_large(folio)))
++		destroy_large_folio(folio);
++	else
++		list_add(&folio->lru, d->free_folios);
++	return;
++
++activate:
++	if (!folio_test_mlocked(folio)) {
++		folio_set_active(folio);
++		d->stat->nr_activate[folio_is_file_lru(folio)] += nr_pages;
++		count_memcg_folio_events(folio, PGACTIVATE, nr_pages);
++	}
++keep:
++	folio_unlock(folio);
++	list_add(&folio->lru, d->ret_folios);
++}
++
++/*
++ * Compress small batches synchronously.  Deferring them adds submission and
++ * wakeup overhead without enough work to amortize those costs.
++ */
++#define MEMCOMP_DEFER_MIN_PAGES	8
++
++/*
++ * Store what @b has kept back, with what the compressor made of it if it was
++ * submitted, and give back its batch.
++ */
++static void memcomp_store_batch(struct memcomp_deferred *d,
++				struct memcomp_deferred_batch *b)
++{
++	struct folio *folio, *next;
++
++	memcomp_async_wait(b->async);
++	list_for_each_entry_safe(folio, next, &b->folios, lru) {
++		list_del(&folio->lru);
++		memcomp_store_deferred(d, b->async, folio);
++	}
++	memcomp_async_put(b->async);
++	b->async = NULL;
++	b->nr_pages = 0;
++}
++
++/*
++ * Hand what @d has kept back to the compressor, then store the batch before,
++ * which the compressor has had meanwhile; the new one is stored next time
++ * round.  Too few pages to be worth the compressor's while are stored
++ * straight away.
++ */
++static void memcomp_submit_deferred(struct memcomp_deferred *d)
++{
++	struct memcomp_deferred_batch *fill = &d->fill;
++	struct memcomp_deferred_batch *busy = &d->busy;
++	struct folio *folio;
++
++	if (list_empty(&fill->folios))
++		return;
++	/* No CPU may write through a stale entry once they are read. */
++	try_to_unmap_flush();
++	if (fill->nr_pages >= MEMCOMP_DEFER_MIN_PAGES)
++		list_for_each_entry(folio, &fill->folios, lru)
++			memcomp_async_submit(fill->async, folio);
++	memcomp_store_batch(d, busy);
++	if (fill->nr_pages < MEMCOMP_DEFER_MIN_PAGES) {
++		memcomp_store_batch(d, fill);
++		return;
++	}
++	list_splice_init(&fill->folios, &busy->folios);
++	busy->nr_pages = fill->nr_pages;
++	busy->async = fill->async;
++	fill->nr_pages = 0;
++	fill->async = NULL;
++}
++
++/* Compress and store all @d has kept back, and give back its batches. */
++static void memcomp_finish_deferred(struct memcomp_deferred *d)
++{
++	memcomp_submit_deferred(d);
++	memcomp_store_batch(d, &d->busy);
++	memcomp_async_put(d->fill.async);
++	d->fill.async = NULL;
++}
++
++/*
++ * Make room in @d for a folio of @nr_pages, submitting what it has if it is
++ * full.  A batch the compressor is done with is stored at once, so that its
++ * folios are not held locked longer than they have to be.  While one is with
++ * the compressor, the batch to fill next is taken now: if that would leave
++ * the pool none to spare, the one out is stored first and its batch taken
++ * back, rather than storing each folio by itself meanwhile.  Called before
++ * the folio's own context lease is taken: the stores take leases of their
++ * own.
++ */
++static void memcomp_defer_room(struct memcomp_deferred *d,
++			       unsigned int nr_pages)
++{
++	if (d->fill.nr_pages + nr_pages > MEMCOMP_ASYNC_PAGES)
++		memcomp_submit_deferred(d);
++	if (memcomp_async_complete(d->busy.async))
++		memcomp_store_batch(d, &d->busy);
++	if (d->fill.async || !d->busy.async ||
++	    nr_pages > MEMCOMP_ASYNC_PAGES)
++		return;
++	d->fill.async = memcomp_async_get_spare();
++	if (!d->fill.async) {
++		memcomp_store_batch(d, &d->busy);
++		d->fill.async = memcomp_async_get();
++	}
++}
++
++/*
++ * Keep back a reserved folio that is now unmapped, its TLB flush maybe still
++ * to come, for its store.  Returns false if it is to be stored now after all.
++ */
++static bool memcomp_defer(struct memcomp_deferred *d,
++			  struct folio *folio)
++{
++	unsigned int nr_pages = folio_nr_pages(folio);
++
++	if (d->fill.nr_pages + nr_pages > MEMCOMP_ASYNC_PAGES ||
++	    !memcomp_may_defer(d, folio))
++		return false;
++	list_add_tail(&folio->lru, &d->fill.folios);
++	d->fill.nr_pages += nr_pages;
++	return true;
++}
++
+ /*
+  * shrink_folio_list() returns the number of reclaimed pages
+  */
++#else
++/*
++ * shrink_folio_list() returns the number of reclaimed pages
++ */
++#endif
+ static unsigned int shrink_folio_list(struct list_head *folio_list,
+ 		struct pglist_data *pgdat, struct scan_control *sc,
+ 		struct reclaim_stat *stat, bool ignore_references)
+@@ -1785,6 +2084,18 @@ static unsigned int shrink_folio_list(struct list_head *folio_list,
+ 	unsigned int pgactivate = 0;
+ 	bool do_demote_pass;
+ 	struct swap_iocb *plug = NULL;
++#ifdef CONFIG_MEMCOMP
++	struct memcomp_deferred mc_deferred = {
++		.fill.folios = LIST_HEAD_INIT(mc_deferred.fill.folios),
++		.busy.folios = LIST_HEAD_INIT(mc_deferred.busy.folios),
++		.source = current_is_kswapd() ? MEMCOMP_RECLAIM_KSWAPD :
++						MEMCOMP_RECLAIM_DIRECT,
++		.target_memcg = sc->target_mem_cgroup,
++		.free_folios = &free_folios,
++		.ret_folios = &ret_folios,
++		.stat = stat,
++	};
++#endif
+ 
+ 	memset(stat, 0, sizeof(*stat));
+ 	cond_resched();
+@@ -1794,12 +2105,20 @@ static unsigned int shrink_folio_list(struct list_head *folio_list,
+ 	while (!list_empty(folio_list)) {
+ 		struct address_space *mapping;
+ 		struct folio *folio;
++#ifdef CONFIG_MEMCOMP
++		struct memcomp_reclaim_ctx *memcomp_ctx = NULL;
++		enum memcomp_reclaim_source memcomp_source;
++#endif
+ 		enum folio_references references = FOLIOREF_RECLAIM;
+ 		bool dirty, writeback;
+ 		unsigned int nr_pages;
+ 		bool activate = false;
+ 		bool keep = false;
+ 		bool should_split_to_list = false;
++#ifdef CONFIG_MEMCOMP
++		bool memcomp_reserved = false;
++		bool memcomp_stored = false;
++#endif
+ 
+ 		cond_resched();
+ 
+@@ -1972,9 +2291,110 @@ static unsigned int shrink_folio_list(struct list_head *folio_list,
+ 		 * Lazyfree folio could be freed directly
+ 		 */
+ 		if (folio_test_anon(folio) && folio_test_swapbacked(folio)) {
++#ifdef CONFIG_MEMCOMP
++			/* New dirty contents must get another compression attempt. */
++			if (memcomp_available() && folio_test_swapcache(folio) &&
++			    !folio_test_writeback(folio) &&
++			    memcomp_folio_dirty(folio))
++				folio_free_swap(folio);
++#endif
+ 			if (!folio_test_swapcache(folio)) {
++#ifdef CONFIG_MEMCOMP
++				bool memcomp_attempted = false;
++				bool swap_attempted = false;
++
++				if (memcomp_available()) {
++					memcomp_count_initial_compress();
++					goto memcomp_try;
++				}
++				if (!memcomp_can_swap(sc))
++#else
+ 				if (!(sc->gfp_mask & __GFP_IO))
++#endif
+ 					goto keep_locked;
++#ifdef CONFIG_MEMCOMP
++				goto swap_try;
++
++memcomp_try:
++				memcomp_attempted = true;
++				if (nr_pages > 1 && !folio_test_large(folio)) {
++					sc->nr_scanned -= nr_pages - 1;
++					nr_pages = 1;
++				}
++				if (folio_maybe_dma_pinned(folio))
++					goto keep_locked;
++				/*
++				 * It did not compress last time and has not
++				 * changed: swap it if there is swap, rather than
++				 * compress it again for nothing, and otherwise
++				 * leave it be.
++				 */
++				if (memcomp_folio_incompressible(folio)) {
++					memcomp_count_incompressible_skip(nr_pages);
++					goto memcomp_fallback_swap;
++				}
++				if (folio_test_large(folio)) {
++					/*
++					 * Split partially mapped folios right away.
++					 * We can free the unmapped pages without IO.
++					 */
++					trace_android_vh_should_split_folio_to_list(folio,
++						    &should_split_to_list);
++					if ((data_race(!list_empty(&folio->_deferred_list) &&
++						       folio_test_partially_mapped(folio)) ||
++					     should_split_to_list) &&
++					    split_folio_to_list(folio, folio_list))
++						goto activate_locked;
++					if (nr_pages > 1 && !folio_test_large(folio)) {
++						sc->nr_scanned -= nr_pages - 1;
++						nr_pages = 1;
++					}
++				}
++				memcomp_source = current_is_kswapd() ?
++					MEMCOMP_RECLAIM_KSWAPD :
++					MEMCOMP_RECLAIM_DIRECT;
++				if (!memcomp_precheck_fresh_ctx(folio, nr_pages,
++								memcomp_source))
++					goto memcomp_fallback_swap;
++				if (!memcomp_reserve(folio))
++					goto memcomp_fallback_swap;
++				memcomp_reserved = true;
++				memcomp_defer_room(&mc_deferred, nr_pages);
++				memcomp_ctx = memcomp_reclaim_ctx_get(nr_pages,
++								      memcomp_source);
++				if (!memcomp_ctx) {
++					memcomp_rollback_folio(folio);
++					memcomp_reserved = false;
++					goto memcomp_fallback_swap;
++				}
++				goto anon_backing_ready;
++
++memcomp_fallback_swap:
++				/*
++				 * This is ordinary VM forward-progress fallback before
++				 * memcomp owns post-unmap tokens.  Policy writeback of
++				 * an owned payload is handled only by packed-swap reclaim.
++				 * No rollback leaves a span in folio->swap for
++				 * add_to_swap() to overwrite, only maybe a mark.
++				 */
++				if (WARN_ON_ONCE(folio_memcomp_reserved(folio)))
++					goto activate_locked;
++				if (!swap_attempted && memcomp_can_swap(sc)) {
++					memcomp_count_normal_swap_fallback();
++					goto swap_try;
++				}
++				goto activate_locked;
++
++swap_try:
++				swap_attempted = true;
++				if (!memcomp_can_swap(sc))
++					goto keep_locked;
++				if (get_nr_swap_pages() <= 0 &&
++				    memcomp_available() && !memcomp_attempted) {
++					memcomp_count_initial_compress();
++					goto memcomp_try;
++				}
++#endif
+ 				if (folio_maybe_dma_pinned(folio))
+ 					goto keep_locked;
+ 				/*
+@@ -1991,6 +2411,13 @@ static unsigned int shrink_folio_list(struct list_head *folio_list,
+ 					int __maybe_unused order = folio_order(folio);
+ 					bool bypass = false;
+ 
++#ifdef CONFIG_MEMCOMP
++					if (!memcomp_attempted &&
++					    memcomp_available()) {
++						memcomp_count_initial_compress();
++						goto memcomp_try;
++					}
++#endif
+ 					if (!folio_test_large(folio))
+ 						goto activate_locked_split;
+ 					trace_android_vh_split_large_folio_bypass(&bypass);
+@@ -2009,6 +2436,10 @@ static unsigned int shrink_folio_list(struct list_head *folio_list,
+ 					if (!add_to_swap(folio))
+ 						goto activate_locked_split;
+ 				}
++#ifdef CONFIG_MEMCOMP
++anon_backing_ready:
++				;
++#endif
+ 			}
+ 		} else if (folio_test_swapbacked(folio) &&
+ 			   folio_test_large(folio)) {
+@@ -2035,7 +2466,6 @@ static unsigned int shrink_folio_list(struct list_head *folio_list,
+ 			sc->nr_scanned -= (nr_pages - 1);
+ 			nr_pages = 1;
+ 		}
+-
+ 		/*
+ 		 * The folio is mapped into the page tables of one or more
+ 		 * processes. Try to unmap it here.
+@@ -2069,8 +2499,72 @@ static unsigned int shrink_folio_list(struct list_head *folio_list,
+ 				if (!was_swapbacked &&
+ 				    folio_test_swapbacked(folio))
+ 					stat->nr_lazyfree_fail += nr_pages;
++#ifdef CONFIG_MEMCOMP
++				if (memcomp_reserved) {
++					memcomp_count_unmap_fail(nr_pages);
++					memcomp_reclaim_ctx_put(memcomp_ctx);
++					memcomp_ctx = NULL;
++					memcomp_rollback_folio(folio);
++					memcomp_reserved = false;
++				}
++#endif
++				goto activate_locked;
++			}
++#ifdef CONFIG_MEMCOMP
++			/* Or flushed and stored with others, below. */
++			if (memcomp_reserved &&
++			    !memcomp_may_defer(&mc_deferred, folio)) {
++				try_to_unmap_flush();
++				if (folio_mapped(folio)) {
++					memcomp_count_unmap_fail(nr_pages);
++					memcomp_reclaim_ctx_put(memcomp_ctx);
++					memcomp_ctx = NULL;
++					memcomp_rollback_folio(folio);
++					memcomp_reserved = false;
++					goto activate_locked;
++				}
++				if (!memcomp_store_after_unmap(folio,
++							       &memcomp_ctx)) {
++					memcomp_rollback_folio(folio);
++					memcomp_reserved = false;
++					goto activate_locked;
++				}
++				memcomp_stored = true;
++				if (folio_test_dirty(folio))
++					folio_clear_dirty(folio);
++				memcomp_reserved = false;
++			}
++		}
++
++		if (memcomp_reserved && !memcomp_stored &&
++		    !folio_mapped(folio)) {
++			if (memcomp_defer(&mc_deferred, folio)) {
++				memcomp_reclaim_ctx_put(memcomp_ctx);
++				continue;
++			}
++			/* It may have been unmapped for keeping back. */
++			try_to_unmap_flush();
++			if (folio_mapped(folio)) {
++				memcomp_count_unmap_fail(nr_pages);
++				memcomp_reclaim_ctx_put(memcomp_ctx);
++				memcomp_ctx = NULL;
++				memcomp_rollback_folio(folio);
++				memcomp_reserved = false;
+ 				goto activate_locked;
+ 			}
++			if (!memcomp_store_after_unmap(folio,
++						       &memcomp_ctx)) {
++				memcomp_rollback_folio(folio);
++				memcomp_reserved = false;
++				goto activate_locked;
++			}
++			memcomp_stored = true;
++		}
++		if (memcomp_reserved) {
++			if (folio_test_dirty(folio))
++				folio_clear_dirty(folio);
++			memcomp_reserved = false;
++#endif
+ 		}
+ 
+ 		/*
+@@ -2126,7 +2620,15 @@ static unsigned int shrink_folio_list(struct list_head *folio_list,
+ 			 * starts and then write it out here.
+ 			 */
+ 			try_to_unmap_flush_dirty();
++#ifdef CONFIG_MEMCOMP
++			{
++				pageout_t pout;
++
++				pout = pageout(folio, mapping, &plug);
++				switch (pout) {
++#else
+ 			switch (pageout(folio, mapping, &plug)) {
++#endif
+ 			case PAGE_KEEP:
+ 				goto keep_locked;
+ 			case PAGE_ACTIVATE:
+@@ -2152,6 +2654,9 @@ static unsigned int shrink_folio_list(struct list_head *folio_list,
+ 				fallthrough;
+ 			case PAGE_CLEAN:
+ 				; /* try to free the folio below */
++#ifdef CONFIG_MEMCOMP
++				}
++#endif
+ 			}
+ 		}
+ 
+@@ -2215,8 +2720,18 @@ static unsigned int shrink_folio_list(struct list_head *folio_list,
+ 			count_vm_events(PGLAZYFREED, nr_pages);
+ 			count_memcg_folio_events(folio, PGLAZYFREED, nr_pages);
+ 		} else if (!mapping || !__remove_mapping(mapping, folio, true,
++#ifdef CONFIG_MEMCOMP
++							 sc->target_mem_cgroup)) {
++			if (mapping ||
++			    !memcomp_release_folio_reclaim(folio,
++						   sc->target_mem_cgroup))
++#else
+ 							 sc->target_mem_cgroup))
++#endif
+ 			goto keep_locked;
++#ifdef CONFIG_MEMCOMP
++		}
++#endif
+ 
+ 		folio_unlock(folio);
+ free_it:
+@@ -2247,6 +2762,10 @@ static unsigned int shrink_folio_list(struct list_head *folio_list,
+ 			nr_pages = 1;
+ 		}
+ activate_locked:
++#ifdef CONFIG_MEMCOMP
++		memcomp_reclaim_ctx_put(memcomp_ctx);
++		memcomp_ctx = NULL;
++#endif
+ 		/* Not a candidate for swapping, so reclaim swap space. */
+ 		if (folio_test_swapcache(folio) &&
+ 		    (mem_cgroup_swap_full(folio) || folio_test_mlocked(folio)))
+@@ -2259,13 +2778,34 @@ static unsigned int shrink_folio_list(struct list_head *folio_list,
+ 			count_memcg_folio_events(folio, PGACTIVATE, nr_pages);
+ 		}
+ keep_locked:
++#ifdef CONFIG_MEMCOMP
++		memcomp_reclaim_ctx_put(memcomp_ctx);
++		memcomp_ctx = NULL;
++		if (memcomp_stored) {
++			memcomp_finish_fail(folio, nr_pages);
++			memcomp_stored = false;
++		}
++#endif
+ 		folio_unlock(folio);
+ keep:
++#ifdef CONFIG_MEMCOMP
++		/*
++		 * A folio stored above is neither dirty nor in need of
++		 * release, so it only leaves through keep_locked.
++		 */
++		VM_WARN_ON_ONCE_FOLIO(memcomp_stored, folio);
++#endif
+ 		list_add(&folio->lru, &ret_folios);
+ 		VM_BUG_ON_FOLIO(folio_test_lru(folio) ||
+ 				folio_test_unevictable(folio), folio);
+ 	}
+ 	/* 'folio_list' is always empty here */
++#ifdef CONFIG_MEMCOMP
++
++	memcomp_finish_deferred(&mc_deferred);
++	nr_reclaimed += mc_deferred.nr_reclaimed;
++	mc_deferred.nr_reclaimed = 0;
++#endif
+ 
+ 	/* Migrate folios selected for demotion */
+ 	nr_reclaimed += demote_folio_list(&demote_folios, pgdat);
+@@ -3191,8 +3731,13 @@ static void get_scan_count(struct lruvec *lruvec, struct scan_control *sc,
+ 	enum lru_list lru;
+ 	bool balance_anon_file_reclaim = false;
+ 
+-	/* If we have no swap space, do not bother scanning anon folios. */
++	/* If we have no swap/memcomp backing, do not scan anon folios. */
++#ifdef CONFIG_MEMCOMP
++	if ((!sc->may_swap && !memcomp_available()) ||
++	    !can_reclaim_anon_pages(memcg, pgdat->node_id, sc)) {
++#else
+ 	if (!sc->may_swap || !can_reclaim_anon_pages(memcg, pgdat->node_id, sc)) {
++#endif
+ 		scan_balance = SCAN_FILE;
+ 		goto out;
+ 	}
+@@ -3393,6 +3938,11 @@ static bool can_age_anon_pages(struct pglist_data *pgdat,
+ 	if (total_swap_pages > 0)
+ 		return true;
+ 
++#ifdef CONFIG_MEMCOMP
++	if (memcomp_available())
++		return true;
++
++#endif
+ 	/* Also valuable if anon pages can be demoted: */
+ 	return can_demote(pgdat->node_id, sc);
+ }
+@@ -3466,11 +4016,21 @@ static int get_swappiness(struct lruvec *lruvec, struct scan_control *sc)
+ 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
+ 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
+ 
++#ifdef CONFIG_MEMCOMP
++	if (!sc->may_swap && !memcomp_available())
++#else
+ 	if (!sc->may_swap)
++#endif
+ 		return 0;
+ 
++#ifdef CONFIG_MEMCOMP
++	if (!memcomp_available() &&
++	    !can_demote(pgdat->node_id, sc) &&
++	    mem_cgroup_get_nr_swap_pages(memcg) < MIN_LRU_BATCH)
++#else
+ 	if (!can_demote(pgdat->node_id, sc) &&
+ 	    mem_cgroup_get_nr_swap_pages(memcg) < MIN_LRU_BATCH)
++#endif
+ 		return 0;
+ 
+ 	swappiness = sc_swappiness(sc, memcg);
+@@ -6775,17 +7335,96 @@ static void shrink_node_memcgs(pg_data_t *pgdat, struct scan_control *sc)
+ 	} while ((memcg = mem_cgroup_iter(target_memcg, memcg, NULL)));
+ }
+ 
++#ifdef CONFIG_MEMCOMP
++/*
++ * Packed payload writeback starts as soon as kswapd must work to
++ * rebalance the node, not only at direct-reclaim-level scarcity.
++ */
++static bool memcomp_writeback_node_below_mark(pg_data_t *pgdat,
++					      struct scan_control *sc,
++						  enum zone_watermarks mark)
++{
++	struct zone *zone;
++	bool found = false;
++	int reclaim_idx;
++	int z;
++
++	if (sc->reclaim_idx < 0)
++		return false;
++
++	reclaim_idx = min_t(int, sc->reclaim_idx, MAX_NR_ZONES - 1);
++	for (z = 0; z <= reclaim_idx; z++) {
++		zone = pgdat->node_zones + z;
++		if (!managed_zone(zone))
++			continue;
++		found = true;
++		if (zone_watermark_ok_safe(zone, 0, wmark_pages(zone, mark),
++					   reclaim_idx))
++			return false;
++	}
++
++	return found;
++}
++
++static bool memcomp_writeback_node_below_low(pg_data_t *pgdat,
++					     struct scan_control *sc)
++{
++	return memcomp_writeback_node_below_mark(pgdat, sc, WMARK_LOW);
++}
++
++static bool memcomp_writeback_node_under_min(pg_data_t *pgdat,
++					     struct scan_control *sc)
++{
++	return memcomp_writeback_node_below_mark(pgdat, sc, WMARK_MIN);
++}
++
++static bool memcomp_writeback_context_permitted(struct scan_control *sc)
++{
++	return root_reclaim(sc) && !cgroup_reclaim(sc) && !sc->proactive &&
++		!sc->hibernation_mode && !sc->order && sc->may_swap &&
++		sc->may_writepage && gfp_has_io_fs(sc->gfp_mask);
++}
++
++/*
++ * Keep packed writeback out of direct reclaim and out of the critical
++ * band: below min, kswapd reclaims the LRU undistracted while
++ * compression absorbs anonymous pages at a far better ratio than swap.
++ * Writeback only rides the moderate band between min and low, where
++ * kswapd has the spare capacity to drain the pool.  Scan priority alone
++ * does not open a scope.
++ */
++static bool memcomp_writeback_high_pressure(pg_data_t *pgdat, struct scan_control *sc)
++{
++	return current_is_kswapd() && lru_gen_enabled() &&
++		memcomp_writeback_context_permitted(sc) &&
++		memcomp_writeback_node_below_low(pgdat, sc) &&
++		!memcomp_writeback_node_under_min(pgdat, sc);
++}
++
++#endif
+ static void shrink_node(pg_data_t *pgdat, struct scan_control *sc)
+ {
+ 	unsigned long nr_reclaimed, nr_scanned, nr_node_reclaimed;
+ 	struct lruvec *target_lruvec;
+ 	bool reclaimable = false;
++#ifdef CONFIG_MEMCOMP
++	bool memcomp_writeback;
++#endif
+ 
++#ifdef CONFIG_MEMCOMP
++	memcomp_writeback = memcomp_writeback_high_pressure(pgdat, sc);
++	if (memcomp_writeback)
++		memcomp_reclaim_writeback_begin(pgdat->node_id, sc->reclaim_idx);
++#endif
+ 	trace_android_vh_shrink_node(pgdat, sc->target_mem_cgroup);
+ 	if (lru_gen_enabled() && root_reclaim(sc)) {
+ 		memset(&sc->nr, 0, sizeof(sc->nr));
+ 		lru_gen_shrink_node(pgdat, sc);
++#ifdef CONFIG_MEMCOMP
++		goto out_memcomp_writeback;
++#else
+ 		return;
++#endif
+ 	}
+ 
+ 	target_lruvec = mem_cgroup_lruvec(sc->target_mem_cgroup, pgdat);
+@@ -6886,6 +7525,11 @@ static void shrink_node(pg_data_t *pgdat, struct scan_control *sc)
+ 	 */
+ 	if (reclaimable)
+ 		pgdat->kswapd_failures = 0;
++#ifdef CONFIG_MEMCOMP
++out_memcomp_writeback:
++	if (memcomp_writeback)
++		memcomp_reclaim_writeback_end(pgdat->node_id);
++#endif
+ }
+ 
+ /*
+diff --git a/mm/workingset.c b/mm/workingset.c
+index d649ca7ff..05599e035 100644
+--- a/mm/workingset.c
++++ b/mm/workingset.c
+@@ -380,17 +380,24 @@ void workingset_age_nonresident(struct lruvec *lruvec, unsigned long nr_pages)
+  * Return: a shadow entry to be stored in @folio->mapping->i_pages in place
+  * of the evicted @folio so that a later refault can be detected.
+  */
++#ifndef CONFIG_MEMCOMP
+ void *workingset_eviction(struct folio *folio, struct mem_cgroup *target_memcg)
++#else
++static void *workingset_eviction_common(struct folio *folio,
++					struct mem_cgroup *target_memcg)
++#endif
+ {
+ 	struct pglist_data *pgdat = folio_pgdat(folio);
+ 	unsigned long eviction;
+ 	struct lruvec *lruvec;
+ 	int memcgid;
+ 
++#ifndef CONFIG_MEMCOMP
+ 	/* Folio is fully exclusive and pins folio's memory cgroup pointer */
+ 	VM_BUG_ON_FOLIO(folio_test_lru(folio), folio);
+ 	VM_BUG_ON_FOLIO(folio_ref_count(folio), folio);
+ 	VM_BUG_ON_FOLIO(!folio_test_locked(folio), folio);
++#endif
+ 
+ 	if (lru_gen_enabled())
+ 		return lru_gen_eviction(folio);
+@@ -405,6 +412,31 @@ void *workingset_eviction(struct folio *folio, struct mem_cgroup *target_memcg)
+ 				folio_test_workingset(folio));
+ }
+ 
++#ifdef CONFIG_MEMCOMP
++void *workingset_eviction(struct folio *folio, struct mem_cgroup *target_memcg)
++{
++	/* Keep the stock exclusivity contract, including its zero-ref check. */
++	VM_BUG_ON_FOLIO(folio_test_lru(folio), folio);
++	VM_BUG_ON_FOLIO(folio_ref_count(folio), folio);
++	VM_BUG_ON_FOLIO(!folio_test_locked(folio), folio);
++	return workingset_eviction_common(folio, target_memcg);
++}
++
++/*
++ * memcomp has irrevocably committed source exit. Anonymous sources are
++ * frozen; shmem still holds page-cache references while publishing its
++ * successful XA replacement. The locked, isolated folio pins folio_memcg().
++ * Caller holds no T, PTL or XA lock, and has excluded all token consumers.
++ */
++void *workingset_memcomp_eviction(struct folio *folio,
++				  struct mem_cgroup *target_memcg)
++{
++	VM_BUG_ON_FOLIO(folio_test_lru(folio), folio);
++	VM_BUG_ON_FOLIO(!folio_test_locked(folio), folio);
++	return workingset_eviction_common(folio, target_memcg);
++}
++#endif
++
+ /**
+  * workingset_test_recent - tests if the shadow entry is for a folio that was
+  * recently evicted. Also fills in @workingset with the value unpacked from
+diff --git a/tools/testing/selftests/mm/Makefile b/tools/testing/selftests/mm/Makefile
+index f64ec79d7..79bff934e 100644
+--- a/tools/testing/selftests/mm/Makefile
++++ b/tools/testing/selftests/mm/Makefile
+@@ -40,6 +40,8 @@ TEST_GEN_FILES += compaction_test
+ TEST_GEN_FILES += gup_longterm
+ TEST_GEN_FILES += gup_test
+ TEST_GEN_FILES += hmm-tests
++# Run memcomp directly via kselftest; run_vmtests.sh need not invoke it.
++TEST_GEN_FILES += memcomp_selftest
+ TEST_GEN_FILES += hugetlb-madvise
+ TEST_GEN_FILES += hugetlb-read-hwpoison
+ TEST_GEN_FILES += hugepage-mmap
+@@ -117,8 +119,12 @@ TEST_FILES += va_high_addr_switch.sh
+ 
+ include ../lib.mk
+ 
+-$(TEST_GEN_PROGS): vm_util.c thp_settings.c
+-$(TEST_GEN_FILES): vm_util.c thp_settings.c
++$(filter-out $(OUTPUT)/memcomp_selftest,$(TEST_GEN_PROGS)): vm_util.c thp_settings.c
++$(filter-out $(OUTPUT)/memcomp_selftest,$(TEST_GEN_FILES)): vm_util.c thp_settings.c
++
++$(OUTPUT)/memcomp_selftest: memcomp.c vm_util.h ../kselftest.h
++	@mkdir -p $(@D)
++	$(CC) $(filter-out -no-pie,$(CFLAGS)) $(CPPFLAGS) $(LDFLAGS) $(TARGET_ARCH) $< $(LDLIBS) -o $@
+ 
+ $(OUTPUT)/uffd-stress: uffd-common.c
+ $(OUTPUT)/uffd-unit-tests: uffd-common.c
+diff --git a/tools/testing/selftests/mm/config b/tools/testing/selftests/mm/config
+index be087c4bc..f65e7a0b2 100644
+--- a/tools/testing/selftests/mm/config
++++ b/tools/testing/selftests/mm/config
+@@ -6,3 +6,14 @@ CONFIG_TEST_HMM=m
+ CONFIG_GUP_TEST=y
+ CONFIG_TRANSPARENT_HUGEPAGE=y
+ CONFIG_MEM_SOFT_DIRTY=y
++CONFIG_SYSFS=y
++CONFIG_PROC_PAGE_MONITOR=y
++CONFIG_SWAP=y
++CONFIG_CRYPTO=y
++CONFIG_CRYPTO_ZSTD=y
++CONFIG_ZSMALLOC=y
++CONFIG_64BIT=y
++CONFIG_MMU=y
++CONFIG_MEMCOMP=y
++CONFIG_ZRAM=n
++CONFIG_ZSWAP=n
+diff --git a/tools/testing/selftests/mm/hmm-tests.c b/tools/testing/selftests/mm/hmm-tests.c
+index 2840924ec..7b3bea617 100644
+--- a/tools/testing/selftests/mm/hmm-tests.c
++++ b/tools/testing/selftests/mm/hmm-tests.c
+@@ -10,6 +10,8 @@
+  * bugs.
+  */
+ 
++#define _FILE_OFFSET_BITS 64
++
+ #include "../kselftest_harness.h"
+ 
+ #include <errno.h>
+@@ -409,6 +411,116 @@ TEST_F(hmm, anon_read_prot)
+ 	hmm_buffer_free(buffer);
+ }
+ 
++/*
++ * Pagemap's swap type 30 is SWP_MEMCOMP when CONFIG_MEMCOMP is enabled:
++ * MAX_SWAPFILES + SWP_HWPOISON_NUM + SWP_MIGRATION_NUM + SWP_DEVICE_NUM.
++ * Require a real token rather than inferring compression from swap activity.
++ */
++static int hmm_memcomp_pageout(struct hmm_buffer *buffer, unsigned int page_size)
++{
++	uint64_t entry;
++	unsigned long i, npages = buffer->size / page_size;
++	unsigned int attempt, compressed;
++	ssize_t ret;
++	int fd, error = 0;
++
++	fd = open("/proc/self/pagemap", O_RDONLY);
++	if (fd < 0)
++		return -errno;
++
++	for (attempt = 0; attempt < 50; attempt++) {
++		if (madvise(buffer->ptr, buffer->size, MADV_PAGEOUT)) {
++			error = -errno;
++			break;
++		}
++		compressed = 0;
++		for (i = 0; i < npages; i++) {
++			off_t offset = ((uintptr_t)buffer->ptr / page_size + i) *
++				       sizeof(entry);
++
++			do {
++				ret = pread(fd, &entry, sizeof(entry), offset);
++			} while (ret < 0 && errno == EINTR);
++			if (ret != sizeof(entry)) {
++				error = ret < 0 ? -errno : -EIO;
++				goto out;
++			}
++			if (!(entry & (1ULL << 63)) &&
++			    (entry & (1ULL << 62)) && (entry & 31) == 30)
++				compressed++;
++		}
++		if (compressed) {
++			error = compressed;
++			break;
++		}
++		hmm_nanosleep(20000000);
++	}
++out:
++	close(fd);
++	return error;
++}
++
++/* Exercise both HMM read and write faults on actual memcomp tokens. */
++TEST_F(hmm, memcomp_read_write)
++{
++	struct hmm_buffer buffer = { .fd = -1 };
++	unsigned char *ptr;
++	unsigned long i, npages = 256;
++	int ret;
++
++	if (access("/sys/kernel/mm/memcomp", F_OK))
++		SKIP(return, "memcomp is not available");
++
++	buffer.size = npages * self->page_size;
++	buffer.mirror = malloc(buffer.size);
++	ASSERT_NE(buffer.mirror, NULL);
++	buffer.ptr = mmap(NULL, buffer.size, PROT_READ | PROT_WRITE,
++			  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++	ASSERT_NE(buffer.ptr, MAP_FAILED);
++	ASSERT_EQ(madvise(buffer.ptr, buffer.size, MADV_NOHUGEPAGE), 0);
++	ptr = buffer.ptr;
++	for (i = 0; i < buffer.size; i++)
++		ptr[i] = 1 + (i % 64);
++
++	ret = hmm_memcomp_pageout(&buffer, self->page_size);
++	if (ret <= 0) {
++		munmap(buffer.ptr, buffer.size);
++		free(buffer.mirror);
++		if (ret == 0 || ret == -EACCES || ret == -EPERM)
++			SKIP(return, "no observable memcomp tokens: %d", ret);
++		ASSERT_GT(ret, 0);
++	}
++	TH_LOG("read fault covers %d compressed pages", ret);
++	ASSERT_EQ(hmm_dmirror_cmd(self->fd, HMM_DMIRROR_READ,
++				  &buffer, npages), 0);
++	ASSERT_EQ(buffer.cpages, npages);
++	ptr = buffer.mirror;
++	for (i = 0; i < buffer.size; i++)
++		ASSERT_EQ(ptr[i], 1 + (i % 64));
++
++	ret = hmm_memcomp_pageout(&buffer, self->page_size);
++	if (ret <= 0) {
++		munmap(buffer.ptr, buffer.size);
++		free(buffer.mirror);
++		if (ret == 0 || ret == -EACCES || ret == -EPERM)
++			SKIP(return, "no observable tokens for write: %d", ret);
++		ASSERT_GT(ret, 0);
++	}
++	TH_LOG("write fault covers %d compressed pages", ret);
++	ptr = buffer.mirror;
++	for (i = 0; i < buffer.size; i++)
++		ptr[i] = 65 + (i % 64);
++	ASSERT_EQ(hmm_dmirror_cmd(self->fd, HMM_DMIRROR_WRITE,
++				  &buffer, npages), 0);
++	ASSERT_EQ(buffer.cpages, npages);
++	ptr = buffer.ptr;
++	for (i = 0; i < buffer.size; i++)
++		ASSERT_EQ(ptr[i], 65 + (i % 64));
++
++	ASSERT_EQ(munmap(buffer.ptr, buffer.size), 0);
++	free(buffer.mirror);
++}
++
+ /*
+  * Write private anonymous memory.
+  */
