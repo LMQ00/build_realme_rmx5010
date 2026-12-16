@@ -77,6 +77,12 @@ on:
         default: true
         type: boolean
 
+      enable_memcomp:
+        description: "添加 memcomp 实验性内存压缩（强制关闭 ZRAM/ZSWAP；与 LZ4KDS 侧载模块互斥，跳过该模块构建）"
+        required: true
+        default: false
+        type: boolean
+
       walt_init_mode:
         description: "WALT 变体（full/init-only/skip-cycle-wait/compile-only/segmented；no-exports=D 不导出+厂商KO原样；no-exports-hollow=E 不导出+厂商KO空心化；crc-align=F 导出+对齐厂商CRC）"
         required: false
@@ -122,6 +128,8 @@ jobs:
       ENABLE_SCX:             ${{ github.event_name == 'push' && 'false' || github.event.inputs.enable_scx }}
       ENABLE_HMBIRD_EXT:      ${{ github.event_name == 'push' && 'true' || github.event.inputs.enable_hmbird_ext }}
       ENABLE_BBG:             ${{ github.event_name == 'push' && 'false' || github.event.inputs.enable_bbg }}
+      ENABLE_MEMCOMP:         ${{ github.event_name == 'push' && 'false' || github.event.inputs.enable_memcomp }}
+      MEMCOMP_SUFFIX:         ${{ github.event_name != 'push' && github.event.inputs.enable_memcomp == 'true' && '_memcomp' || '' }}
       WALT_INIT_MODE:         ${{ github.event_name == 'push' && 'full' || github.event.inputs.walt_init_mode }}
       WALT_SEG_DISABLE:       ${{ github.event.inputs.walt_seg_disable }}
       WALT_VARIANT_SUFFIX:    ${{ github.event_name != 'push' && format('{0}{1}{2}{3}{4}{5}{6}', github.event.inputs.walt_init_mode == 'init-only' && '_walt-init-only' || '', github.event.inputs.walt_init_mode == 'skip-cycle-wait' && '_walt-skip-cycle-wait' || '', github.event.inputs.walt_init_mode == 'compile-only' && '_walt-compile-only' || '', github.event.inputs.walt_init_mode == 'segmented' && '_walt-segmented' || '', github.event.inputs.walt_init_mode == 'no-exports' && '_walt-no-exports' || '', github.event.inputs.walt_init_mode == 'no-exports-hollow' && '_walt-no-exports-hollow' || '', github.event.inputs.walt_init_mode == 'crc-align' && '_walt-crc-align' || '') || '' }}
@@ -139,6 +147,8 @@ jobs:
           bash -n patch/fengchi/apply_ace6_hmbird.sh
           bash -n patch/sched_ext/apply_sched_ext.sh
           bash -n patch/walt612/apply_walt612.sh
+          bash -n patch/memcomp/apply_memcomp.sh
+          (cd patch/memcomp && sha256sum -c SHA256SUMS)
           python3 -m py_compile tools/dtbo/patch_hmbird_dtbo.py
           python3 -m py_compile tools/flash/build_flash_kit.py
           python3 -m py_compile tools/hmbird/build_userspace_module.py
@@ -815,6 +825,12 @@ jobs:
             grep -n 'LZ4KDS_HMBIRD_SELECT_GUARD' kernel/sched/hmbird/hmbird.c
           fi
           grep -n 'CRYPTO_LZ4K' arch/arm64/configs/gki_defconfig
+      - name: 🔧 Apply memcomp backport (内存压缩)
+        if: ${{ env.ENABLE_MEMCOMP == 'true' }}
+        run: |
+          set -euo pipefail
+          cd kernel_workspace
+          bash "$GITHUB_WORKSPACE/patch/memcomp/apply_memcomp.sh" "$(pwd)/common"
       - name: 🔧 Set gki_defconfig (设置编译配置) 
         run: |
           cd kernel_workspace
@@ -1567,6 +1583,63 @@ jobs:
             done
           fi
 
+      - name: 🧪 Check memcomp integration (核对内存压缩配置与符号)
+        if: ${{ env.ENABLE_MEMCOMP == 'true' }}
+        run: |
+          set -euo pipefail
+          cd kernel_workspace/common
+          for cfg in CONFIG_MEMCOMP=y 'CONFIG_MEMCOMP_DEFAULT_COMPRESSOR="zstd"' \
+                     CONFIG_SWAP=y CONFIG_ZSMALLOC=y CONFIG_CRYPTO_ACOMP=y \
+                     CONFIG_XXHASH=y CONFIG_CRYPTO_ZSTD=y; do
+            if ! grep -qx "$cfg" out/.config; then
+              echo "::error::out/.config 缺少 $cfg"
+              exit 1
+            fi
+            grep -x "$cfg" out/.config
+          done
+          for cfg in '# CONFIG_ZRAM is not set' '# CONFIG_ZSWAP is not set' \
+                     '# CONFIG_MEMCOMP_DEBUG_STATS is not set'; do
+            if ! grep -qx "$cfg" out/.config; then
+              echo "::error::out/.config 缺少 $cfg"
+              exit 1
+            fi
+            grep -x "$cfg" out/.config
+          done
+          if grep -qE '^CONFIG_(ZRAM|ZSWAP)' out/.config; then
+            echo "::error::memcomp 与 ZRAM/ZSWAP 互斥，但 out/.config 仍启用"
+            grep -E '^CONFIG_(ZRAM|ZSWAP)' out/.config
+            exit 1
+          fi
+          for s in memcomp_available memcomp_load memcomp_store_cache \
+                   memcomp_swapoff memcomp_pte_batch memcomp_entry_get \
+                   memcomp_reserve memcomp_release_folio_reclaim \
+                   swap_read_folio_memcomp swap_memcomp_transport_alloc \
+                   mem_cgroup_memcomp_charge deferred_split_folio_remapped \
+                   memcomp_migrate_folio memcomp_restore_resident; do
+            if ! grep -q " $s$" out/System.map; then
+              echo "::error::System.map 缺少 memcomp 符号 $s"
+              exit 1
+            fi
+            grep " $s$" out/System.map
+          done
+          grep -q '__setup("memcomp.compressor="' mm/memcomp.c
+          grep -q 'mm_kobj, &memcomp_attr_group' mm/memcomp.c
+          grep -q 'static struct kobj_attribute stat_attr = __ATTR_RO(stat);' mm/memcomp.c
+          grep -q 'static struct kobj_attribute compressor_attr = __ATTR_RO(compressor);' mm/memcomp.c
+          grep -q 'static const struct attribute_group memcomp_attr_group = {' mm/memcomp.c
+          grep -q 'is_memcomp_entry(entry)' mm/memory.c
+          grep -q 'memcomp_swapoff(type)' mm/swapfile.c
+          grep -q 'memcomp_store_cache(folio, &mc_token)' mm/shmem.c
+          grep -q 'memcomp_entry_stat' fs/proc/task_mmu.c
+          grep -q 'memcomp_unmap_ptes' mm/rmap.c
+          grep -q 'memcomp_restore_resident' mm/userfaultfd.c
+          # 只读接口：除 stat/compressor（以及调试构建才编译的 events 等）外不得有 store 回调。
+          if grep -q '__ATTR(.*0644\|__ATTR_RW\|__ATTR_WO' mm/memcomp.c; then
+            echo "::error::mm/memcomp.c 出现了可写 sysfs 属性"
+            exit 1
+          fi
+          echo "memcomp 配置、符号与只读 sysfs 闸门通过"
+
       - name: 🧪 ABI precheck (刷机前 ABI 预检)
         if: ${{ env.ENABLE_HMBIRD_EXT != 'true' }}
         run: |
@@ -1590,6 +1663,7 @@ jobs:
             --reference   "${GITHUB_WORKSPACE}/patch/lz4kds/abi/device_crc_reference.tsv"
 
       - name: 🔧 Build LZ4KDS zram driver (编译 LZ4KDS 版 zram 驱动)
+        if: ${{ env.ENABLE_MEMCOMP != 'true' }}
         run: |
           set -euo pipefail
           export PATH="${GITHUB_WORKSPACE}/kernel_workspace/clang18/bin:${GITHUB_WORKSPACE}/kernel_workspace/build-tools/bin:$PATH"
@@ -1598,12 +1672,14 @@ jobs:
             "$(pwd)" "${GITHUB_WORKSPACE}/lz4kds_out"
 
       - name: 📦 Package LZ4KDS KSU module (打包 LZ4KDS 模块)
+        if: ${{ env.ENABLE_MEMCOMP != 'true' }}
         run: |
           set -euo pipefail
           bash "${GITHUB_WORKSPACE}/patch/lz4kds/scripts/package_ksu_module.sh" \
             "${GITHUB_WORKSPACE}/lz4kds_module" "${GITHUB_WORKSPACE}/lz4kds_out"
 
       - name: 📤 Upload LZ4KDS module (上传 LZ4KDS 侧载模块)
+        if: ${{ env.ENABLE_MEMCOMP != 'true' }}
         uses: actions/upload-artifact@v6
         with:
           name: LZ4KDS_module_${{ env.DEVICES_NAME }}
@@ -1738,10 +1814,21 @@ jobs:
           fi
           cat AnyKernel3/hmbird_builtin.txt
 
+      - name: 🏷️ Mark AK3 as memcomp
+        if: ${{ env.ENABLE_MEMCOMP == 'true' }}
+        run: |
+          set -euo pipefail
+          printf 'memcomp_builtin=CONFIG_MEMCOMP=y\n' > AnyKernel3/memcomp_builtin.txt
+          printf 'memcomp_compressor=%s\n' \
+            "$(grep '^CONFIG_MEMCOMP_DEFAULT_COMPRESSOR=' kernel_workspace/common/out/.config | cut -d= -f2- | tr -d '"')" \
+            >> AnyKernel3/memcomp_builtin.txt
+          printf 'zram=n\nzswap=n\n' >> AnyKernel3/memcomp_builtin.txt
+          cat AnyKernel3/memcomp_builtin.txt
+
       - name: 📤 Upload AnyKernel3 (上传 Anykernel3)
         uses: actions/upload-artifact@v6
         with:
-         name: AK3_${{ env.KSUVER }}_${{ env.DEVICES_NAME }}${{ env.WALT_VARIANT_SUFFIX }}${{ env.PANIC_SUFFIX }}_BakaSU
+         name: AK3_${{ env.KSUVER }}_${{ env.DEVICES_NAME }}${{ env.WALT_VARIANT_SUFFIX }}${{ env.MEMCOMP_SUFFIX }}${{ env.PANIC_SUFFIX }}_BakaSU
          path: ./AnyKernel3/*
 
   upload_rekernel:
@@ -1922,6 +2009,9 @@ jobs:
             FEATURES="${FEATURES}- ✅ 二代风驰 (sched_ext + 内置 hmbird_II，需配合 HMBIRD_EXT dtbo 与用户态模块)"$'\n'
           elif [ "${{ github.event.inputs.enable_scx }}" = "true" ] || [ "${{ github.event.inputs.enable_droidspaces }}" = "true" ]; then
             FEATURES="${FEATURES}- ✅ 完美风驰 (SCX)"$'\n'
+          fi
+          if [ "${{ github.event.inputs.enable_memcomp }}" = "true" ]; then
+            FEATURES="${FEATURES}- ✅ memcomp 实验性内存压缩（ZRAM/ZSWAP 关闭，默认 zstd，只读 sysfs）"$'\n'
           fi
           if [ "${{ github.event.inputs.enable_bbg }}" = "true" ]; then
             FEATURES="${FEATURES}- ✅ BBG 基带守护"$'\n'
