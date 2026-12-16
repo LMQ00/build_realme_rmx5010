@@ -992,6 +992,30 @@ jobs:
             --vmlinux out/vmlinux --crc-table "$CRC_TABLE" \
             --image out/arch/arm64/boot/Image --check
 
+      - name: 🔧 Align game_opt tracepoint export CRCs (对齐原厂 game_opt.ko)
+        if: ${{ env.ENABLE_HMBIRD_EXT == 'true' }}
+        run: |
+          set -euo pipefail
+          export PATH="$GITHUB_WORKSPACE/kernel_workspace/clang18/bin:$GITHUB_WORKSPACE/kernel_workspace/build-tools/bin:$PATH"
+          cd kernel_workspace/common
+          CRC_TABLE="$GITHUB_WORKSPACE/patch/sched_ext/vendor_gameopt_crc.tsv"
+          OBJCOPY=$(command -v llvm-objcopy || command -v llvm-objcopy-18 || true)
+          [ -n "$OBJCOPY" ] || { echo "::error::找不到 llvm-objcopy（clang18 工具链）"; exit 1; }
+          # 原厂 oplus_bsp_sched_ext.ko 定义这两个 hook 时算出的 genksyms CRC
+          # 与本树 vmlinux 声明不同；game_opt.ko 的 __versions 认原厂值。
+          # 只改 __kcrctab_gpl 的 4 字节 CRC，不改符号地址/代码。
+          python3 "$GITHUB_WORKSPACE/tools/walt/align_export_crc.py" \
+            --vmlinux out/vmlinux --crc-table "$CRC_TABLE" --dry-run
+          python3 "$GITHUB_WORKSPACE/tools/walt/align_export_crc.py" \
+            --vmlinux out/vmlinux --crc-table "$CRC_TABLE"
+          # 不能重新 make Image：vmlinux 目标带 FORCE，会重新 link 覆盖刚写的
+          # __kcrctab。按 arch/arm64/boot/Makefile 同组 flags 从 vmlinux 重新出 Image。
+          "$OBJCOPY" -O binary -R .note -R .note.gnu.build-id -R .comment -S \
+            out/vmlinux out/arch/arm64/boot/Image
+          python3 "$GITHUB_WORKSPACE/tools/walt/align_export_crc.py" \
+            --vmlinux out/vmlinux --crc-table "$CRC_TABLE" \
+            --image out/arch/arm64/boot/Image --check
+
       - name: 🧪 Check hmbird symbols (核对风驰符号)
         if: ${{ env.ENABLE_SCX == 'true' && env.ENABLE_HMBIRD_EXT != 'true' }}
         run: |
@@ -1052,6 +1076,31 @@ jobs:
             echo "::error::WALT sched_lpm_disallowed_time 没有调用 lpm disallow hook"
             exit 1
           }
+          # 原厂 oplus_bsp_game_opt.ko 需要这两个 tracepoint 符号，否则模块
+          # 拒收、/proc/game_opt 不建立、gameopt 侧 FreqControl 立即失败退出。
+          for s in __tracepoint_android_vh_scx_select_cpu_dfl \
+                   __tracepoint_android_vh_check_preempt_curr_scx; do
+            for pat in " $s$" " __ksymtab_$s$"; do
+              if ! grep -q "$pat" out/System.map; then
+                echo "::error::System.map 缺少 $s 导出（game_opt_hooks.patch 没应用？）"
+                exit 1
+              fi
+            done
+            grep " $s$" out/System.map
+          done
+          grep -q 'trace_android_vh_scx_select_cpu_dfl(p, &gameopt_cpu)' kernel/sched/ext.c || {
+            echo "::error::ext.c 的 scx_select_cpu_dfl 没有调用 game_opt select hook"
+            exit 1
+          }
+          grep -q 'trace_android_vh_check_preempt_curr_scx(rq, p, wake_flags, &preempt)' kernel/sched/ext.c || {
+            echo "::error::ext.c 的 wakeup_preempt_scx 没有调用 game_opt preempt hook"
+            exit 1
+          }
+          # CRC 必须等于原厂 game_opt.ko __versions 里的值（vmlinux 与最终 Image）。
+          python3 "$GITHUB_WORKSPACE/tools/walt/align_export_crc.py" \
+            --vmlinux out/vmlinux \
+            --crc-table "$GITHUB_WORKSPACE/patch/sched_ext/vendor_gameopt_crc.tsv" \
+            --image out/arch/arm64/boot/Image --check
           if ! grep -qx "CONFIG_OPLUS_BSP_SCHED_EXT=y" out/.config; then
             echo "::error::CONFIG_OPLUS_BSP_SCHED_EXT 不是 y，hmbird_II 没编进 vmlinux"
             exit 1

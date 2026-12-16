@@ -113,6 +113,11 @@ CI 里用 `enable_hmbird_ext=true` 走这条路径（同时跳过 Ace 6）。
   vendor_boot 里按 stock 树构建、`module_layout`/CRC 不一致的 KO
   （ufs/iommu/clk/pinctrl 等首阶段模块）以 taint 方式继续加载，而不是
   `-ENOEXEC` 直接拒绝；**这是有意的 ABI 取舍，不是“ABI 兼容”**；
+- `game_opt_hooks.patch` + CI `vendor_gameopt_crc.tsv` CRC 对齐补上原厂
+  `oplus_bsp_game_opt.ko` 需要的 `android_vh_scx_select_cpu_dfl` /
+  `android_vh_check_preempt_curr_scx` 两个 tracepoint（含调用点）；用户态
+  KernelSU 模块在 post-fs-data/run.sh 显式 insmod 原厂 game_opt.ko，恢复
+  `/proc/game_opt/cpu_max_freq`、`cpu_min_freq` 等节点；
 - 关闭 `CONFIG_HMBIRD_SCHED`，避免 in-tree hmbird 的 `hmbird`/`scx`
   governor 和 `/proc/sys/hmbird_II` 与 hmbird_II 抢注册。
 

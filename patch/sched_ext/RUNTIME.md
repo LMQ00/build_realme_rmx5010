@@ -768,6 +768,52 @@ task*、hb_sched_switch 是 bool+4 参），说明该检查不是只查名字。
 - sysctl 的 scene conflict 路径只告警并跳过（不覆盖 CameraScene 的 bit62），
   未复刻 stock KO 的“clear scene”特殊写法。
 
+### 5.12 game_opt 所需 tracepoint 与 /proc/game_opt 恢复（2026-12-16）
+
+背景：SELinux 修复后 gameopt-service（`hal_gameopt_oplus_aidl`）能绑定
+manager 并发 hmbird type=1，但 FreqControl 因为 `/proc/game_opt` 不存在而失败，
+gameopt 侧立即发 type=2 退出（非 5s 看门狗），`/proc/game_opt/cpu_max_freq`、
+`cpu_min_freq` 节点也缺失。厂商 `oplus_bsp_game_opt.ko` 的 189 个 UND 中只缺
+`__tracepoint_android_vh_check_preempt_curr_scx` 和
+`__tracepoint_android_vh_scx_select_cpu_dfl`；原厂由
+`oplus_bsp_sched_ext.ko` 提供，而本内核用内置 hmbird_II 取代它。
+
+本轮补齐：
+
+- `patch/sched_ext/game_opt_hooks.patch`：在 `include/trace/hooks/sched.h` 增加
+  两个 `DECLARE_HOOK` 并在 `kernel/sched/vendor_hooks.c` 导出
+  `EXPORT_TRACEPOINT_SYMBOL_GPL`；参数按原厂 sched_ext 反汇编调用点：
+  `android_vh_scx_select_cpu_dfl(struct task_struct *p, int *cpu)`、
+  `android_vh_check_preempt_curr_scx(struct rq *rq, struct task_struct *p,
+  int wake_flags, int *preempt)`。
+- `core/ext.c`：`scx_select_cpu_dfl()` 在 RCU 保护下询问 game_opt 的
+  首选 CPU（检查 online/active/p->cpus_ptr 后才采用），
+  `wakeup_preempt_scx()` 询问 `preempt` 并 `resched_curr(rq)`；未加载
+  game_opt 时 tracepoint 静态键关闭，默认选核/抢占行为不变。
+- `patch/sched_ext/vendor_gameopt_crc.tsv`：记录原厂 game_opt.ko `__versions`
+  的期望 CRC：两个 game_opt tracepoint 为 `0x76ea25e7`/`0x890e50b1`，
+  已存在的 lpm hook 为 `0xe6d5ecb8`。本树 genksyms 对前两个算出
+  `0x88476e06`/`0xd8535ade`，所以 CI 在链接后运行
+  `tools/walt/align_export_crc.py --crc-table patch/sched_ext/vendor_gameopt_crc.tsv`
+  改写 `__kcrctab_gpl` 的 4 字节 CRC，再用 llvm-objcopy 从改写后的 vmlinux
+  生成 Image，并在 Check sched_ext symbols 里 `--check` vmlinux 与 Image。
+- 用户态模块 `hmbird_userspace` 的 `post-fs-data.sh`/`run.sh` 显式
+  `insmod /vendor_dlkm/lib/modules/oplus_bsp_game_opt.ko`（兼容
+  `/vendor/lib/modules/...`），不经 modprobe，不加载冲突的厂商
+  `oplus_bsp_sched_ext.ko`；`sepolicy.rule` 保留 3240e2d 的 gameopt find /
+  binder call transfer 与 KernelSU 无冒号语法修复；`customize.sh` 检查两个
+  tracepoint 符号；`verify_hmbird.sh` 增加 game_opt 只读检查
+  （`/sys/module/oplus_bsp_game_opt`、`/proc/game_opt`、
+  `/proc/game_opt/cpu_max_freq`、`cpu_min_freq`）。
+
+真机仍需验证：显式 insmod 后 dmesg 无 `Unknown symbol`/CRC 拒收、
+`/proc/game_opt` 与 `cpu_max_freq`/`cpu_min_freq` 节点出现、gameopt 绑定
+hmbird 后不再立即 type=2、FreqControl watchdog 不再 `write freq failed Bad
+file descriptor`、attach 窗口内 `scx_enabled` 维持且无新的调度异常。若
+game_opt 仍缺依赖模块（memlat/oplus_bsp_kpie/qcom_lpm 等），先看
+`/data/adb/modules/hmbird_userspace/game_opt.log` 与 dmesg 的 Unknown symbol；
+不要为了加载 game_opt 而 insmod 冲突的厂商 `oplus_bsp_sched_ext.ko`。
+
 ## 6. 现有 FLASH.md 验证项的边界
 
 `FLASH.md` 第 3 节的检查只能证明“内置 hmbird_II 初始化 + 控制面出现 +

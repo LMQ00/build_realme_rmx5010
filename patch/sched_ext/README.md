@@ -15,6 +15,9 @@ patch/sched_ext/
 ├── vendor_ko_force_load.patch      # check_version() 的 CRC mismatch 改为强制加载（taint）
 ├── bpf_core_kfuncs.patch           # 6.6 补 bpf_iter_bits*/bpf_cpumask_weight（hmbird BPF 调度器要用）
 ├── verifier_subprog_args.patch     # 6.6 补 6.12 的静态子程序指针参数 / 子程序 RCU 退出语义
+├── lpm_disallow_hook.patch         # 17.0 LPM 消费 hook（android_vh_scx_sched_lpm_disallowed_time）
+├── game_opt_hooks.patch            # 原厂 game_opt.ko 需要的两个 scx tracepoint 声明与导出
+├── vendor_gameopt_crc.tsv          # 原厂 game_opt.ko 的 __versions 期望 CRC 表
 ├── core/                           # 新增的 6.12 文件
 │   ├── ext.c                       # 6.12 kernel/sched/ext.c
 │   ├── kernel_sched_ext.h          # 6.12 kernel/sched/ext.h
@@ -56,6 +59,15 @@ patch/walt612/                      # 6.12 kernel/sched/walt 进树，取代厂�
 7.1 用 `verifier_subprog_args.patch` 补 6.12 的两条 verifier 语义：静态
    子程序可按 BTF 类型接收指针参数；RCU/spin lock 只在最外层退出检查。
    v2 的 `multimedia_select_cpu` 和 `hmbird_II` 子程序缺这两条会 -22。
+7.1a 用 `lpm_disallow_hook.patch` 补 `android_vh_scx_sched_lpm_disallowed_time`；
+   用 `game_opt_hooks.patch` 补原厂 `oplus_bsp_game_opt.ko` 注册的
+   `android_vh_scx_select_cpu_dfl` 与 `android_vh_check_preempt_curr_scx`
+   声明并在 `kernel/sched/vendor_hooks.c` 导出；core/ext.c 在
+   `scx_select_cpu_dfl()` 里询问首选取核、在 `wakeup_preempt_scx()` 里询问
+   是否立即抢占。原厂 sched_ext KO 与本树 genksyms 算出的两个
+   `__tracepoint_*` CRC 不同，CI 在链接后用
+   `tools/walt/align_export_crc.py --crc-table patch/sched_ext/vendor_gameopt_crc.tsv`
+   对齐 `__kcrctab_gpl` 并重新 objcopy 出 Image（同时 `--check` vmlinux/Image）。
 7.2 WALT 共存不再走 hook guard，改为把 6.12 WALT 源码并进内核：
    `patch/walt612/apply_walt612.sh` 在 `apply_sched_ext.sh` 之后执行，
    安装 `kernel/sched/walt/`、打开 `CONFIG_SCHED_WALT=y` 与
@@ -401,6 +413,55 @@ balance 循环在 `scx_switched_all()` 时跳过 fair。idle-kick 的
 `SCX_KICK_IDLE` 实现保留（top-app boost 路径语义正确）。根因证据、反汇编
 对位、验证路径与残留风险见
 [SCX_DISPATCH_STARVE.md](SCX_DISPATCH_STARVE.md)。
+
+## game_opt tracepoint（2026-12-16）
+
+真机 SELinux 修复后 gameopt 能发 hmbird type=1，但 FreqControl 因
+`/proc/game_opt` 不存在失败并立即发 type=2 detach。根因链：
+
+- 原厂 `oplus_bsp_game_opt.ko` 的 189 个 UND 中只缺
+  `__tracepoint_android_vh_scx_select_cpu_dfl` 与
+  `__tracepoint_android_vh_check_preempt_curr_scx`；这两个在原厂由
+  `oplus_bsp_sched_ext.ko` 定义并导出，内置 hmbird_II 取代厂商 sched_ext
+  后缺失。
+- 本目录用 `game_opt_hooks.patch` 在 `include/trace/hooks/sched.h` 补
+  `DECLARE_HOOK`，在 `kernel/sched/vendor_hooks.c` 用
+  `EXPORT_TRACEPOINT_SYMBOL_GPL` 导出；`core/ext.c` 的
+  `scx_select_cpu_dfl()` 消费 `(task_struct *p, int *cpu)`，
+  `wakeup_preempt_scx()` 消费 `(struct rq *rq, struct task_struct *p,
+  int wake_flags, int *preempt)`。厂商 game_opt 注册的 probe 参数位置与
+  原厂 sched_ext 调用点一致。
+- CRC：原厂 `oplus_bsp_game_opt.ko` 的 `__versions` 期望
+  `__tracepoint_android_vh_scx_select_cpu_dfl=0x76ea25e7`、
+  `__tracepoint_android_vh_check_preempt_curr_scx=0x890e50b1`；本树 genksyms
+  算出 `0x88476e06`/`0xd8535ade`（与 lpm hook 一样受声明/配置影响）。
+  `vendor_gameopt_crc.tsv` 记录期望值，CI 的 “Align game_opt tracepoint export
+  CRCs” 步骤只改写 `__kcrctab_gpl` 的 4 字节 CRC 并用 llvm-objcopy 从改写后的
+  vmlinux 重新生成 Image，再由 `Check sched_ext symbols` 的 `--check` 同时校验
+  vmlinux 与 Image。不要把 `make Image` 放在改写之后（会重新 link 覆盖）。
+- 加载：原厂 `vendor_dlkm/lib/modules/modules.dep` 里 game_opt 依赖
+  `oplus_bsp_sched_ext`，libmodprobe 可能因同名依赖失败而跳过 game_opt。
+  KernelSU 用户态模块 `hmbird_userspace` 的 `post-fs-data.sh` 与 `run.sh`
+  现在绕过 modprobe，显式 `insmod` 原厂
+  `/vendor_dlkm/lib/modules/oplus_bsp_game_opt.ko`（兼容
+  `/vendor/lib/modules/oplus_bsp_game_opt.ko`），**不加载**冲突的厂商
+  `oplus_bsp_sched_ext.ko`；`initrc` 服务增加 `SYS_MODULE` 能力，日志见
+  `/data/adb/modules/hmbird_userspace/game_opt.log`。
+- 模块模板的 `sepolicy.rule` 保留 3240e2d 的修复：KernelSU 语法
+  `allow ... dir/file ...`（无冒号），以及
+  `allow hal_gameopt_oplus_aidl default_android_service service_manager find;`、
+  `allow hal_gameopt_oplus_aidl ksu binder { call transfer };`、
+  `allow ksu hal_gameopt_oplus_aidl binder { call transfer };`；避免新整包覆盖
+  设备上已应用的最小 SELinux 修复。
+- 真机待验证（本轮不改设备）：`insmod` 后 dmesg 无 `Unknown symbol` /
+  `disagrees about version of symbol __tracepoint_*`；
+  `/sys/module/oplus_bsp_game_opt` 出现；`/proc/game_opt/cpu_max_freq`、
+  `/proc/game_opt/cpu_min_freq`（及 `/proc/game_opt` 其他节点）可读；gameopt
+  绑定 hmbird 后不再因 `/proc/game_opt` 缺失退出，FreqControl watchdog 恢复，
+  `scx_enabled` 在 attach 窗口内保持；`tools/hmbird/verify_hmbird.sh` 新增
+  game_opt 一节应全 PASS。注意：如果厂商 sched_ext 之前被加载/残留，先确认
+  `/sys/kernel/btf/oplus_bsp_sched_ext` 与 `/sys/module/oplus_bsp_sched_ext/sections`
+  不存在。
 
 ## 风险（必读）
 
