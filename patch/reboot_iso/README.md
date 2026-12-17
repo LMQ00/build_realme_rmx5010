@@ -64,7 +64,7 @@
 |---|---|---|---|---|
 | `baseline-d-cloud` | `none` | `true` | EXT (`9364ec93…`) | 对照（与崩溃内核等价） |
 | `no-cloud-spoof` | `none` | `false` | EXT | 去云控项目号伪装（纯 D） |
-| `no-ext-dtbo` | `none` | `true` | OGKI-only (`fae3baf7…`) | 只换无 `HMBIRD_EXT` 的 dtbo，`hmbird_II` 不初始化 |
+| `no-ext-dtbo` | `none` | `true` | OGKI-only (`c433791b…`) | 只换无 `HMBIRD_EXT` 的 dtbo，`hmbird_II` 不初始化 |
 | `no-hmbird-init` | `no-hmbird-init` | `true` | EXT | `hmbird_common_init()` 入口直接返回 |
 | `no-shadow-tick` | `no-shadow-tick` | `true` | EXT | 只跳过 `hmbird_shadow_tick_init()` 的 3 个常驻 hook |
 | `no-hmbird-hooks` | `no-hmbird-hooks` | `true` | EXT | 跳过 shadow-tick + hmbird_II 全部 `register_trace_*` |

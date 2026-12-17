@@ -27,7 +27,9 @@ accept = importlib.util.module_from_spec(spec2)
 spec2.loader.exec_module(accept)
 
 EXT_DTBO_SHA256 = accept.EXPECTED_DTBO_SHA256
-OGKI_ONLY_DTBO_SHA256 = "fae3baf77f1760f6eb778e7f883d2ab5365d4ab5f7b3b6f4e3ce8209085cba4b"
+# 由原厂 dtbo.img（19967135…）注入 version_type=HMBIRD_OGKI、不注入
+# config_type、按 dtc 1.7.1 重算 AVBf/hash descriptor 后的整分区镜像。
+OGKI_ONLY_DTBO_SHA256 = "c433791b4f81026fe2140aaccab492ab3b3cdd8603e6575be5e9eccf194bcb5a"
 DTBO_BYTES = 25165824
 
 VARIANTS = {
@@ -48,8 +50,8 @@ VARIANTS = {
         "test_order": "第 1 步（先验证云控伪装是否参与）。",
     },
     "no-ext-dtbo": {
-        "title": "D+云控 + 无 HMBIRD_EXT 的旧 dtbo（HMBIRD_OGKI only）",
-        "one_change": "相对 D+云控崩溃基线只把 dtbo 换成 fae3baf7…（无 HMBIRD_EXT）：内核 D+云控与 AK3 完全不变，仅 hmbird_II 因 DT config_type 缺失不初始化。",
+        "title": "D+云控 + 无 HMBIRD_EXT 的 dtbo（HMBIRD_OGKI only）",
+        "one_change": "相对 D+云控崩溃基线只把 dtbo 换成无 HMBIRD_EXT 的 HMBIRD_OGKI-only 镜像（0x6018 两个 entry 只有 version_type，无 config_type；由原厂 dtbo 重新注入并更新 AVB 摘要）：内核 D+云控与 AK3 完全不变，仅 hmbird_II 因 DT config_type 缺失不初始化。",
         "isolation": "none",
         "cloud_spoof": "y",
         "dtbo_kind": "ogki-only",
@@ -190,7 +192,7 @@ def render_readme(out, ctx):
         "- `REBOOT_ISOLATION`：`%s`" % meta["isolation"],
         "- dtbo：`%s`，%s"
         % (dtbo_name, "含 `config_type=HMBIRD_EXT`" if meta["dtbo_kind"] == "ext"
-           else "只有 `version_type=HMBIRD_OGKI`，无 `config_type`（旧 dtbo，旧 sha `fae3baf7…`）"),
+           else "只有 `version_type=HMBIRD_OGKI`，无 `config_type`（sha `c433791b…`）"),
         "- CI 出处：run `%s` / branch `%s` / commit `%s`"
         % (ctx["ci"]["run"], ctx["ci"]["branch"], ctx["ci"]["commit"]),
         "",
@@ -328,7 +330,7 @@ def main(argv=None):
     ap.add_argument("--variant", required=True, choices=sorted(VARIANTS))
     ap.add_argument("--ak3", required=True, help="对应变体的 AK3 zip")
     ap.add_argument("--dtbo", required=True,
-                    help="已校验 dtbo 镜像：EXT 用 9364ec93…，无 EXT 用旧 fae3baf7…")
+                    help="已校验 dtbo 镜像：EXT 用 9364ec93…，无 EXT 用 c433791b…")
     ap.add_argument("--ci-run", required=True)
     ap.add_argument("--ci-branch", required=True)
     ap.add_argument("--ci-commit", required=True)
