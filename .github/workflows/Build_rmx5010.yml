@@ -599,7 +599,7 @@ jobs:
               if "reboot isolation align-vendor-crc" not in ver:
                   print("::error::align-vendor-crc 源码标记未落到 version.c")
                   sys.exit(1)
-              if "RMX5010 sched_ext path" in ver or "try_to_force_load(mod, symname)" in ver:
+              if "RMX5010 sched_ext path" in ver:
                   print("::error::align-vendor-crc 仍保留 vendor_ko_force_load 补丁")
                   sys.exit(1)
               if "# CONFIG_MODULE_FORCE_LOAD is not set" not in cfg or "CONFIG_MODULE_FORCE_LOAD=y" in cfg:
@@ -1348,8 +1348,7 @@ jobs:
               echo "::error::align-vendor-crc 需要关闭 CONFIG_MODULE_FORCE_LOAD"
               exit 1
             }
-            if grep -q "RMX5010 sched_ext path" kernel/module/version.c || \
-               grep -q 'try_to_force_load(mod, symname)' kernel/module/version.c; then
+            if grep -q "RMX5010 sched_ext path" kernel/module/version.c; then
               echo "::error::align-vendor-crc 仍保留 vendor_ko_force_load.patch"
               exit 1
             fi

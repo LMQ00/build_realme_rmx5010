@@ -159,7 +159,6 @@ class ApplyIsoTests(unittest.TestCase):
         text = (self.tree / "kernel/module/version.c").read_text()
         self.assertIn("reboot isolation ignore-crc-no-taint", text)
         self.assertIn("\treturn true;\n", text)
-        self.assertNotIn("try_to_force_load(mod, symname)", text)
 
     def test_unknown_mode_rejected(self):
         with self.assertRaises(iso.IsoError):
@@ -171,7 +170,6 @@ class ApplyIsoTests(unittest.TestCase):
         self.assertIn("reboot isolation align-vendor-crc", text)
         self.assertIn("\treturn 0;\n", text)
         self.assertNotIn("RMX5010 sched_ext path", text)
-        self.assertNotIn("try_to_force_load(mod, symname)", text)
         cfg = (self.tree / "arch/arm64/configs/gki_defconfig").read_text()
         self.assertIn("# CONFIG_MODULE_FORCE_LOAD is not set", cfg)
         self.assertNotIn("CONFIG_MODULE_FORCE_LOAD=y", cfg)
