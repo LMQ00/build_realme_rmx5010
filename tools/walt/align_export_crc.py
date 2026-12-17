@@ -149,7 +149,7 @@ def crctab_section(elf, secname):
     return sec
 
 
-def align(elf, table, write, quiet=False):
+def align(elf, table, write, quiet=False, allow_missing=False):
     # 符号实际落在 __ksymtab 还是 __ksymtab_gpl 以 vmlinux 为准；TSV 的第三列
     # 只记录厂商 KO 的归属，不作为匹配条件（sched_ravg_window 在厂商侧是
     # 非 GPL，in-tree 已按同一 license 导出）。
@@ -164,12 +164,20 @@ def align(elf, table, write, quiet=False):
             index[name] = (secname, idx)
 
     missing = [name for name, _, _ in table if name not in index]
-    if missing:
+    if missing and not allow_missing:
         die("CRC 表里有符号不在 vmlinux 的 __ksymtab 中：%s" % "、".join(missing))
+    if missing and not quiet:
+        sample = "、".join(missing[:8])
+        print("skip %d 个不在 vmlinux __ksymtab 中的符号（由厂商/系统模块自行提供）：%s%s"
+              % (len(missing), sample, "…" if len(missing) > 8 else ""))
 
     mismatches = []
     patched = 0
     for name, crc, _ in table:
+        if name not in index:
+            if allow_missing:
+                continue
+            die("CRC 表里有符号不在 vmlinux 的 __ksymtab 中：%s" % name)
         secname, idx = index[name]
         crc_sec = crctab_section(elf, secname.replace("ksymtab", "kcrctab"))
         off = crc_sec["offset"] + idx * 4
@@ -188,7 +196,7 @@ def align(elf, table, write, quiet=False):
     return mismatches, patched
 
 
-def verify_image(elf, table, image_path):
+def verify_image(elf, table, image_path, allow_missing=False):
     """确认最终 Image（objcopy -O binary 的平铺镜像）里也是对齐后的 CRC。"""
     image = pathlib.Path(image_path).read_bytes()
     base = min(seg["vaddr"] for seg in elf.segments if seg["type"] == PT_LOAD)
@@ -199,6 +207,10 @@ def verify_image(elf, table, image_path):
             index[name] = (crc_sec, idx)
     mismatches = []
     for name, crc, _ in table:
+        if name not in index:
+            if allow_missing:
+                continue
+            die("CRC 表里有符号不在 vmlinux 的 __ksymtab 中：%s" % name)
         crc_sec, idx = index[name]
         off = crc_sec["addr"] + idx * 4 - base
         if off < 0 or off + 4 > len(image):
@@ -219,14 +231,17 @@ def main():
     ap.add_argument("--check", action="store_true",
                     help="只读自证：有差异或缺失就返回非零")
     ap.add_argument("--dry-run", action="store_true", help="只打印差异，不写文件")
+    ap.add_argument("--allow-missing", action="store_true",
+                    help="跳过不在 vmlinux __ksymtab 中的表项（由厂商/系统模块自行提供的符号）")
     args = ap.parse_args()
 
     elf = Elf(args.vmlinux)
     table = load_crc_table(args.crc_table)
     write = not args.check and not args.dry_run
-    mismatches, patched = align(elf, table, write=write)
+    mismatches, patched = align(elf, table, write=write, allow_missing=args.allow_missing)
     if args.image:
-        image_mismatches = verify_image(elf, table, args.image)
+        image_mismatches = verify_image(elf, table, args.image,
+                                        allow_missing=args.allow_missing)
         if image_mismatches:
             for name, got, want, off in image_mismatches:
                 print("%-42s Image[0x%x] 0x%08x != 0x%08x" % (name, off, got, want))
@@ -234,8 +249,8 @@ def main():
                 % (len(image_mismatches), args.image))
     if args.check:
         if mismatches:
-            die("%d 个导出 CRC 与厂商 sched-walt.ko 不一致" % len(mismatches))
-        print("ok: %d 个导出 CRC 与厂商 sched-walt.ko 一致%s"
+            die("%d 个导出 CRC 与厂商模块记录不一致" % len(mismatches))
+        print("ok: %d 个导出 CRC 与厂商模块记录一致%s"
               % (len(table), "（vmlinux 与 Image）" if args.image else ""))
     elif write:
         print("ok: 改写 %d 项，%d 项已一致（%s）"

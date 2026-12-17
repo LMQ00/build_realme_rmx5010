@@ -95,6 +95,10 @@ on:
           - no-hmbird-hooks
           - guard-scx-hooks
           - ignore-crc-no-taint
+          - align-vendor-crc
+          - force-load-stage1-only
+          - sched-ext-only
+          - walt-only
 
       enable_memcomp:
         description: "添加 memcomp 实验性内存压缩（强制关闭 ZRAM/ZSWAP；与 LZ4KDS 侧载模块互斥，跳过该模块构建）"
@@ -174,6 +178,7 @@ jobs:
           python3 -m py_compile tools/dtbo/patch_hmbird_dtbo.py
           python3 -m py_compile tools/flash/build_flash_kit.py
           python3 -m py_compile tools/flash/build_reboot_iso_kit.py
+          python3 -m py_compile tools/flash/build_reboot_next_kit.py
           python3 -m py_compile patch/reboot_iso/apply_iso.py
           python3 -m py_compile tools/hmbird/build_userspace_module.py
           python3 -m py_compile tools/hmbird/check_btf_tracepoints.py
@@ -520,18 +525,19 @@ jobs:
           bash "$GITHUB_WORKSPACE/patch/fengchi/apply_ace6_hmbird.sh" "$(pwd)/common"
 
       - name: 🔧 Apply hmbird_II sched_ext backport (二代风驰)
-        if: ${{ env.ENABLE_HMBIRD_EXT == 'true' }}
+        if: ${{ env.ENABLE_HMBIRD_EXT == 'true' && env.REBOOT_ISOLATION != 'walt-only' }}
         run: |
           set -euo pipefail
           cd kernel_workspace
           bash "$GITHUB_WORKSPACE/patch/sched_ext/apply_sched_ext.sh" "$(pwd)/common"
 
       - name: 🔧 Port 6.12 WALT into tree (WALT × sched_ext 共存)
-        if: ${{ env.ENABLE_HMBIRD_EXT == 'true' }}
+        if: ${{ env.ENABLE_HMBIRD_EXT == 'true' && env.REBOOT_ISOLATION != 'sched-ext-only' }}
         env:
           WALT_INIT_ONLY: ${{ env.WALT_INIT_MODE == 'init-only' && '1' || '0' }}
           WALT_SEG_DISABLE: ${{ env.WALT_SEG_DISABLE }}
           PANIC_CAPTURE: ${{ env.PANIC_CAPTURE }}
+          WALT_ALLOW_NO_EXT: ${{ env.REBOOT_ISOLATION == 'walt-only' && '1' || '0' }}
         run: |
           set -euo pipefail
           cd kernel_workspace
@@ -582,15 +588,72 @@ jobs:
               "guard-scx-hooks": ("kernel/sched/ext.c", "reboot isolation guard-scx-hooks"),
               "ignore-crc-no-taint": ("kernel/module/version.c", "reboot isolation ignore-crc-no-taint"),
           }
-          if mode != "none":
+          cfg = open("arch/arm64/configs/gki_defconfig", encoding="utf-8").read()
+          if mode in checks:
               path, marker = checks[mode]
-              body = open(path, encoding="utf-8").read()
-              if marker not in body:
+              if marker not in open(path, encoding="utf-8").read():
                   print("::error::隔离模式 %s 的源码标记未落到 %s" % (mode, path))
                   sys.exit(1)
-          elif any(marker in open(path, encoding="utf-8", errors="replace").read()
-                   for path, marker in checks.values()):
-              print("::error::reboot_isolation=none 但内核树里残留隔离标记")
+          elif mode == "align-vendor-crc":
+              ver = open("kernel/module/version.c", encoding="utf-8").read()
+              if "reboot isolation align-vendor-crc" not in ver:
+                  print("::error::align-vendor-crc 源码标记未落到 version.c")
+                  sys.exit(1)
+              if "RMX5010 sched_ext path" in ver or "try_to_force_load(mod, symname)" in ver:
+                  print("::error::align-vendor-crc 仍保留 vendor_ko_force_load 补丁")
+                  sys.exit(1)
+              if "# CONFIG_MODULE_FORCE_LOAD is not set" not in cfg or "CONFIG_MODULE_FORCE_LOAD=y" in cfg:
+                  print("::error::align-vendor-crc 需要 gki_defconfig 关闭 CONFIG_MODULE_FORCE_LOAD")
+                  sys.exit(1)
+          elif mode == "force-load-stage1-only":
+              ver = open("kernel/module/version.c", encoding="utf-8").read()
+              if ("reboot isolation force-load-stage1-only" not in ver or
+                      "hmbird_iso_stage1_module(info->name)" not in ver or
+                      "RMX5010 sched_ext path" not in ver):
+                  print("::error::force-load-stage1-only 的 version.c 形状不对")
+                  sys.exit(1)
+              if "CONFIG_MODULE_FORCE_LOAD=y" not in cfg:
+                  print("::error::force-load-stage1-only 需要 CONFIG_MODULE_FORCE_LOAD=y")
+                  sys.exit(1)
+          elif mode == "sched-ext-only":
+              if not os.path.isfile("kernel/sched/ext.c") or not os.path.isfile("drivers/oplus/sched_ext/main.c"):
+                  print("::error::sched-ext-only 缺少 sched_ext/hmbird_II 源码")
+                  sys.exit(1)
+              if os.path.exists("kernel/sched/walt"):
+                  print("::error::sched-ext-only 不应有 kernel/sched/walt")
+                  sys.exit(1)
+              if "CONFIG_SCHED_WALT=y" in cfg:
+                  print("::error::sched-ext-only 不应打开 CONFIG_SCHED_WALT")
+                  sys.exit(1)
+          elif mode == "walt-only":
+              if not os.path.isfile("kernel/sched/walt/Kconfig") or os.path.exists("kernel/sched/ext.c"):
+                  print("::error::walt-only 的 WALT/sched_ext 源码形状不对")
+                  sys.exit(1)
+              ver = open("kernel/module/version.c", encoding="utf-8").read()
+              if ("reboot isolation walt-only" not in ver or
+                      "RMX5010 sched_ext path" not in ver):
+                  print("::error::walt-only 的 version.c 形状不对")
+                  sys.exit(1)
+              for cfgline in ("CONFIG_MODULE_FORCE_LOAD=y", "CONFIG_SCHED_WALT=y",
+                              "CONFIG_WALT_COMPILE_ONLY=y", "CONFIG_WALT_NO_EXPORTS=y"):
+                  if cfgline not in cfg:
+                      print("::error::walt-only 缺少 %s" % cfgline)
+                      sys.exit(1)
+              if "CONFIG_OPLUS_FEATURE_SCHED_EXT=y" in cfg or "CONFIG_OPLUS_BSP_SCHED_EXT=y" in cfg:
+                  print("::error::walt-only 不应启用 sched_ext/hmbird_II 配置")
+                  sys.exit(1)
+          elif mode == "none":
+              residual = list(checks.values()) + [
+                  ("kernel/module/version.c", "reboot isolation align-vendor-crc"),
+                  ("kernel/module/version.c", "reboot isolation force-load-stage1-only"),
+                  ("kernel/module/version.c", "reboot isolation walt-only"),
+              ]
+              for path, marker in residual:
+                  if os.path.isfile(path) and marker in open(path, encoding="utf-8", errors="replace").read():
+                      print("::error::reboot_isolation=none 但内核树里残留隔离标记 %s（%s）" % (marker, path))
+                      sys.exit(1)
+          else:
+              print("::error::未知 reboot_isolation=%s" % mode)
               sys.exit(1)
           print("reboot isolation gates ok: mode=%s cloud_spoof=%s" % (mode, cloud))
           PY
@@ -1053,6 +1116,28 @@ jobs:
           ccache -s
       
 
+      - name: 🔧 Align all vendor KO CRCs (no force-load isolation)
+        if: ${{ env.ENABLE_HMBIRD_EXT == 'true' && env.REBOOT_ISOLATION == 'align-vendor-crc' }}
+        run: |
+          set -euo pipefail
+          export PATH="$GITHUB_WORKSPACE/kernel_workspace/clang18/bin:$GITHUB_WORKSPACE/kernel_workspace/build-tools/bin:$PATH"
+          cd kernel_workspace/common
+          OBJCOPY=$(command -v llvm-objcopy || command -v llvm-objcopy-18 || true)
+          [ -n "$OBJCOPY" ] || { echo "::error::找不到 llvm-objcopy（clang18 工具链）"; exit 1; }
+          TABLE="$GITHUB_WORKSPACE/patch/reboot_iso/vendor_ko_crc.tsv"
+          TOOL="$GITHUB_WORKSPACE/tools/walt/align_export_crc.py"
+          python3 "$TOOL" --vmlinux out/vmlinux --crc-table "$TABLE" --allow-missing --dry-run
+          python3 "$TOOL" --vmlinux out/vmlinux --crc-table "$TABLE" --allow-missing
+          # 不能 rm Image 再 make：vmlinux 目标带 FORCE，会重新 link 覆盖 CRC。
+          "$OBJCOPY" -O binary -R .note -R .note.gnu.build-id -R .comment -S \
+            out/vmlinux out/arch/arm64/boot/Image
+          python3 "$TOOL" --vmlinux out/vmlinux --crc-table "$TABLE" \
+            --allow-missing --image out/arch/arm64/boot/Image --check
+          grep -q ' __ksymtab_module_layout$' out/System.map || {
+            echo "::error::System.map 缺少 __ksymtab_module_layout，无法验证 module_layout CRC 对齐"
+            exit 1
+          }
+
       - name: 🔧 Align WALT export CRCs (变体 F：对齐厂商 sched-walt.ko)
         if: ${{ env.ENABLE_HMBIRD_EXT == 'true' && env.WALT_INIT_MODE == 'crc-align' }}
         run: |
@@ -1089,7 +1174,7 @@ jobs:
           done
 
       - name: 🧪 Check sched_ext symbols (核对 sched_ext 符号)
-        if: ${{ env.ENABLE_HMBIRD_EXT == 'true' }}
+        if: ${{ env.ENABLE_HMBIRD_EXT == 'true' && env.REBOOT_ISOLATION != 'sched-ext-only' && env.REBOOT_ISOLATION != 'walt-only' }}
         run: |
           set -euo pipefail
           cd kernel_workspace/common
@@ -1254,22 +1339,39 @@ jobs:
           PY
           # 让 stock vendor_boot 的首阶段 KO 能过 check_version()；缺了这两项，
           # ufs/iommu/clk/pinctrl 会被 module_layout 拒绝，/data 挂不上。
-          for cfg in "CONFIG_MODVERSIONS=y" "CONFIG_MODULE_FORCE_LOAD=y"; do
-            if ! grep -qx "$cfg" out/.config; then
-              echo "::error::out/.config 缺少 $cfg"
+          grep -qx "CONFIG_MODVERSIONS=y" out/.config || {
+            echo "::error::out/.config 缺少 CONFIG_MODVERSIONS=y"
+            exit 1
+          }
+          if [ "${REBOOT_ISOLATION:-none}" = "align-vendor-crc" ]; then
+            grep -qx '# CONFIG_MODULE_FORCE_LOAD is not set' out/.config || {
+              echo "::error::align-vendor-crc 需要关闭 CONFIG_MODULE_FORCE_LOAD"
+              exit 1
+            }
+            if grep -q "RMX5010 sched_ext path" kernel/module/version.c || \
+               grep -q 'try_to_force_load(mod, symname)' kernel/module/version.c; then
+              echo "::error::align-vendor-crc 仍保留 vendor_ko_force_load.patch"
               exit 1
             fi
-            grep -x "$cfg" out/.config
-          done
+            grep -q "reboot isolation align-vendor-crc" kernel/module/version.c || {
+              echo "::error::align-vendor-crc 源码标记缺失"
+              exit 1
+            }
+          else
+            grep -qx "CONFIG_MODULE_FORCE_LOAD=y" out/.config || {
+              echo "::error::out/.config 缺少 CONFIG_MODULE_FORCE_LOAD=y"
+              exit 1
+            }
+            if ! grep -q "RMX5010 sched_ext path" kernel/module/version.c; then
+              echo "::error::vendor_ko_force_load.patch 没应用"
+              exit 1
+            fi
+          fi
           if ! grep -qx "# CONFIG_HMBIRD_SCHED is not set" out/.config; then
             echo "::error::in-tree hmbird 没关，会和 hmbird_II 抢 governor"
             exit 1
           fi
           grep -x "# CONFIG_HMBIRD_SCHED is not set" out/.config
-          if ! grep -q "RMX5010 sched_ext path" kernel/module/version.c; then
-            echo "::error::vendor_ko_force_load.patch 没应用"
-            exit 1
-          fi
           awk '/randomized_struct_fields_end/{seen=1} /struct sched_ext_entity/ && /scx;/{if (seen) ok=1} END{exit ok?0:1}' \
             include/linux/sched.h || { echo "::error::task_struct.scx 不在结构体末尾"; exit 1; }
           # 没有 BPF 调度器时必须跳过 ext 类，否则 sched_init() 类顺序 BUG
@@ -1666,6 +1768,92 @@ jobs:
             done
           fi
 
+      - name: 🧪 Check next-round isolation symbols (核对 WALT/sched_ext 拆分变体)
+        if: ${{ env.ENABLE_HMBIRD_EXT == 'true' && (env.REBOOT_ISOLATION == 'sched-ext-only' || env.REBOOT_ISOLATION == 'walt-only') }}
+        run: |
+          set -euo pipefail
+          cd kernel_workspace/common
+          if [ "${REBOOT_ISOLATION}" = "sched-ext-only" ]; then
+            for s in ext_sched_class bpf_sched_ext_ops scx_pre_fork \
+                     hmbird_prepare_and_check hb_bpf_cfg_coefficient_get; do
+              grep -q " $s$" out/System.map || {
+                echo "::error::sched-ext-only System.map 缺少 $s"
+                exit 1
+              }
+            done
+            if grep -q ' walt_rq$' out/System.map; then
+              echo "::error::sched-ext-only 不应包含 in-tree WALT（walt_rq）"
+              exit 1
+            fi
+            [ -f kernel/sched/ext.c ] && [ -f drivers/oplus/sched_ext/main.c ] || {
+              echo "::error::sched-ext-only 缺 sched_ext/hmbird_II 源码"
+              exit 1
+            }
+            [ ! -d kernel/sched/walt ] || {
+              echo "::error::sched-ext-only 不应有 kernel/sched/walt"
+              exit 1
+            }
+            grep -q "RMX5010 sched_ext path" kernel/module/version.c || {
+              echo "::error::sched-ext-only 需要 vendor_ko_force_load 保持可开机"
+              exit 1
+            }
+            for cfg in 'CONFIG_MODVERSIONS=y' 'CONFIG_MODULE_FORCE_LOAD=y' \
+                       'CONFIG_SCHED_CLASS_EXT=y' 'CONFIG_OPLUS_BSP_SCHED_EXT=y' \
+                       '# CONFIG_HMBIRD_SCHED is not set'; do
+              grep -qx "$cfg" out/.config || {
+                echo "::error::sched-ext-only out/.config 缺少 $cfg"
+                exit 1
+              }
+            done
+            if grep -qx 'CONFIG_SCHED_WALT=y' out/.config; then
+              echo "::error::sched-ext-only 不应打开 CONFIG_SCHED_WALT"
+              exit 1
+            fi
+            echo "sched-ext-only gates ok: sched_ext core + hmbird_II, no in-tree WALT"
+          else
+            for s in walt_rq; do
+              grep -q " $s$" out/System.map || {
+                echo "::error::walt-only System.map 缺少 $s"
+                exit 1
+              }
+            done
+            for s in ext_sched_class bpf_sched_ext_ops; do
+              if grep -q " $s$" out/System.map; then
+                echo "::error::walt-only 不应包含 sched_ext 符号 $s"
+                exit 1
+              fi
+            done
+            [ -f kernel/sched/walt/Kconfig ] || {
+              echo "::error::walt-only 缺 kernel/sched/walt"
+              exit 1
+            }
+            [ ! -f kernel/sched/ext.c ] || {
+              echo "::error::walt-only 不应有 kernel/sched/ext.c"
+              exit 1
+            }
+            grep -q "RMX5010 sched_ext path" kernel/module/version.c || {
+              echo "::error::walt-only 需要 vendor_ko_force_load 保持可开机"
+              exit 1
+            }
+            grep -q "reboot isolation walt-only" kernel/module/version.c || {
+              echo "::error::walt-only version.c 标记缺失"
+              exit 1
+            }
+            for cfg in 'CONFIG_MODVERSIONS=y' 'CONFIG_MODULE_FORCE_LOAD=y' \
+                       'CONFIG_SCHED_WALT=y' 'CONFIG_WALT_COMPILE_ONLY=y' \
+                       'CONFIG_WALT_NO_EXPORTS=y' 'CONFIG_HMBIRD_SCHED=y'; do
+              grep -qx "$cfg" out/.config || {
+                echo "::error::walt-only out/.config 缺少 $cfg"
+                exit 1
+              }
+            done
+            if grep -qx 'CONFIG_OPLUS_BSP_SCHED_EXT=y' out/.config; then
+              echo "::error::walt-only 不应启用 CONFIG_OPLUS_BSP_SCHED_EXT"
+              exit 1
+            fi
+            echo "walt-only gates ok: in-tree WALT compile-only, no sched_ext/hmbird_II"
+          fi
+
       - name: 🧪 Check memcomp integration (核对内存压缩配置与符号)
         if: ${{ env.ENABLE_MEMCOMP == 'true' }}
         run: |
@@ -1847,6 +2035,20 @@ jobs:
           # GitHub artifact 会把 AnyKernel3/ 目录整体打成 AK3 zip，
           # 所以标记文件直接放进目录，不要试图找内层 zip。
           WALT_MODE="${WALT_INIT_MODE:-full}"
+          if [ "${REBOOT_ISOLATION:-none}" = "sched-ext-only" ]; then
+            WALT_MODE="none"
+          fi
+          CORE_WALT=yes
+          CORE_SCX=yes
+          CORE_HMBIRD=yes
+          FORCE_LOAD=all
+          CRC_ALIGN=none
+          if [ "${REBOOT_ISOLATION:-none}" = "sched-ext-only" ]; then CORE_WALT=no; fi
+          if [ "${REBOOT_ISOLATION:-none}" = "walt-only" ]; then CORE_SCX=no; CORE_HMBIRD=no; fi
+          if [ "${REBOOT_ISOLATION:-none}" = "align-vendor-crc" ]; then FORCE_LOAD=none; CRC_ALIGN=all; fi
+          if [ "${REBOOT_ISOLATION:-none}" = "force-load-stage1-only" ]; then FORCE_LOAD=stage1; fi
+          HMBIRD_BUILTIN=y
+          if [ "$CORE_HMBIRD" = "no" ]; then HMBIRD_BUILTIN=n; fi
           WALT_SEG_OFF=""
           case "$WALT_MODE" in
             skip-cycle-wait)
@@ -1856,7 +2058,7 @@ jobs:
               WALT_SEG_OFF=$(printf '%s' "${WALT_SEG_DISABLE:-}" | tr ', ' '\n\n' | sed '/^$/d' | paste -sd, -)
               ;;
           esac
-          printf 'hmbird_builtin=CONFIG_OPLUS_BSP_SCHED_EXT=y\n' \
+          printf 'hmbird_builtin=CONFIG_OPLUS_BSP_SCHED_EXT=%s\n' "$HMBIRD_BUILTIN" \
             > AnyKernel3/hmbird_builtin.txt
           printf 'walt_init_mode=%s\n' "$WALT_MODE" \
             >> AnyKernel3/hmbird_builtin.txt
@@ -1868,7 +2070,11 @@ jobs:
             >> AnyKernel3/hmbird_builtin.txt
           printf 'walt_crc_align=%s\n' "$([[ "$WALT_MODE" == "crc-align" ]] && echo y || echo n)" \
             >> AnyKernel3/hmbird_builtin.txt
-          printf 'walt_vendor_ko=%s\n' "$([[ "$WALT_MODE" == "no-exports" ]] && echo stock || echo hollow)" \
+          WALT_VENDOR_KO=hollow
+          if [ "$WALT_MODE" = "no-exports" ] || [ "${REBOOT_ISOLATION:-none}" = "sched-ext-only" ]; then
+            WALT_VENDOR_KO=stock
+          fi
+          printf 'walt_vendor_ko=%s\n' "$WALT_VENDOR_KO" \
             >> AnyKernel3/hmbird_builtin.txt
           printf 'walt_cycle_counter=%s\n' "$(echo ",$WALT_SEG_OFF," | grep -q ',cycle-counter,' && echo skipped || echo enabled)" \
             >> AnyKernel3/hmbird_builtin.txt
@@ -1879,6 +2085,9 @@ jobs:
           printf 'cloud_spoof=%s\n' "$([[ "${ENABLE_CLOUD_SPOOF:-false}" == "true" ]] && echo y || echo n)" \
             >> AnyKernel3/hmbird_builtin.txt
           printf 'reboot_isolation=%s\n' "${REBOOT_ISOLATION:-none}" \
+            >> AnyKernel3/hmbird_builtin.txt
+          printf 'core_walt=%s\ncore_sched_ext=%s\ncore_hmbird_ii=%s\nforce_load=%s\ncrc_align=%s\n' \
+            "$CORE_WALT" "$CORE_SCX" "$CORE_HMBIRD" "$FORCE_LOAD" "$CRC_ALIGN" \
             >> AnyKernel3/hmbird_builtin.txt
           if [ "${PANIC_CAPTURE:-0}" = "1" ]; then
             printf 'panic_capture_config=CONFIG_PANIC_ON_OOPS=y,CONFIG_PANIC_TIMEOUT=10,CONFIG_BOOTPARAM_SOFTLOCKUP_PANIC=y,CONFIG_BOOTPARAM_HUNG_TASK_PANIC=y\n' \

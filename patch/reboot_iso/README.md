@@ -100,3 +100,48 @@
 
 每步一旦确认“不崩”，就固定该结论再进入下一步；每次只刷一个变量对应的 AK3
 （及该变体所需的 dtbo），不要同时刷多个。
+
+
+## 第二轮：17:00 后新真机结果与 D core 拆分变体
+
+新真机结果（12-17 17:00 后）：用户已刷 **no-cloud-spoof 内核**（boot_a
+`f4d1fdda…`，cmdline `oplusboot.prjname=24600`）并刷回 **原厂 stock dtbo**
+（dtbo_a=`19967135…`，DT 无 `oplus,hmbird` 节点、`/proc/sys/hmbird_II`
+不存在、hmbird_userspace/lz4kds ABSENT），熄屏测试后仍自动重启
+（16:49:58 / 16:59:47 / 17:00:55 同款
+`QCOM Apps Watchdog bark → qcom_wdt_bark_handler → Handle a watchdog bite!`，
+异常计数到 `total_46_dump_45_pmic_1`）。因此：
+- 云控 `oplusboot.prjname` 伪装：排除；
+- `HMBIRD_EXT` dtbo / hmbird_II 初始化：排除；
+- hmbird_userspace / lz4kds / feeder：排除；
+- 剩余主因只能在 **D 内核补丁集本身**：`vendor_ko_force_load` + 694 模块
+  CRC/ABI 失配（1573 条 disagrees，含 qcom_wdt_core/gh_virt_wdt/
+  oplus_bsp_dfr_pmic_watchdog）、in-tree WALT compile-only/no-exports、
+  sched_ext core（含无 `scx_enabled()` 守卫的常驻 PM/热插拔 hook）与
+  hmbird_II 编入/配置。
+
+第二轮以「D 无云控 + stock dtbo」为基线，新增 `reboot_isolation` 取值：
+
+| 变体 | 单变量 | 说明 |
+|---|---|---|
+| `align-vendor-crc` | 去掉 vendor_ko_force_load，改为链接后对齐全部厂商/系统模块 CRC | 恢复 stock `version.c`（`bad_version: return 0;`），关闭 `CONFIG_MODULE_FORCE_LOAD`；CI 用 `patch/reboot_iso/vendor_ko_crc.tsv`（从原厂 vendor_boot 519 + vendor_dlkm 467 + system_dlkm 96 个 KO、共 1082 模块的 `__versions` 汇总出 6217 个符号，CRC 冲突 0）改写 vmlinux `__kcrctab`（含 `module_layout`），按 `align_export_crc.py --allow-missing` 跳过由模块自行提供的符号，并重建 Image。模块全部照常加载但无 F taint、不走 force-load。 |
+| `force-load-stage1-only` | 收窄 vendor_ko_force_load 白名单 | `bad_version` 只对 `stage1_modules.txt` 里 149 个 vendor_boot `modules.load` stage-1 模块调用 `try_to_force_load()`，其余模块 CRC 失配时拒绝加载；用于 align-vendor-crc 无法开机时的 fallback（预计显示/触控/USB/蓝牙等 vendor_dlkm/system 模块拒载）。 |
+| `sched-ext-only` | 只保留 sched_ext core + hmbird_II，不应用 in-tree WALT | workflow 跳过 `apply_walt612.sh`：无 `kernel/sched/walt`、无 `CONFIG_SCHED_WALT`/`OPLUS_FEATURE_SCHED_EXT`；保留 `CONFIG_SCHED_CLASS_EXT=y`、`CONFIG_OPLUS_BSP_SCHED_EXT=y`、force-load，hmbird_II 因 stock dtbo 不初始化。 |
+| `walt-only` | 只保留 in-tree WALT compile-only/no-exports，不应用 sched_ext/hmbird_II | workflow 跳过 `apply_sched_ext.sh`；只跑 `apply_walt612.sh`（`WALT_ALLOW_NO_EXT=1`，不打开 `CONFIG_OPLUS_FEATURE_SCHED_EXT`），并补上 WALT `sched_lpm_disallowed_time()` 所需的 `android_vh_scx_sched_lpm_disallowed_time` tracepoint 声明/导出与 `vendor_ko_force_load.patch`；保留 base `CONFIG_HMBIRD_SCHED=y`。 |
+| `guard-scx-hooks`（no-cloud 版） | sched_ext 常驻 PM/热插拔 hook 加 `scx_enabled()` 守卫 | 复用第一轮 `apply_iso.py guard-scx-hooks` 源码改动，但 `enable_cloud_spoof=false` + stock dtbo，此时 hmbird_II 未初始化，只隔离 sched_ext core 常驻 hook。 |
+
+第二轮产物包统一带 **原厂 stock dtbo**（`dtbo_stock.img`，sha256
+`19967135361d4bf89eb0ca1d9bb0c0ef11a7f2a3bcb0e198a297f52efd0a2e1a`），
+不带 userspace/lz4kds/feeder；测试条件保持无云控（cmdline 24600）、无
+HMBIRD_EXT/DT 节点、/proc/sys/hmbird_II 不存在、三模块 ABSENT、关 memcomp。
+测试窗口：触发用 `cmd power wakeup 120000` + `cmd power sleep`，**观察 ≥10 分钟
+且至少 5–10 次 sleep/wake 循环**（此前 3–4 分钟内即可复现 bark），最好再熄屏
+电池供电过夜确认；每次确认 `suspend_stats/success` 递增、无新 minidump/异常
+计数增加。建议顺序：
+1. `align-vendor-crc`（先隔离 force-load/CRC 路径；若仍崩则 force-load 排除，
+   主因在 D core；若无法开机，用 fallback `force-load-stage1-only`）
+2. `sched-ext-only`（只留 sched_ext core + hmbird_II）
+3. `walt-only`（只留 in-tree WALT）
+4. `guard-scx-hooks`（no-cloud 版；验证 sched_ext 常驻 PM/热插拔 hook）
+5. `force-load-stage1-only`（仅 align-vendor-crc 无法开机时尝试）
+每个包只刷本包 AK3；dtbo 已是 stock 可跳过。不要自动刷机。

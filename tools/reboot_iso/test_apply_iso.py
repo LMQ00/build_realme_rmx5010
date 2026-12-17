@@ -14,7 +14,12 @@ iso = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(iso)
 
 VERSION_C = """\
-static int check_version(const struct load_info *info,
+#include <linux/module.h>
+#include <linux/string.h>
+#include <linux/printk.h>
+#include "internal.h"
+
+int check_version(const struct load_info *info,
 			 const char *symname,
 			 struct module *mod,
 			 const s32 *crc)
@@ -45,6 +50,12 @@ bad_version:
 	 * instead of -ENOEXEC; symbol resolution and module code are unchanged.
 	 */
 	return try_to_force_load(mod, symname) == 0;
+}
+
+int check_modstruct_version(const struct load_info *info,
+			    struct module *mod)
+{
+	return 0;
 }
 """
 
@@ -89,6 +100,8 @@ class ApplyIsoTests(unittest.TestCase):
         shutil.copy2(MOD_DIR / "core" / "ext.c", self._mk("kernel/sched/ext.c"))
         self._mk("kernel/module/version.c").write_text(VERSION_C, encoding="utf-8")
         self._mk("init/main.c").write_text(make_main_c(), encoding="utf-8")
+        self._mk("arch/arm64/configs/gki_defconfig").write_text(
+            "CONFIG_MODULE_FORCE_LOAD=y\n", encoding="utf-8")
 
     def _mk(self, rel):
         p = self.tree / rel
@@ -151,6 +164,60 @@ class ApplyIsoTests(unittest.TestCase):
     def test_unknown_mode_rejected(self):
         with self.assertRaises(iso.IsoError):
             iso.apply(self.tree, "bogus", False)
+
+    def test_align_vendor_crc(self):
+        iso.apply(self.tree, "align-vendor-crc", False)
+        text = (self.tree / "kernel/module/version.c").read_text()
+        self.assertIn("reboot isolation align-vendor-crc", text)
+        self.assertIn("\treturn 0;\n", text)
+        self.assertNotIn("RMX5010 sched_ext path", text)
+        self.assertNotIn("try_to_force_load(mod, symname)", text)
+        cfg = (self.tree / "arch/arm64/configs/gki_defconfig").read_text()
+        self.assertIn("# CONFIG_MODULE_FORCE_LOAD is not set", cfg)
+        self.assertNotIn("CONFIG_MODULE_FORCE_LOAD=y", cfg)
+
+    def test_force_load_stage1_only(self):
+        iso.apply(self.tree, "force-load-stage1-only", False)
+        text = (self.tree / "kernel/module/version.c").read_text()
+        self.assertIn("reboot isolation force-load-stage1-only", text)
+        self.assertIn('"arm_smmu"', text)
+        self.assertIn('"sched_walt"', text)
+        self.assertIn("hmbird_iso_stage1_module(info->name)", text)
+        cfg = (self.tree / "arch/arm64/configs/gki_defconfig").read_text()
+        self.assertIn("CONFIG_MODULE_FORCE_LOAD=y", cfg)
+
+    def test_sched_ext_only(self):
+        res = iso.apply(self.tree, "sched-ext-only", False)
+        self.assertEqual(res["isolation"], "sched-ext-only")
+        # 该模式不改源码，只做前置形状检查
+        self.assertIn("RMX5010 sched_ext path",
+                      (self.tree / "kernel/module/version.c").read_text())
+
+    def test_walt_only(self):
+        (self.tree / "kernel/sched/ext.c").unlink()
+        self._mk("kernel/sched/walt/Kconfig").write_text("config SCHED_WALT\n")
+        self._mk("include/trace/hooks/sched.h").write_text(
+            "DECLARE_HOOK(android_vh_sched_setaffinity_early,\n"
+            "\tTP_PROTO(struct task_struct *p, const struct cpumask *new_mask, bool *retval),\n"
+            "\tTP_ARGS(p, new_mask, retval));\n", encoding="utf-8")
+        self._mk("kernel/sched/vendor_hooks.c").write_text(
+            "EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_sched_setaffinity_early);\n",
+            encoding="utf-8")
+        base = VERSION_C.replace("""\t/*\n\t * RMX5010 sched_ext path: the vendor_boot ramdisk ships KO files built\n\t * against the stock 17.0.1.200 tree. Their __versions CRCs (including\n\t * module_layout and the sched symbols touched by the sched_ext\n\t * backport) do not match this tree, so check_modstruct_version() would\n\t * reject ufs/iommu/clk/pinctrl in the first stage and the device would\n\t * not mount /data. CONFIG_MODULE_FORCE_LOAD=y turns this into a taint\n\t * instead of -ENOEXEC; symbol resolution and module code are unchanged.\n\t */\n\treturn try_to_force_load(mod, symname) == 0;\n""", "\treturn 0;\n")
+        (self.tree / "kernel/module/version.c").write_text(base, encoding="utf-8")
+        cfg_path = self.tree / "arch/arm64/configs/gki_defconfig"
+        cfg_path.write_text("# CONFIG_MODULE_FORCE_LOAD is not set\n", encoding="utf-8")
+        iso.apply(self.tree, "walt-only", False)
+        text = (self.tree / "kernel/module/version.c").read_text()
+        self.assertIn("RMX5010 sched_ext path", text)
+        self.assertIn("reboot isolation walt-only", text)
+        self.assertIn("try_to_force_load(mod, symname)", text)
+        cfg = cfg_path.read_text()
+        self.assertIn("CONFIG_MODULE_FORCE_LOAD=y", cfg)
+        self.assertIn("android_vh_scx_sched_lpm_disallowed_time",
+                      (self.tree / "include/trace/hooks/sched.h").read_text())
+        self.assertIn("EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_scx_sched_lpm_disallowed_time)",
+                      (self.tree / "kernel/sched/vendor_hooks.c").read_text())
 
 
 if __name__ == "__main__":

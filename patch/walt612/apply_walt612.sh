@@ -24,9 +24,14 @@ SUBLEVEL=$(awk -F'=' '/^SUBLEVEL[ \t]*=/ {gsub(/ /,"",$2); print $2}' "$KDIR/Mak
 [ "$VERSION.$PATCHLEVEL.$SUBLEVEL" = "6.6.118" ] || \
 	die "期望 6.6.118 源码树，实际 $VERSION.$PATCHLEVEL.$SUBLEVEL"
 
-[ -f "$KDIR/kernel/sched/ext.c" ] || die "缺 kernel/sched/ext.c：请先跑 apply_sched_ext.sh"
-grep -q 'task_on_scx' "$KDIR/kernel/sched/ext.h" || \
-	die "kernel/sched/ext.h 里没有 task_on_scx()：sched_ext 回移未应用"
+WALT_NO_EXT=${WALT_ALLOW_NO_EXT:-0}
+if [ "$WALT_NO_EXT" = "1" ]; then
+	echo "==> WALT-only 隔离构建：不要求 sched_ext core，CONFIG_OPLUS_FEATURE_SCHED_EXT 保持关闭"
+else
+	[ -f "$KDIR/kernel/sched/ext.c" ] || die "缺 kernel/sched/ext.c：请先跑 apply_sched_ext.sh"
+	grep -q 'task_on_scx' "$KDIR/kernel/sched/ext.h" || \
+		die "kernel/sched/ext.h 里没有 task_on_scx()：sched_ext 回移未应用"
+fi
 
 # WALT 初始化变体（CI 输入 walt_init_mode，与以前一样用 WALT_INIT_ONLY=1
 # 也能表达 init-only）。每个变体只改 defconfig，不改应用的源码：
@@ -154,12 +159,24 @@ fi
 echo "==> 打开内核配置"
 DEFCONFIG="$KDIR/arch/arm64/configs/gki_defconfig"
 if [ -f "$DEFCONFIG" ]; then
-	for cfg in CONFIG_SCHED_WALT=y CONFIG_OPLUS_FEATURE_SCHED_EXT=y; do
-		if ! grep -qx "$cfg" "$DEFCONFIG"; then
-			printf '%s\n' "$cfg" >> "$DEFCONFIG"
-			echo "    + $cfg"
-		fi
-	done
+	if [ "$WALT_NO_EXT" = "1" ]; then
+		# WALT-only 对照：不打开 OPLUS_FEATURE_SCHED_EXT，避免 WALT 源码引用
+		# 未应用的 task_on_scx()/scx_enabled()；清理可能残留的 =y。
+		sed -i '/^CONFIG_OPLUS_FEATURE_SCHED_EXT=y$/d' "$DEFCONFIG"
+		for cfg in CONFIG_SCHED_WALT=y; do
+			if ! grep -qx "$cfg" "$DEFCONFIG"; then
+				printf '%s\n' "$cfg" >> "$DEFCONFIG"
+				echo "    + $cfg"
+			fi
+		done
+	else
+		for cfg in CONFIG_SCHED_WALT=y CONFIG_OPLUS_FEATURE_SCHED_EXT=y; do
+			if ! grep -qx "$cfg" "$DEFCONFIG"; then
+				printf '%s\n' "$cfg" >> "$DEFCONFIG"
+				echo "    + $cfg"
+			fi
+		done
+	fi
 	if grep -qx '# CONFIG_SCHED_WALT is not set' "$DEFCONFIG"; then
 		sed -i '/^# CONFIG_SCHED_WALT is not set$/d' "$DEFCONFIG"
 		echo "    - # CONFIG_SCHED_WALT is not set"

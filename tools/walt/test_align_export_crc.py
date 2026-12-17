@@ -167,6 +167,16 @@ class AlignCrcTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             tool.align(elf, tool.load_crc_table(self.table), write=False, quiet=True)
 
+    def test_allow_missing_symbol(self):
+        table = self.table.read_text(encoding="utf-8") + \
+            "vendor_private_symbol\t0x79d4dbee\t__ksymtab\n"
+        self.table.write_text(table, encoding="utf-8")
+        elf = tool.Elf(self.vmlinux)
+        mismatches, patched = tool.align(elf, tool.load_crc_table(self.table),
+                                         write=False, quiet=True, allow_missing=True)
+        self.assertEqual(patched, 0)
+        self.assertEqual(len(mismatches), 3)
+
 
 if __name__ == "__main__":
     unittest.main()
