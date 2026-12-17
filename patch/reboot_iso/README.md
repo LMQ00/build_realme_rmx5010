@@ -28,8 +28,17 @@
   （sched_clock）。`wakeup_enable=1` 时它按 `qcom_wdt_pet_suspend` 的分支跳过
   `gh_disable_wdt`，保持 watchdog 使能。`qcom_enhance_watchdog.ko` 的
   `Watchdog work is pending at CPU(0)` 来自 bark 时读 qcom_wdt kthread 任务状态。
-  因此 bark 发生在 suspend_late 刚“pet”后 2.6 ms：要么 pet/expired 状态与
-  软件 `last_pet` 不一致，要么 watchdog 在 suspend 路径被提前判定超时。
+  时序上还有更强的证据：`msm_show_epoch` 在 suspend_noirq 打印 `suspend ns:
+  482141429429`，随后 25 µs 就打印 `QCOM Apps Watchdog bark! Now = 482.141455`，
+  而 `last pet at 482.138812` 只早 2.6 ms；12-16 两次同因 crash 的 last pet 也只
+  早 5.3 ms / 3.4 ms，且 CPU0 栈已经进入 `cpuidle_enter_s2idle`。所以它不是
+  “20 s 没人喂狗”的普通超时；`qcom_wdt_pet_suspend` 在 suspend_late 刚调用完
+  `gh_reset_wdt`（SMC `0x86000007`，失败会打印 `failed to reset vWDOG`，
+  现场切片无此日志），`wakeup_enable=1` 分支又让 vWdog 在 suspend 中保持使能。
+  另有注意点：panic 后 `qcom_wdt_panic_handler` 会再次 pet 并把 bark/bite 改成
+  `panic_timeout*1000+10000` ms，随后 late-bite 打印的 `vWdog-time since last
+  pet: 201` 是 panic 路径再次 pet 之后的计数（约 201 ms 量级），不能当作原
+  bark 的超时计数。
 - 崩溃内核的 D 特征同时包括：
   1. `vendor_ko_force_load.patch` + `CONFIG_MODULE_FORCE_LOAD=y`：694 个厂商 KO
      带 F taint 加载，启动有 1573 条 `disagrees about version of symbol`，其中
