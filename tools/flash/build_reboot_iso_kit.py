@@ -40,6 +40,9 @@ VARIANTS = {
         "cloud_spoof": "y",
         "dtbo_kind": "ext",
         "test_order": "第 0 步对照；配合 dtbo_hmbird_ogki.img 即为变体 no-ext-dtbo。",
+        "verify": [
+            "`cat /proc/cmdline` 中 `oplusboot.prjname=24831`；`/proc/sys/kernel/tainted` 含 F 位；`/proc/sys/hmbird_II` 存在；`config_type/type` = `HMBIRD_EXT`。",
+        ],
     },
     "no-cloud-spoof": {
         "title": "纯 D（去云控项目号伪装）",
@@ -48,6 +51,9 @@ VARIANTS = {
         "cloud_spoof": "n",
         "dtbo_kind": "ext",
         "test_order": "第 1 步（先验证云控伪装是否参与）。",
+        "verify": [
+            "`cat /proc/cmdline` 中 `oplusboot.prjname=24600`（不再伪装）；`/proc/sys/kernel/tainted` 仍含 F 位；`/proc/sys/hmbird_II` 存在；`config_type/type` 仍为 `HMBIRD_EXT`。",
+        ],
     },
     "no-ext-dtbo": {
         "title": "D+云控 + 无 HMBIRD_EXT 的 dtbo（HMBIRD_OGKI only）",
@@ -56,6 +62,9 @@ VARIANTS = {
         "cloud_spoof": "y",
         "dtbo_kind": "ogki-only",
         "test_order": "第 2 步（只换 dtbo；与 baseline-d-cloud 同内核）。",
+        "verify": [
+            "`/proc/sys/hmbird_II` 不存在；`config_type/type` 不存在；`cmdline` 仍是 `oplusboot.prjname=24831`；`/proc/sys/kernel/tainted` 含 F 位（内核和 AK3 与 baseline-d-cloud 相同）。",
+        ],
     },
     "no-hmbird-init": {
         "title": "D+云控 + 跳过 hmbird_II 全部初始化",
@@ -64,6 +73,9 @@ VARIANTS = {
         "cloud_spoof": "y",
         "dtbo_kind": "ext",
         "test_order": "第 3 步（与 no-ext-dtbo 互证 hmbird_II 初始化这一变量）。",
+        "verify": [
+            "`/proc/sys/hmbird_II` 不存在（`hmbird_common_init` 没有初始化任何节点）；`config_type/type` 仍是 `HMBIRD_EXT`；`cmdline` 仍是 24831；taint 仍含 F 位。",
+        ],
     },
     "no-shadow-tick": {
         "title": "D+云控 + 只关 hmbird_II shadow-tick 常驻 hook",
@@ -72,6 +84,9 @@ VARIANTS = {
         "cloud_spoof": "y",
         "dtbo_kind": "ext",
         "test_order": "第 4 步（若第 3 步不崩，本步定位到 shadow-tick/tick-nohz 常驻 hook）。",
+        "verify": [
+            "`/proc/sys/hmbird_II` 存在、`config_type/type` = `HMBIRD_EXT`；taint 仍含 F 位。该变体只关 3 个 tracepoint hook，用户态无法直接读 hook 列表，以 AK3 内 `reboot_isolation=no-shadow-tick` 标记和 CI 源码闸门为准。",
+        ],
     },
     "no-hmbird-hooks": {
         "title": "D+云控 + 关 hmbird_II 全部常驻 tracepoint hook",
@@ -80,6 +95,9 @@ VARIANTS = {
         "cloud_spoof": "y",
         "dtbo_kind": "ext",
         "test_order": "第 5 步（与 no-shadow-tick 对比，区分 shadow-tick 与其它 hmbird 常驻 hook）。",
+        "verify": [
+            "`/proc/sys/hmbird_II` 存在、`config_type/type` = `HMBIRD_EXT`；taint 仍含 F 位。以 AK3 内 `reboot_isolation=no-hmbird-hooks` 标记和 CI 源码闸门为准。",
+        ],
     },
     "guard-scx-hooks": {
         "title": "D+云控 + scx 常驻 PM/热插拔 hook 加 scx_enabled() 守卫",
@@ -88,6 +106,9 @@ VARIANTS = {
         "cloud_spoof": "y",
         "dtbo_kind": "ext",
         "test_order": "第 6 步（检验 sched_ext 常驻 PM/热插拔 hook 假设）。",
+        "verify": [
+            "`/proc/sys/hmbird_II` 存在、`config_type/type` = `HMBIRD_EXT`；taint 仍含 F 位。以 AK3 内 `reboot_isolation=guard-scx-hooks` 标记和 CI 源码闸门为准。",
+        ],
     },
     "ignore-crc-no-taint": {
         "title": "D+云控 + 接受 CRC mismatch 但不调用 try_to_force_load（无 F taint）",
@@ -96,6 +117,9 @@ VARIANTS = {
         "cloud_spoof": "y",
         "dtbo_kind": "ext",
         "test_order": "第 7 步（检验 force-load/taint 路径；仍加载全部 CRC 不匹配 KO，只去掉 F taint）。",
+        "verify": [
+            "`/proc/sys/kernel/tainted` **不含 F 位**（CRC mismatch 仍加载但不走 `try_to_force_load`）；`dmesg` 仍可见 `disagrees about version of symbol`；`/proc/sys/hmbird_II` 存在、`config_type/type` = `HMBIRD_EXT`。",
+        ],
     },
 }
 
@@ -213,18 +237,20 @@ def render_readme(out, ctx):
         "",
         "1. `hmbird_userspace`、`lz4kds`、`hmbird_feeder` 必须**不存在或禁用**（没有 `/data/adb/modules/hmbird_userspace`、"
         "`/data/adb/modules/lz4kds`、`/data/adb/modules/hmbird_feeder`）；测试期间不要 attach/投喂场景。"
-        "崩溃复现时这两个模块均为 ABSENT。",
+        "崩溃复现时这三个模块均为 ABSENT。",
         "2. 不要启用 memcomp；本包内核是 D，不含 memcomp 节点。",
         "3. DT 检查（刷完 dtbo 重启后）：",
         "   - `EXT` 包：`cat /proc/device-tree/soc/oplus,hmbird/config_type/type` = `HMBIRD_EXT`；"
         "`/proc/sys/hmbird_II` 存在（除非本变体是 `no-hmbird-init`，那个变体节点应不存在）。",
         "   - `no-ext-dtbo` 包：`/proc/device-tree/soc/oplus,hmbird/version_type/type` = `HMBIRD_OGKI`，"
         "`config_type/type` 不存在，`/proc/sys/hmbird_II` 不存在。",
-        "4. 熄屏 s2idle 触发：保持电池供电（USB 仅用于 adb 记录，触发前拔线）；"
+        "4. 变体生效核对（重启后先确认）：",
+        *["   - " + line for line in meta["verify"]],
+        "5. 熄屏 s2idle 触发：保持电池供电（USB 仅用于 adb 记录，触发前拔线）；"
         "`adb shell cmd power wakeup 30000` 后 `adb shell cmd power sleep`（或 `input keyevent 223` 熄屏），"
         "静置 45–90s；重复 3–5 轮，或熄屏电池供电观察 1 夜。"
         "崩溃历史均发生在进入 s2idle 后极短时间内的 QCOM Apps Watchdog bark。",
-        "5. 每次测试前记录 `boot_id`、`/sys/power/suspend_stats/success`、"
+        "6. 每次测试前记录 `boot_id`、`/sys/power/suspend_stats/success`、"
         "`/data/persist_log/backup/SYSTEM_LAST_KMSG.txt` 与 `/data/persist_log/DCS/minidump` 日期；"
         "用 `/sys/power/suspend_stats` 确认确实进入过内核 suspend（`success` 递增）。",
         "",
@@ -234,7 +260,7 @@ def render_readme(out, ctx):
         "`fastboot dump` 或按既有备份流程保留 `boot.img`/`dtbo.img`。",
         "2. 如果本包 dtbo 与设备当前 dtbo 不同（或需要确保变量），刷 dtbo：",
         "   `adb reboot bootloader && fastboot flash dtbo %s && fastboot reboot`" % dtbo_name,
-        "   （`no-ext-dtbo` 就是只刷这个旧 dtbo；其它变体刷 `dtbo_hmbird_ext.img`，sha256 与设备当前 `9364ec93…` 相同时可跳过。）",
+        "   （`no-ext-dtbo` 就是只刷这个无 EXT 的 dtbo；其它变体刷 `dtbo_hmbird_ext.img`，sha256 与设备当前 `9364ec93…` 相同时可跳过。）",
         "3. 内核 AK3：`adb push %s /sdcard/Download/`，在 KernelSU/BakaSU 管理器里"
         "“安装 → 从本地安装”选择该 AK3，重启。AK3 只写 boot/init_boot，不写 dtbo。"
         % ctx["ak3_name"],
