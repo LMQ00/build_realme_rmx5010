@@ -77,6 +77,25 @@ on:
         default: true
         type: boolean
 
+      enable_cloud_spoof:
+        description: "定位测试：保留 D+云控崩溃基线中的 oplusboot.prjname→24831 伪装（默认关）"
+        required: true
+        default: false
+        type: boolean
+
+      reboot_isolation:
+        description: "定位测试：看门狗重启单变量隔离（需 enable_hmbird_ext=true；默认 none）"
+        required: false
+        default: 'none'
+        type: choice
+        options:
+          - none
+          - no-hmbird-init
+          - no-shadow-tick
+          - no-hmbird-hooks
+          - guard-scx-hooks
+          - ignore-crc-no-taint
+
       enable_memcomp:
         description: "添加 memcomp 实验性内存压缩（强制关闭 ZRAM/ZSWAP；与 LZ4KDS 侧载模块互斥，跳过该模块构建）"
         required: true
@@ -127,6 +146,9 @@ jobs:
       ENABLE_ADIOS:           ${{ github.event_name == 'push' && 'true' || github.event.inputs.enable_Adios }}
       ENABLE_SCX:             ${{ github.event_name == 'push' && 'false' || github.event.inputs.enable_scx }}
       ENABLE_HMBIRD_EXT:      ${{ github.event_name == 'push' && 'true' || github.event.inputs.enable_hmbird_ext }}
+      ENABLE_CLOUD_SPOOF:     ${{ github.event_name == 'push' && 'false' || github.event.inputs.enable_cloud_spoof }}
+      REBOOT_ISOLATION:       ${{ github.event_name == 'push' && 'none' || github.event.inputs.reboot_isolation }}
+      REBOOT_ISO_SUFFIX:      ${{ github.event_name != 'push' && github.event.inputs.reboot_isolation != 'none' && format('_iso-{0}', github.event.inputs.reboot_isolation) || '' }}${{ github.event_name != 'push' && github.event.inputs.enable_cloud_spoof == 'true' && '_cloud' || '' }}
       ENABLE_BBG:             ${{ github.event_name == 'push' && 'false' || github.event.inputs.enable_bbg }}
       ENABLE_MEMCOMP:         ${{ github.event_name == 'push' && 'false' || github.event.inputs.enable_memcomp }}
       MEMCOMP_SUFFIX:         ${{ github.event_name != 'push' && github.event.inputs.enable_memcomp == 'true' && '_memcomp' || '' }}
@@ -151,12 +173,15 @@ jobs:
           (cd patch/memcomp && sha256sum -c SHA256SUMS)
           python3 -m py_compile tools/dtbo/patch_hmbird_dtbo.py
           python3 -m py_compile tools/flash/build_flash_kit.py
+          python3 -m py_compile tools/flash/build_reboot_iso_kit.py
+          python3 -m py_compile patch/reboot_iso/apply_iso.py
           python3 -m py_compile tools/hmbird/build_userspace_module.py
           python3 -m py_compile tools/hmbird/check_btf_tracepoints.py
           python3 -m py_compile tools/walt/align_export_crc.py
           python3 -m unittest discover -s tools/dtbo -p 'test_*.py' 
           python3 -m unittest discover -s tools/flash -p 'test_*.py'
           python3 -m unittest discover -s tools/walt -p 'test_*.py'
+          python3 -m unittest discover -s tools/reboot_iso -p 'test_*.py'
           python3 -m py_compile tools/hmbird/build_userspace_module.py
           python3 -m unittest discover -s tools/hmbird -p 'test_*.py'
           sh -n tools/hmbird/verify_hmbird.sh
@@ -511,6 +536,64 @@ jobs:
           set -euo pipefail
           cd kernel_workspace
           bash "$GITHUB_WORKSPACE/patch/walt612/apply_walt612.sh" "$(pwd)/common"
+
+      - name: 🧪 Apply reboot isolation / optional cloud spoof (重启定位单变量)
+        if: ${{ env.ENABLE_HMBIRD_EXT == 'true' || env.REBOOT_ISOLATION != 'none' || env.ENABLE_CLOUD_SPOOF == 'true' }}
+        env:
+          REBOOT_ISOLATION: ${{ env.REBOOT_ISOLATION }}
+          ENABLE_CLOUD_SPOOF: ${{ env.ENABLE_CLOUD_SPOOF }}
+        run: |
+          set -euo pipefail
+          if [ "${ENABLE_HMBIRD_EXT:-false}" != "true" ]; then
+            echo "::error::reboot_isolation/enable_cloud_spoof 需要 enable_hmbird_ext=true"
+            exit 1
+          fi
+          cd kernel_workspace
+          python3 "$GITHUB_WORKSPACE/patch/reboot_iso/apply_iso.py" \
+            --tree "$(pwd)/common" \
+            --mode "${REBOOT_ISOLATION:-none}" \
+            --cloud-spoof "${ENABLE_CLOUD_SPOOF:-false}"
+          cd common
+          python3 - <<'PY' || exit 1
+          import os, re, sys
+          src = open("init/main.c", encoding="utf-8").read()
+          cloud = os.environ.get("ENABLE_CLOUD_SPOOF", "false") == "true"
+          if cloud:
+              if "oplusboot_prjname_spoof" not in src or '"24831"' not in src:
+                  print("::error::enable_cloud_spoof=true 但 init/main.c 没有 oplusboot_prjname_spoof")
+                  sys.exit(1)
+              if not re.search(
+                  r"setup_arch\(&command_line\);\s*"
+                  r"setup_boot_config\(\);\s*"
+                  r"oplusboot_prjname_spoof\(boot_command_line\);\s*"
+                  r"if \(command_line != boot_command_line\)\s*"
+                  r"oplusboot_prjname_spoof\(command_line\);\s*"
+                  r"setup_command_line\(command_line\);", src, re.S):
+                  print("::error::oplusboot_prjname_spoof 不在 setup_command_line() 之前")
+                  sys.exit(1)
+          elif "oplusboot_prjname_spoof" in src:
+              print("::error::enable_cloud_spoof=false 但 init/main.c 含 oplusboot_prjname_spoof")
+              sys.exit(1)
+          mode = os.environ.get("REBOOT_ISOLATION", "none")
+          checks = {
+              "no-hmbird-init": ("drivers/oplus/sched_ext/main.c", "reboot isolation no-hmbird-init"),
+              "no-shadow-tick": ("drivers/oplus/sched_ext/hmbird_II/hmbird_II.c", "reboot isolation no-shadow-tick"),
+              "no-hmbird-hooks": ("drivers/oplus/sched_ext/hmbird_II/hmbird_II.c", "reboot isolation no-hmbird-hooks"),
+              "guard-scx-hooks": ("kernel/sched/ext.c", "reboot isolation guard-scx-hooks"),
+              "ignore-crc-no-taint": ("kernel/module/version.c", "reboot isolation ignore-crc-no-taint"),
+          }
+          if mode != "none":
+              path, marker = checks[mode]
+              body = open(path, encoding="utf-8").read()
+              if marker not in body:
+                  print("::error::隔离模式 %s 的源码标记未落到 %s" % (mode, path))
+                  sys.exit(1)
+          elif any(marker in open(path, encoding="utf-8", errors="replace").read()
+                   for path, marker in checks.values()):
+              print("::error::reboot_isolation=none 但内核树里残留隔离标记")
+              sys.exit(1)
+          print("reboot isolation gates ok: mode=%s cloud_spoof=%s" % (mode, cloud))
+          PY
 
       - name: 🔧 Add Re-Kernel Support (添加 Re-Kernel 支持)
         if: ${{ env.ENABLE_REKERNEL == 'true' }}
@@ -1793,6 +1876,10 @@ jobs:
             >> AnyKernel3/hmbird_builtin.txt
           printf 'panic_capture=%s\n' "$([[ "${PANIC_CAPTURE:-0}" == "1" ]] && echo y || echo n)" \
             >> AnyKernel3/hmbird_builtin.txt
+          printf 'cloud_spoof=%s\n' "$([[ "${ENABLE_CLOUD_SPOOF:-false}" == "true" ]] && echo y || echo n)" \
+            >> AnyKernel3/hmbird_builtin.txt
+          printf 'reboot_isolation=%s\n' "${REBOOT_ISOLATION:-none}" \
+            >> AnyKernel3/hmbird_builtin.txt
           if [ "${PANIC_CAPTURE:-0}" = "1" ]; then
             printf 'panic_capture_config=CONFIG_PANIC_ON_OOPS=y,CONFIG_PANIC_TIMEOUT=10,CONFIG_BOOTPARAM_SOFTLOCKUP_PANIC=y,CONFIG_BOOTPARAM_HUNG_TASK_PANIC=y\n' \
               >> AnyKernel3/hmbird_builtin.txt
@@ -1812,6 +1899,8 @@ jobs:
           if [ "$WALT_MODE" = "no-exports" ]; then
             grep -qx 'walt_vendor_ko=stock' AnyKernel3/hmbird_builtin.txt
           fi
+          grep -qx "reboot_isolation=${REBOOT_ISOLATION:-none}" AnyKernel3/hmbird_builtin.txt
+          grep -qx "cloud_spoof=$([[ "${ENABLE_CLOUD_SPOOF:-false}" == "true" ]] && echo y || echo n)" AnyKernel3/hmbird_builtin.txt
           cat AnyKernel3/hmbird_builtin.txt
 
       - name: 🏷️ Mark AK3 as memcomp
@@ -1828,7 +1917,7 @@ jobs:
       - name: 📤 Upload AnyKernel3 (上传 Anykernel3)
         uses: actions/upload-artifact@v6
         with:
-         name: AK3_${{ env.KSUVER }}_${{ env.DEVICES_NAME }}${{ env.WALT_VARIANT_SUFFIX }}${{ env.MEMCOMP_SUFFIX }}${{ env.PANIC_SUFFIX }}_BakaSU
+         name: AK3_${{ env.KSUVER }}_${{ env.DEVICES_NAME }}${{ env.WALT_VARIANT_SUFFIX }}${{ env.REBOOT_ISO_SUFFIX }}${{ env.MEMCOMP_SUFFIX }}${{ env.PANIC_SUFFIX }}_BakaSU
          path: ./AnyKernel3/*
 
   upload_rekernel:

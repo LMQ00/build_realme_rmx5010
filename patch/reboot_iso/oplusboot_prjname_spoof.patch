@@ -1,0 +1,52 @@
+--- a/init/main.c
++++ b/init/main.c
+@@ -622,6 +622,39 @@
+ #endif
+ 
+ /*
++ * RMX5010 (project 24600) builds must identify as OnePlus 15 (project 24831)
++ * to COSA, so the cloud service delivers the OnePlus 15 game policy that
++ * enables hmbird_II for games through gameopt.  The bootloader puts the
++ * project id in the kernel command line as oplusboot.prjname=24600; Android
++ * init turns that into ro.boot.prjname and oplusboot.ko reads it as a module
++ * parameter.  Rewrite it before setup_command_line() copies the command line
++ * to saved_command_line/static_command_line, so /proc/cmdline, ro.boot.prjname
++ * and the module parameter all report the spoofed project id.
++ */
++static void __init oplusboot_prjname_spoof(char *cmdline)
++{
++	const char prefix[] = "oplusboot.prjname=";
++	const char spoof[] = "24831";
++	char *p, *val;
++
++	if (!cmdline)
++		return;
++
++	while ((p = strstr(cmdline, prefix)) != NULL) {
++		if (p != cmdline && p[-1] != ' ' && p[-1] != '\t') {
++			cmdline = p + 1;
++			continue;
++		}
++		val = p + sizeof(prefix) - 1;
++		if (strcspn(val, " \t\n") == sizeof(spoof) - 1) {
++			memcpy(val, spoof, sizeof(spoof) - 1);
++			return;
++		}
++		cmdline = p + 1;
++	}
++}
++
++/*
+  * We need to store the untouched command line for future reference.
+  * We also need to store the touched command line since the parameter
+  * parsing is performed in place, and we should allow a component to
+@@ -1006,6 +1039,9 @@
+ 	early_security_init();
+ 	setup_arch(&command_line);
+ 	setup_boot_config();
++	oplusboot_prjname_spoof(boot_command_line);
++	if (command_line != boot_command_line)
++		oplusboot_prjname_spoof(command_line);
+ 	setup_command_line(command_line);
+ 	setup_nr_cpu_ids();
+ 	setup_per_cpu_areas();
