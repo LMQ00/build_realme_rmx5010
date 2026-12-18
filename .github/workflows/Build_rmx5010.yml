@@ -179,6 +179,7 @@ jobs:
           python3 -m py_compile tools/flash/build_flash_kit.py
           python3 -m py_compile tools/flash/build_reboot_iso_kit.py
           python3 -m py_compile tools/flash/build_reboot_next_kit.py
+          python3 -m py_compile tools/flash/build_reboot_nod_kit.py
           python3 -m py_compile patch/reboot_iso/apply_iso.py
           python3 -m py_compile tools/hmbird/build_userspace_module.py
           python3 -m py_compile tools/hmbird/check_btf_tracepoints.py

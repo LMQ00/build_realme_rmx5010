@@ -145,3 +145,27 @@ HMBIRD_EXT/DT 节点、/proc/sys/hmbird_II 不存在、三模块 ABSENT、关 me
 4. `guard-scx-hooks`（no-cloud 版；验证 sched_ext 常驻 PM/热插拔 hook）
 5. `force-load-stage1-only`（仅 align-vendor-crc 无法开机时尝试）
 每个包只刷本包 AK3；dtbo 已是 stock 可跳过。不要自动刷机。
+
+## 第三轮：真正同条件 no-D 对照内核
+
+12-18 真机结果（project:72）：`align-vendor-crc`、`sched-ext-only`、
+`walt-only` 三个单变量变体都在熄屏 s2idle 后同款 bark → panic
+（`total_46→49`）；三者共同剩下的 D 改动包括共享的
+`lpm_disallow_hook` tracepoint 声明/导出（`apply_sched_ext.sh` 与 `walt-only`
+路径都加了它）、当前 D 分支/workflow/基础补丁。为确认是否只需这些共有改动
+就会触发，本轮按与历史稳定基线 `79dbd825…`（无 D 补丁，15h38m/722 suspend
+无崩）相同的 no-D 条件、但在**当前 D 分支与当前 workflow/基础补丁**上重新
+构建一个严格对照：
+- 用 `enable_hmbird_ext=false`（`reboot_isolation=none`、`enable_cloud_spoof=false`、
+  `enable_scx=false`、`enable_memcomp=false`、`walt_init_mode=full`）起 CI；
+  workflow 不运行 `patch/sched_ext/apply_sched_ext.sh`，也不运行
+  `patch/walt612/apply_walt612.sh`，没有 `vendor_ko_force_load.patch`、
+  `lpm_disallow_hook.patch`、`CONFIG_MODULE_FORCE_LOAD`、`CONFIG_SCHED_WALT`、
+  `CONFIG_SCHED_CLASS_EXT`、`CONFIG_OPLUS_BSP_SCHED_EXT`/`hmbird_II`；保持
+  `CONFIG_HMBIRD_SCHED=y` 与 KSU/SUSFS/Adios/LZ4KDS 等基础补丁。
+- 出包工具：`tools/flash/build_reboot_nod_kit.py`（拒绝带 `hmbird_builtin.txt`/
+  `memcomp_builtin.txt` 的非 no-D AK3；校验 stock dtbo `19967135…` 与无
+  `oplus,hmbird` 节点；README 写生效核对、刷写、与历史稳定基线/D 内核异同、
+  ≥10 分钟/5–10 循环/过夜判定）。
+- 判定：若该包仍同款 bark，则不是 D 补丁独有；若无 bark，则 D 补丁块是必要
+  条件，下一步针对三变体共有改动（尤其 `lpm_disallow_hook`）定位。
