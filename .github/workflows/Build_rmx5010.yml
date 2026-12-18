@@ -968,8 +968,12 @@ jobs:
             # 该路径不启用 in-tree hmbird（Ace 6），guard 由 fengchi 脚本注入；
             # 跳过检查并说明 LZ4KDS 的 hmbird select 保护在此路径不生效。
             echo "sched_ext path: LZ4KDS_HMBIRD_SELECT_GUARD not applied (in-tree hmbird disabled)"
-          else
+          elif [ "${ENABLE_SCX}" = "true" ]; then
             grep -n 'LZ4KDS_HMBIRD_SELECT_GUARD' kernel/sched/hmbird/hmbird.c
+          else
+            # no-D/no-SCX 对照（enable_hmbird_ext=false、enable_scx=false）：
+            # fengchi Ace6 步骤跳过，base hmbird.c 不含该 guard；仅检查 LZ4K 配置。
+            echo "no-D/no-SCX control: LZ4KDS_HMBIRD_SELECT_GUARD not applied (fengchi skipped)"
           fi
           grep -n 'CRYPTO_LZ4K' arch/arm64/configs/gki_defconfig
       - name: 🔧 Apply memcomp backport (内存压缩)
