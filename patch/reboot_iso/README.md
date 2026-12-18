@@ -169,3 +169,9 @@ HMBIRD_EXT/DT 节点、/proc/sys/hmbird_II 不存在、三模块 ABSENT、关 me
   ≥10 分钟/5–10 循环/过夜判定）。
 - 判定：若该包仍同款 bark，则不是 D 补丁独有；若无 bark，则 D 补丁块是必要
   条件，下一步针对三变体共有改动（尤其 `lpm_disallow_hook`）定位。
+- 最新线索：同一 `walt-only` 崩溃内核上，把
+  `/sys/devices/platform/hypervisor/hypervisor:qcom,gh-watchdog/wakeup_enable`
+  由 1 运行时改为 0 后，约 6 分钟内 17 次 s2idle 成功、无 bark/panic、`boot_id`
+  未变；默认值 1 时同内核数分钟内即 bark。刷入 no-D 对照内核首次启动后该值应
+  恢复默认（预计 1；原厂默认值待另一任务核实）。测试说明要求只读记录该值、
+  不要修改，若 no-D 在默认值下不 bark，则进一步支持问题与 D 侧改动有关。

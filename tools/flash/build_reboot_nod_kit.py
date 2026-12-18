@@ -142,6 +142,7 @@ def render_readme(out, ctx):
         "CONFIG_WALT_NO_EXPORTS|CONFIG_SCHED_CLASS_EXT|CONFIG_OPLUS_BSP_SCHED_EXT|"
         "CONFIG_MODULE_FORCE_LOAD\\\"\"'",
         "adb shell 'su -c \"ls /proc/sys/hmbird_II 2>&1; ls /proc/device-tree/soc/oplus,hmbird 2>&1\"'",
+        "adb shell 'su -c \"cat /sys/devices/platform/hypervisor/hypervisor:qcom,gh-watchdog/wakeup_enable\"'",
         "adb shell 'su -c \"dmesg | grep -E \\\"disagrees about version|Unknown symbol|"
         "QCOM Apps Watchdog|Kernel panic\\\" | tail -20\"'",
         "```",
@@ -184,7 +185,9 @@ def render_readme(out, ctx):
         "## 6. 判定标准（同条件触发）",
         "",
         "1. 记录初始：`boot_id`、`/proc/uptime`、`tainted`、`/sys/power/suspend_stats/success`、"
-        "`/sys/power/suspend_stats/fail`、`/data/persist_log` 最新 minidump/异常重启计数（`abnormalreboot_count`）。",
+        "`/sys/power/suspend_stats/fail`、`/data/persist_log` 最新 minidump/异常重启计数（`abnormalreboot_count`），"
+        "以及 `/sys/devices/platform/hypervisor/hypervisor:qcom,gh-watchdog/wakeup_enable` 的当前值"
+        "（**只读记录，不要写入修改**；重启后应恢复默认，预计默认值为 1，原厂默认值以另一任务核实为准）。",
         "2. 触发：拔 USB（电池供电），`adb shell cmd power wakeup 120000` 后 "
         "`adb shell cmd power sleep`（或 `adb shell input keyevent 223`）；确认 `dmesg` 有 "
         "`PM: suspend entry (s2idle)` 且 `suspend_stats/success` 递增。",
@@ -195,6 +198,11 @@ def render_readme(out, ctx):
         "记录新 minidump/异常计数；说明并非 D 补丁独有，需检查当前分支基础补丁/构建/测试条件共同因素。",
         "   - **≥10 分钟、5–10 循环/过夜均无 bark，`boot_id` 不变、success 递增、无新 minidump/异常计数不增**："
         "说明 D 补丁块是必要条件；结合已测 D 变体，下一步缩小到三变体共有改动（尤其 `lpm_disallow_hook`）或进一步机理定位。",
+        "   - **wakeup_enable 对照观察（最新线索，仅记录不要改）**：同一 `walt-only` 崩溃内核上，"
+        "运行时把 `wakeup_enable` 由 1 改为 0 后约 6 分钟内 17 次 s2idle 成功、无 bark/panic、`boot_id` 未变；"
+        "而默认 1 时同内核数分钟内即 bark。刷入本 no-D 内核后首次启动应恢复默认值（预计 1；原厂默认值待另一任务核实），"
+        "测试时只读记录该值并按原计划熄屏测试，**不要改动它**；若 no-D 在默认值下也不 bark，则进一步支持"
+        "问题与 D 侧改动有关。",
         "",
         "## 7. 只读辅助",
         "",
