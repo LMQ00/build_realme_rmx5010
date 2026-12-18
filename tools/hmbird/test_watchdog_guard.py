@@ -16,6 +16,8 @@ class WatchdogGuardTest(unittest.TestCase):
     def setUp(self):
         self.patch = PATCH.read_text(encoding="utf-8")
         self.apply = APPLY.read_text(encoding="utf-8")
+        self.lines = [l for l in self.patch.splitlines()
+                      if not l.startswith(("---", "+++"))]
 
     def _added_code(self):
         out = []
@@ -28,38 +30,68 @@ class WatchdogGuardTest(unittest.TestCase):
             out.append(code)
         return "\n".join(out)
 
-    def test_patch_arms_and_disarms_around_s2idle(self):
-        text = self.patch.split("@@ -444", 1)[1]
-        code = self._added_code()
-        arm = code.find("qcom_gh_wdt_s2idle_guard(true);")
-        disarm = code.find("qcom_gh_wdt_s2idle_guard(false);")
-        self.assertGreaterEqual(arm, 0)
-        self.assertGreater(disarm, arm)
-        hunk = text.splitlines()
-        order = [i for i, l in enumerate(hunk)
-                 if "qcom_gh_wdt_s2idle_guard(true)" in l
-                 or "s2idle_loop();" in l
-                 or "qcom_gh_wdt_s2idle_guard(false)" in l]
-        self.assertEqual(len(order), 3, order)
-        self.assertIn("qcom_gh_wdt_s2idle_guard(true)", hunk[order[0]])
-        self.assertIn("s2idle_loop();", hunk[order[1]])
-        self.assertIn("qcom_gh_wdt_s2idle_guard(false)", hunk[order[2]])
-        self.assertIn("pm->resume_early(dev)", code)
-        self.assertIn("pm->suspend_late(dev)", code)
-        self.assertIn('"gh-watchdog"', code)
+    def _idx(self, needle):
+        hits = [i for i, l in enumerate(self.lines) if needle in l]
+        self.assertEqual(len(hits), 1, (needle, hits))
+        return hits[0]
 
-    def test_never_touches_wakeup_enable_or_sysfs(self):
+    def test_patch_wraps_dpm_suspend_resume_in_suspend_devices(self):
+        arm = self._idx("qcom_gh_wdt_s2idle_guard(true);")
+        susp = self._idx("error = dpm_suspend_start(PMSG_SUSPEND);")
+        close_lbl = self._idx(" Close:")
+        disarm = self._idx("qcom_gh_wdt_s2idle_guard(false);")
+        close = self._idx("platform_resume_end(state);")
+        self.assertLess(arm, susp)
+        self.assertLess(susp, close_lbl)
+        self.assertLess(close_lbl, disarm)
+        self.assertLess(disarm, close)
         code = self._added_code()
-        for bad in ('wakeup_enable', 'wakeup_enable_store', '/wakeup_enable',
-                    'filp_open', 'kernel_write', 'sysfs'):
-            self.assertNotIn(bad, code, "看门狗守卫不得改写 wakeup_enable / 写 sysfs")
+        self.assertIn("if (state == PM_SUSPEND_TO_IDLE)", code)
+        self.assertIn("wdt_guard_armed = true;", code)
+        self.assertIn("if (wdt_guard_armed)", code)
+        self.assertIn("bool wdt_guard_armed = false;", code)
+
+    def test_patch_uses_vendor_hibernation_flag_and_drvdata(self):
+        code = self._added_code()
+        self.assertIn("QCOM_GH_WDT_HIBERNATION_OFFSET", code)
+        self.assertIn("#define QCOM_GH_WDT_HIBERNATION_OFFSET", code)
+        self.assertRegex(code, r"QCOM_GH_WDT_HIBERNATION_OFFSET\s+0x408")
+        self.assertIn("dev_get_drvdata(dev)", code)
+        self.assertIn("platform_bus_type", code)
+        self.assertIn('"gh-watchdog"', code)
+        self.assertIn("WRITE_ONCE(wd[QCOM_GH_WDT_HIBERNATION_OFFSET], 1);", code)
+        self.assertIn("WRITE_ONCE(wd[QCOM_GH_WDT_HIBERNATION_OFFSET], 0);", code)
+        self.assertIn("gh-watchdog s2idle guard:", code)
+        self.assertIn("wakeup_enable=%u kept", code)
+        self.assertNotIn("pm->resume_early(dev)", code)
+        self.assertNotIn("pm->suspend_late(dev)", code)
+        self.assertNotIn("s2idle_loop();", self.patch.split("qcom_gh_wdt_s2idle_guard(true);", 1)[1])
+
+    def test_never_writes_wakeup_enable_or_sysfs(self):
+        code = self._added_code()
+        for bad in ('wakeup_enable_store', '/wakeup_enable', 'filp_open',
+                    'kernel_write', 'sysfs'):
+            self.assertNotIn(bad, code)
+        self.assertNotIn("WRITE_ONCE(wd[QCOM_GH_WDT_WAKEUP_ENABLE_OFFSET]",
+                         code)
+        self.assertNotIn("wd[QCOM_GH_WDT_WAKEUP_ENABLE_OFFSET] =", code)
+        # 唯一一次写操作必须是 hibernation offset。
+        writes = re.findall(r"WRITE_ONCE\([^,]+,\s*[^)]+\)", code)
+        self.assertEqual(len(writes), 2, writes)
+        for w in writes:
+            self.assertIn("QCOM_GH_WDT_HIBERNATION_OFFSET", w)
 
     def test_apply_script_is_idempotent_and_guarded(self):
-        self.assertIn("qcom_gh_wdt_s2idle_guard", self.apply)
-        self.assertIn("sha256sum -c SHA256SUMS", self.apply)
-        self.assertIn("--dry-run", self.apply)
+        for need in ("qcom_gh_wdt_s2idle_guard(true);",
+                     "qcom_gh_wdt_s2idle_guard(false);",
+                     "QCOM_GH_WDT_HIBERNATION_OFFSET",
+                     "dev_get_drvdata(dev)",
+                     "gh-watchdog s2idle guard:",
+                     "sha256sum -c SHA256SUMS",
+                     "--dry-run"):
+            self.assertIn(need, self.apply)
         self.assertIn("不得改写 wakeup_enable", self.apply)
-        self.assertRegex(self.apply, re.compile(r"grep -q '\"wakeup_enable\""))
+        self.assertIn("WRITE_ONCE(wd\\[QCOM_GH_WDT_WAKEUP_ENABLE_OFFSET\\]", self.apply)
 
     def test_checksums_match(self):
         entries = {}

@@ -122,9 +122,12 @@ CI 里用 `enable_hmbird_ext=true` 走这条路径（同时跳过 Ace 6）。
 - 关闭 `CONFIG_HMBIRD_SCHED`，避免 in-tree hmbird 的 `hmbird`/`scx`
   governor 和 `/proc/sys/hmbird_II` 与 hmbird_II 抢注册；
 - 内置 RMX5010 gh-watchdog s2idle 守卫（`patch/watchdog/`）：保持原厂
-  `wakeup_enable=1` 不变、不写 sysfs，在 s2idle 前后调用厂商 gh-watchdog
-  的 `resume_early`/`suspend_late` 回调重新武装/恢复其 pet timer/kthread，
-  避免单次长 s2idle 触发 QCOM Apps Watchdog ~20s bark → panic。
+  `wakeup_enable=1` 不变、不写 sysfs；s2idle 设备挂起/恢复窗口内临时置位
+  厂商驱动自己的 hibernation 标志（wdog_dd `+0x408`），让
+  `qcom_wdt_pet_suspend()` 走已有的 `disable_wdt` 分支真正停用 vWDOG、
+  `qcom_wdt_pet_resume()` 在恢复时重新 enable/reset 并重启喂狗，避免长
+  s2idle 期间 timer 冻结无法喂狗导致 ~20s bark → panic；首次挂起/恢复
+  dmesg 打印 `gh-watchdog s2idle guard: ... armed/disarmed`。
 - 云控项目号伪装不在内核里做（不修改 `oplusboot.prjname`）；一加15 云控
   由外置 LSPosed 模块在 `com.oplus.cosa` 进程内上报 24831，本次内核保持
   `oplusboot.prjname=24600`，配合 stock gameopt 驱动 hmbird 游戏场景。

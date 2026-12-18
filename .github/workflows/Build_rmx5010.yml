@@ -1110,30 +1110,58 @@ jobs:
             --vmlinux out/vmlinux \
             --crc-table "$GITHUB_WORKSPACE/patch/sched_ext/vendor_gameopt_crc.tsv" \
             --image out/arch/arm64/boot/Image --check
-          # 内置看门狗修复（RMX5010）：s2idle 前后重新武装/恢复厂商 gh-watchdog
-          # 的 pet timer/kthread，且绝不改写 wakeup_enable（必须保持原厂 1）。
+          # 内置看门狗修复（RMX5010）：s2idle 时在 dpm_suspend_start 前置位厂商
+          # gh-watchdog 的 hibernation 标志（wdog_dd+0x408）让 pet_suspend 真正
+          # disable vWDOG、resume 后 restore 标志并重新 enable；绝不改写
+          # wakeup_enable（必须保持原厂 1），也不写 sysfs。
           if [ "${DEVICES_NAME:-}" = "realme_GT7pro" ]; then
-            grep -q 'qcom_gh_wdt_s2idle_guard(true);' kernel/power/suspend.c || {
-              echo "::error::suspend.c 缺少 s2idle 前 gh-watchdog 守卫调用"
+            grep -q 'QCOM_GH_WDT_HIBERNATION_OFFSET' kernel/power/suspend.c || {
+              echo "::error::suspend.c 缺少 gh-watchdog hibernation 标志偏移"
               exit 1
             }
-            grep -q 'qcom_gh_wdt_s2idle_guard(false);' kernel/power/suspend.c || {
-              echo "::error::suspend.c 缺少 s2idle 后 gh-watchdog 守卫调用"
+            grep -q 'dev_get_drvdata(dev)' kernel/power/suspend.c || {
+              echo "::error::guard 没有通过 dev_get_drvdata 取 wdog_dd"
               exit 1
             }
-            grep -q 'pm->resume_early(dev)' kernel/power/suspend.c || {
-              echo "::error::guard 没有调用 gh-watchdog resume_early"
+            grep -q 'gh-watchdog s2idle guard:' kernel/power/suspend.c || {
+              echo "::error::guard 缺少运行时日志标记"
               exit 1
             }
-            grep -q 'pm->suspend_late(dev)' kernel/power/suspend.c || {
-              echo "::error::guard 没有调用 gh-watchdog suspend_late"
+            if ! grep -a -q 'gh-watchdog s2idle guard: ' out/vmlinux; then
+              echo "::error::vmlinux 缺少 gh-watchdog s2idle guard 运行时标记"
               exit 1
-            }
+            fi
             if grep -q '"wakeup_enable"\|wakeup_enable_store\|/wakeup_enable' kernel/power/suspend.c; then
               echo "::error::guard 不得改写 wakeup_enable"
               exit 1
             fi
-            echo "watchdog guard: gh-watchdog s2idle arm/disarm in place (wakeup_enable untouched)"
+            if grep -q 'WRITE_ONCE(wd\[QCOM_GH_WDT_WAKEUP_ENABLE_OFFSET\]' kernel/power/suspend.c; then
+              echo "::error::guard 不得写入 wakeup_enable 偏移"
+              exit 1
+            fi
+            python3 - <<'PY' || exit 1
+          import re, sys
+          src = open("kernel/power/suspend.c", encoding="utf-8").read()
+          m = re.search(r"int suspend_devices_and_enter\(suspend_state_t state\)\s*\{(.*?)\n\}\n", src, re.S)
+          if not m:
+              print("::error::找不到 suspend_devices_and_enter()")
+              sys.exit(1)
+          body = m.group(1)
+          arm = body.find("qcom_gh_wdt_s2idle_guard(true);")
+          susp = body.find("error = dpm_suspend_start(PMSG_SUSPEND);")
+          res = body.find("dpm_resume_end(PMSG_RESUME);")
+          disarm = body.find("qcom_gh_wdt_s2idle_guard(false);")
+          if not (0 <= arm < susp < res < disarm):
+              print("::error::guard 必须包住 dpm_suspend_start()..dpm_resume_end() 窗口")
+              sys.exit(1)
+          if "PM_SUSPEND_TO_IDLE" not in body[arm - 120:arm]:
+              print("::error::guard 启用只应针对 PM_SUSPEND_TO_IDLE")
+              sys.exit(1)
+          if "if (wdt_guard_armed)" not in body:
+              print("::error::guard 恢复缺少 armed 守卫")
+              sys.exit(1)
+          print("watchdog guard: hibernation flag wraps s2idle dpm suspend/resume, wakeup_enable untouched")
+          PY
           fi
           if ! grep -qx "CONFIG_OPLUS_BSP_SCHED_EXT=y" out/.config; then
             echo "::error::CONFIG_OPLUS_BSP_SCHED_EXT 不是 y，hmbird_II 没编进 vmlinux"
