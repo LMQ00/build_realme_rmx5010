@@ -2608,6 +2608,22 @@ static s32 scx_select_cpu_dfl(struct task_struct *p, s32 prev_cpu,
 	 * This is necessary to protect llc_cpus.
 	 */
 	rcu_read_lock();
+	/*
+	 * 厂商 oplus_bsp_game_opt.ko 通过该 tracepoint 给出任务的首选 CPU
+	 * （game_opt 的 es4g 场景表）；未加载 game_opt 时 tracepoint 关闭，
+	 * 静态键判空，不改变默认选核逻辑。
+	 */
+	{
+		int gameopt_cpu = -1;
+
+		trace_android_vh_scx_select_cpu_dfl(p, &gameopt_cpu);
+		if (gameopt_cpu >= 0 && gameopt_cpu < nr_cpu_ids &&
+		    cpu_online(gameopt_cpu) && cpu_active(gameopt_cpu) &&
+		    cpumask_test_cpu(gameopt_cpu, p->cpus_ptr)) {
+			cpu = gameopt_cpu;
+			goto cpu_found;
+		}
+	}
 
 	/*
 	 * If WAKE_SYNC, the waker's local DSQ is empty, and the system is
@@ -3253,7 +3269,15 @@ static void switched_from_scx(struct rq *rq, struct task_struct *p)
 	scx_ops_disable_task(p);
 }
 
-static void wakeup_preempt_scx(struct rq *rq, struct task_struct *p,int wake_flags) {}
+static void wakeup_preempt_scx(struct rq *rq, struct task_struct *p, int wake_flags)
+{
+	int preempt = 0;
+
+	/* 厂商 game_opt 可按场景要求唤醒任务立即抢占当前任务。 */
+	trace_android_vh_check_preempt_curr_scx(rq, p, wake_flags, &preempt);
+	if (preempt)
+		resched_curr(rq);
+}
 static void switched_to_scx(struct rq *rq, struct task_struct *p) {}
 
 int scx_check_setscheduler(struct task_struct *p, int policy)

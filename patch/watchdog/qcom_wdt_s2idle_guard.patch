@@ -1,0 +1,77 @@
+--- a/kernel/power/suspend.c
++++ b/kernel/power/suspend.c
+@@ -31,6 +31,8 @@
+ #include <linux/compiler.h>
+ #include <linux/moduleparam.h>
+ #include <linux/wakeup_reason.h>
++#include <linux/device.h>
++#include <linux/platform_device.h>
+ #include <trace/hooks/suspend.h>
+ 
+ #include "power.h"
+@@ -399,6 +401,55 @@
+ 	local_irq_enable();
+ }
+ 
++/*
++ * RMX5010 (realme GT7 Pro) keeps the vendor gh-watchdog wakeup_enable at its
++ * factory default 1.  With that setting qcom_wdt_pet_suspend() renews the
++ * virtual watchdog and deletes its pet timer instead of disabling the watchdog
++ * (the disable branch runs only when wakeup_enable == 0 or on hibernation), so
++ * a single s2idle window longer than the ~20s bark timeout panics the device.
++ *
++ * Re-arm the driver's own resume_early callback (qcom_wdt_pet_resume) right
++ * before entering s2idle, which clears freeze_in_progress, resets vWDOG and
++ * restarts the vendor pet timer/kthread so the watchdog is fed during s2idle.
++ * Immediately after s2idle returns, call its suspend_late callback again so the
++ * normal dpm_resume_early() path resumes the driver from the expected state.
++ * wakeup_enable is left untouched (still 1).
++ */
++static int qcom_gh_wdt_s2idle_match(struct device *dev, const void *data)
++{
++	return dev->driver && !strcmp(dev->driver->name, "gh-watchdog");
++}
++
++static void qcom_gh_wdt_s2idle_guard(bool arm)
++{
++	struct device *dev;
++	const struct dev_pm_ops *pm;
++	int ret;
++
++	dev = bus_find_device(&platform_bus_type, NULL, NULL,
++			      qcom_gh_wdt_s2idle_match);
++	if (!dev)
++		return;
++
++	device_lock(dev);
++	pm = dev->driver ? dev->driver->pm : NULL;
++	if (pm) {
++		if (arm && pm->resume_early) {
++			ret = pm->resume_early(dev);
++			if (ret)
++				pr_warn_once("gh-watchdog s2idle arm failed: %d\n",
++					     ret);
++		} else if (!arm && pm->suspend_late) {
++			ret = pm->suspend_late(dev);
++			if (ret)
++				pr_warn_once("gh-watchdog s2idle disarm failed: %d\n",
++					     ret);
++		}
++	}
++	device_unlock(dev);
++	put_device(dev);
++}
++
+ /**
+  * suspend_enter - Make the system enter the given sleep state.
+  * @state: System sleep state to enter.
+@@ -444,7 +495,9 @@
+ 		goto Platform_wake;
+ 
+ 	if (state == PM_SUSPEND_TO_IDLE) {
++		qcom_gh_wdt_s2idle_guard(true);
+ 		s2idle_loop();
++		qcom_gh_wdt_s2idle_guard(false);
+ 		goto Platform_wake;
+ 	}
+ 

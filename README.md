@@ -32,6 +32,7 @@ patch/lz4kds/                          # LZ4KDS 实现（intree/driver/module/ab
 patch/fengchi/                         # Ace 6 风驰补丁、提取文件、apply 脚本
 patch/sched_ext/                       # 6.12 sched_ext 回移 + 内置 hmbird_II
 patch/memcomp/                         # memcomp RFC v1 回移到 6.6.118（含 apply 脚本/补丁/校验和）
+patch/watchdog/                        # RMX5010 gh-watchdog s2idle 内置守卫（保持 wakeup_enable=1）
 patch/Fix_Screen_Flickering.patch      # 6.6.118 屏幕闪烁修复
 patch/adios_ioscheduler_6.6.patch      # 可选 ADIOS
 tools/dtbo/patch_hmbird_dtbo.py        # DTBO 注入工具（本地）
@@ -113,8 +114,20 @@ CI 里用 `enable_hmbird_ext=true` 走这条路径（同时跳过 Ace 6）。
   vendor_boot 里按 stock 树构建、`module_layout`/CRC 不一致的 KO
   （ufs/iommu/clk/pinctrl 等首阶段模块）以 taint 方式继续加载，而不是
   `-ENOEXEC` 直接拒绝；**这是有意的 ABI 取舍，不是“ABI 兼容”**；
+- `game_opt_hooks.patch` + CI `vendor_gameopt_crc.tsv` CRC 对齐补上原厂
+  `oplus_bsp_game_opt.ko` 需要的 `android_vh_scx_select_cpu_dfl` /
+  `android_vh_check_preempt_curr_scx` 两个 tracepoint（含调用点）；用户态
+  KernelSU 模块在 post-fs-data/run.sh 显式 insmod 原厂 game_opt.ko，恢复
+  `/proc/game_opt/cpu_max_freq`、`cpu_min_freq` 等节点；
 - 关闭 `CONFIG_HMBIRD_SCHED`，避免 in-tree hmbird 的 `hmbird`/`scx`
-  governor 和 `/proc/sys/hmbird_II` 与 hmbird_II 抢注册。
+  governor 和 `/proc/sys/hmbird_II` 与 hmbird_II 抢注册；
+- 内置 RMX5010 gh-watchdog s2idle 守卫（`patch/watchdog/`）：保持原厂
+  `wakeup_enable=1` 不变、不写 sysfs，在 s2idle 前后调用厂商 gh-watchdog
+  的 `resume_early`/`suspend_late` 回调重新武装/恢复其 pet timer/kthread，
+  避免单次长 s2idle 触发 QCOM Apps Watchdog ~20s bark → panic。
+- 云控项目号伪装不在内核里做（不修改 `oplusboot.prjname`）；一加15 云控
+  由外置 LSPosed 模块在 `com.oplus.cosa` 进程内上报 24831，本次内核保持
+  `oplusboot.prjname=24600`，配合 stock gameopt 驱动 hmbird 游戏场景。
 
 `hmbird_II` 现在用 `CONFIG_OPLUS_BSP_SCHED_EXT=y` **编进 vmlinux**
 （`late_initcall`），不再打独立 KO/KernelSU 模块。原因是 realme 的 vendor

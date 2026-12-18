@@ -1,0 +1,7 @@
+# RMX5010 6.6.118 原厂 vendor_dlkm/lib/modules/oplus_bsp_game_opt.ko 的
+# __versions 期望 CRC（从 KO 的 __versions 节直接解析）。其中两个 scx hook
+# 在原厂由 oplus_bsp_sched_ext.ko 导出，genksyms 与本树声明算出的值不同，
+# CI 链接后用 tools/walt/align_export_crc.py 对齐 __kcrctab_gpl。
+__tracepoint_android_vh_scx_select_cpu_dfl	0x76ea25e7	__ksymtab_gpl
+__tracepoint_android_vh_check_preempt_curr_scx	0x890e50b1	__ksymtab_gpl
+__tracepoint_android_vh_scx_sched_lpm_disallowed_time	0xe6d5ecb8	__ksymtab_gpl

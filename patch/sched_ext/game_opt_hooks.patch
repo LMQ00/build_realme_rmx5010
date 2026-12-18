@@ -1,0 +1,28 @@
+--- a/include/trace/hooks/sched.h
++++ b/include/trace/hooks/sched.h
+@@ -450,6 +450,14 @@
+ 	TP_PROTO(int cpu, int *disallow),
+ 	TP_ARGS(cpu, disallow));
+ 
++DECLARE_HOOK(android_vh_scx_select_cpu_dfl,
++	TP_PROTO(struct task_struct *p, int *cpu),
++	TP_ARGS(p, cpu));
++
++DECLARE_HOOK(android_vh_check_preempt_curr_scx,
++	TP_PROTO(struct rq *rq, struct task_struct *p, int wake_flags, int *preempt),
++	TP_ARGS(rq, p, wake_flags, preempt));
++
+ DECLARE_HOOK(android_vh_sched_setaffinity_early,
+ 	TP_PROTO(struct task_struct *p, const struct cpumask *new_mask, bool *retval),
+ 	TP_ARGS(p, new_mask, retval));
+--- a/kernel/sched/vendor_hooks.c
++++ b/kernel/sched/vendor_hooks.c
+@@ -25,6 +25,8 @@
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_scx_set_cpus_allowed);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_scx_task_switch_finish);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_scx_sched_lpm_disallowed_time);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_scx_select_cpu_dfl);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_check_preempt_curr_scx);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_switching_to_scx);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_enqueue_task);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_dequeue_task);

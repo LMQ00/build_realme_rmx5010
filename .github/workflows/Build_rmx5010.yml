@@ -148,7 +148,9 @@ jobs:
           bash -n patch/sched_ext/apply_sched_ext.sh
           bash -n patch/walt612/apply_walt612.sh
           bash -n patch/memcomp/apply_memcomp.sh
+          bash -n patch/watchdog/apply_watchdog_guard.sh
           (cd patch/memcomp && sha256sum -c SHA256SUMS)
+          (cd patch/watchdog && sha256sum -c SHA256SUMS)
           python3 -m py_compile tools/dtbo/patch_hmbird_dtbo.py
           python3 -m py_compile tools/flash/build_flash_kit.py
           python3 -m py_compile tools/hmbird/build_userspace_module.py
@@ -511,6 +513,13 @@ jobs:
           set -euo pipefail
           cd kernel_workspace
           bash "$GITHUB_WORKSPACE/patch/walt612/apply_walt612.sh" "$(pwd)/common"
+
+      - name: 🔧 Apply gh-watchdog s2idle guard (内置看门狗修复)
+        if: ${{ env.ENABLE_HMBIRD_EXT == 'true' && env.DEVICES_NAME == 'realme_GT7pro' }}
+        run: |
+          set -euo pipefail
+          cd kernel_workspace
+          bash "$GITHUB_WORKSPACE/patch/watchdog/apply_watchdog_guard.sh" "$(pwd)/common"
 
       - name: 🔧 Add Re-Kernel Support (添加 Re-Kernel 支持)
         if: ${{ env.ENABLE_REKERNEL == 'true' }}
@@ -992,6 +1001,30 @@ jobs:
             --vmlinux out/vmlinux --crc-table "$CRC_TABLE" \
             --image out/arch/arm64/boot/Image --check
 
+      - name: 🔧 Align game_opt tracepoint export CRCs (对齐原厂 game_opt.ko)
+        if: ${{ env.ENABLE_HMBIRD_EXT == 'true' }}
+        run: |
+          set -euo pipefail
+          export PATH="$GITHUB_WORKSPACE/kernel_workspace/clang18/bin:$GITHUB_WORKSPACE/kernel_workspace/build-tools/bin:$PATH"
+          cd kernel_workspace/common
+          CRC_TABLE="$GITHUB_WORKSPACE/patch/sched_ext/vendor_gameopt_crc.tsv"
+          OBJCOPY=$(command -v llvm-objcopy || command -v llvm-objcopy-18 || true)
+          [ -n "$OBJCOPY" ] || { echo "::error::找不到 llvm-objcopy（clang18 工具链）"; exit 1; }
+          # 原厂 oplus_bsp_sched_ext.ko 定义这两个 hook 时算出的 genksyms CRC
+          # 与本树 vmlinux 声明不同；game_opt.ko 的 __versions 认原厂值。
+          # 只改 __kcrctab_gpl 的 4 字节 CRC，不改符号地址/代码。
+          python3 "$GITHUB_WORKSPACE/tools/walt/align_export_crc.py" \
+            --vmlinux out/vmlinux --crc-table "$CRC_TABLE" --dry-run
+          python3 "$GITHUB_WORKSPACE/tools/walt/align_export_crc.py" \
+            --vmlinux out/vmlinux --crc-table "$CRC_TABLE"
+          # 不能重新 make Image：vmlinux 目标带 FORCE，会重新 link 覆盖刚写的
+          # __kcrctab。按 arch/arm64/boot/Makefile 同组 flags 从 vmlinux 重新出 Image。
+          "$OBJCOPY" -O binary -R .note -R .note.gnu.build-id -R .comment -S \
+            out/vmlinux out/arch/arm64/boot/Image
+          python3 "$GITHUB_WORKSPACE/tools/walt/align_export_crc.py" \
+            --vmlinux out/vmlinux --crc-table "$CRC_TABLE" \
+            --image out/arch/arm64/boot/Image --check
+
       - name: 🧪 Check hmbird symbols (核对风驰符号)
         if: ${{ env.ENABLE_SCX == 'true' && env.ENABLE_HMBIRD_EXT != 'true' }}
         run: |
@@ -1052,6 +1085,56 @@ jobs:
             echo "::error::WALT sched_lpm_disallowed_time 没有调用 lpm disallow hook"
             exit 1
           }
+          # 原厂 oplus_bsp_game_opt.ko 需要这两个 tracepoint 符号，否则模块
+          # 拒收、/proc/game_opt 不建立、gameopt 侧 FreqControl 立即失败退出。
+          for s in __tracepoint_android_vh_scx_select_cpu_dfl \
+                   __tracepoint_android_vh_check_preempt_curr_scx; do
+            for pat in " $s$" " __ksymtab_$s$"; do
+              if ! grep -q "$pat" out/System.map; then
+                echo "::error::System.map 缺少 $s 导出（game_opt_hooks.patch 没应用？）"
+                exit 1
+              fi
+            done
+            grep " $s$" out/System.map
+          done
+          grep -q 'trace_android_vh_scx_select_cpu_dfl(p, &gameopt_cpu)' kernel/sched/ext.c || {
+            echo "::error::ext.c 的 scx_select_cpu_dfl 没有调用 game_opt select hook"
+            exit 1
+          }
+          grep -q 'trace_android_vh_check_preempt_curr_scx(rq, p, wake_flags, &preempt)' kernel/sched/ext.c || {
+            echo "::error::ext.c 的 wakeup_preempt_scx 没有调用 game_opt preempt hook"
+            exit 1
+          }
+          # CRC 必须等于原厂 game_opt.ko __versions 里的值（vmlinux 与最终 Image）。
+          python3 "$GITHUB_WORKSPACE/tools/walt/align_export_crc.py" \
+            --vmlinux out/vmlinux \
+            --crc-table "$GITHUB_WORKSPACE/patch/sched_ext/vendor_gameopt_crc.tsv" \
+            --image out/arch/arm64/boot/Image --check
+          # 内置看门狗修复（RMX5010）：s2idle 前后重新武装/恢复厂商 gh-watchdog
+          # 的 pet timer/kthread，且绝不改写 wakeup_enable（必须保持原厂 1）。
+          if [ "${DEVICES_NAME:-}" = "realme_GT7pro" ]; then
+            grep -q 'qcom_gh_wdt_s2idle_guard(true);' kernel/power/suspend.c || {
+              echo "::error::suspend.c 缺少 s2idle 前 gh-watchdog 守卫调用"
+              exit 1
+            }
+            grep -q 'qcom_gh_wdt_s2idle_guard(false);' kernel/power/suspend.c || {
+              echo "::error::suspend.c 缺少 s2idle 后 gh-watchdog 守卫调用"
+              exit 1
+            }
+            grep -q 'pm->resume_early(dev)' kernel/power/suspend.c || {
+              echo "::error::guard 没有调用 gh-watchdog resume_early"
+              exit 1
+            }
+            grep -q 'pm->suspend_late(dev)' kernel/power/suspend.c || {
+              echo "::error::guard 没有调用 gh-watchdog suspend_late"
+              exit 1
+            }
+            if grep -q '"wakeup_enable"\|wakeup_enable_store\|/wakeup_enable' kernel/power/suspend.c; then
+              echo "::error::guard 不得改写 wakeup_enable"
+              exit 1
+            fi
+            echo "watchdog guard: gh-watchdog s2idle arm/disarm in place (wakeup_enable untouched)"
+          fi
           if ! grep -qx "CONFIG_OPLUS_BSP_SCHED_EXT=y" out/.config; then
             echo "::error::CONFIG_OPLUS_BSP_SCHED_EXT 不是 y，hmbird_II 没编进 vmlinux"
             exit 1
@@ -1796,6 +1879,11 @@ jobs:
           if [ "${PANIC_CAPTURE:-0}" = "1" ]; then
             printf 'panic_capture_config=CONFIG_PANIC_ON_OOPS=y,CONFIG_PANIC_TIMEOUT=10,CONFIG_BOOTPARAM_SOFTLOCKUP_PANIC=y,CONFIG_BOOTPARAM_HUNG_TASK_PANIC=y\n' \
               >> AnyKernel3/hmbird_builtin.txt
+          fi
+          if [ "${DEVICES_NAME:-}" = "realme_GT7pro" ]; then
+            printf 'watchdog_guard=qcom_gh_wdt_s2idle\n' \
+              >> AnyKernel3/hmbird_builtin.txt
+            grep -qx 'watchdog_guard=qcom_gh_wdt_s2idle' AnyKernel3/hmbird_builtin.txt
           fi
           # 标记必须与构建变体一致：产物名的后缀和包内标记同源。
           grep -qx "walt_init_mode=$WALT_MODE" AnyKernel3/hmbird_builtin.txt

@@ -15,7 +15,9 @@ adb shell su -c 'sh -s' < tools/hmbird/verify_hmbird.sh
 也可以在手机上的 root shell 里执行（先 `adb push` 到 `/data/local/tmp` 再由
 用户自己决定，本工具不替用户推送）。
 
-输出按链路分组：内核 → DTBO → 内置 hmbird_II → 内核代际 → 调速器 → 用户态调度器 →
+输出按链路分组：内核 → DTBO → 内置 hmbird_II → game_opt（两个 tracepoint、
+`/sys/module/oplus_bsp_game_opt`、`/proc/game_opt` 与
+`cpu_max_freq`/`cpu_min_freq`）→ 内核代际 → 调速器 → 用户态调度器 →
 sched_ext/场景 → 结论。每项 `[PASS]/[FAIL]/[WARN]`，退出码 0 表示内核侧与用户态
 调度器都在位，1 表示至少一环缺失。17.0 模块还会检查 4 个新节点、7 个新 kfunc
 与 stub 的 `/data/adb/hm` 路径；governor 不是 hmbird 时
@@ -113,9 +115,23 @@ realme 两个都没有，且 `/system_ext` 是只读 EROFS，模块无法往里�
   `sys.oplus.hmbird.manager.start.time.count=1`（17.0 manager 启动 4 次后会
   自锁到重启）；`run.sh` 在 run.log >4MB 时滚到 `run.log.1`；
 - `customize.sh` 检查 dtbo `HMBIRD_EXT`、`ext_sched_class`、
-  `bpf_iter_bits_new`/`bpf_cpumask_weight`，以及对应版本的 `hb_bpf_*`；
-  17.0 还检查 `uclamp_ctrl`/`camera_sub_scene`/`kswapd0_boost`/`params_backup`
-  四个新节点。
+  `bpf_iter_bits_new`/`bpf_cpumask_weight`、两个 game_opt tracepoint
+  （`__tracepoint_android_vh_scx_select_cpu_dfl`/
+  `__tracepoint_android_vh_check_preempt_curr_scx`），以及对应版本的
+  `hb_bpf_*`；17.0 还检查 `uclamp_ctrl`/`camera_sub_scene`/`kswapd0_boost`/
+  `params_backup` 四个新节点。
+- `post-fs-data.sh` 和 `run.sh` 绕过 modprobe，显式 insmod 原厂
+  `/vendor_dlkm/lib/modules/oplus_bsp_game_opt.ko`（兼容
+  `/vendor/lib/modules/...`），恢复 `/proc/game_opt` 与
+  `cpu_max_freq`/`cpu_min_freq`；不加载与内置 hmbird_II 冲突的厂商
+  `oplus_bsp_sched_ext.ko`。`post-fs-data.sh` 写
+  `/data/adb/modules/hmbird_userspace/game_opt.log`，`initrc` 服务增加
+  `SYS_MODULE` 能力供 `run.sh` 重试。
+- `sepolicy.rule` 保留 3240e2d 的修复：KernelSU 无冒号语法
+  `allow ksu sysfs_devices_system_cpu dir/file ...`，以及
+  `allow hal_gameopt_oplus_aidl default_android_service service_manager find;`、
+  `allow hal_gameopt_oplus_aidl ksu binder { call transfer };`、
+  `allow ksu hal_gameopt_oplus_aidl binder { call transfer };`。
 
 ### 17.0 multimedia BPF 的 6.6 verifier 补丁
 
