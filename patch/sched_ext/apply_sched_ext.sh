@@ -107,6 +107,19 @@ else
 	die "lpm_disallow_hook.patch 无法应用（源码树不匹配）"
 fi
 
+echo "==> 回移 game_opt 需要的 scx vendor hooks"
+# 厂商 oplus_bsp_game_opt.ko 注册 android_vh_scx_select_cpu_dfl 和
+# android_vh_check_preempt_curr_scx；vmlinux 缺这两个导出符号时模块拒收，
+# /proc/game_opt 不建立，gameopt 的 FreqControl 随即失败并退出。
+if grep -q 'android_vh_check_preempt_curr_scx' "$KDIR/include/trace/hooks/sched.h" 2>/dev/null; then
+	echo "    game_opt_hooks.patch 已存在，跳过"
+elif patch -d "$KDIR" -p1 --dry-run --forward -s < "$HERE/game_opt_hooks.patch" 2>/dev/null; then
+	patch -d "$KDIR" -p1 --forward -s < "$HERE/game_opt_hooks.patch"
+	echo "    game_opt_hooks.patch 已应用"
+else
+	die "game_opt_hooks.patch 无法应用（源码树不匹配）"
+fi
+
 echo "==> 回移 6.12 的 BPF 子程序参数/RCU 退出语义"
 # v2 插件的 multimedia_select_cpu 用 map_value 指针调用静态子程序
 # hmbird_pick_idle_preempt_cpu_wrapper，并在 bpf_rcu_read_lock() 内返回；

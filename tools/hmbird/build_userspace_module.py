@@ -63,6 +63,25 @@ author=LMQ00
 description=__DESCRIPTION__
 """
 
+GAME_OPT_LOAD = """# 厂商 game_opt.ko 依赖原厂 oplus_bsp_sched_ext.ko，而本内核用内置 hmbird_II
+# 取代了它；libmodprobe 合并依赖时可能跳过 game_opt，导致 /proc/game_opt 与
+# cpu_max_freq/cpu_min_freq 节点缺失。这里绕过 modprobe 显式 insmod 原厂
+# game_opt；不加载与内置实现冲突的厂商 oplus_bsp_sched_ext.ko。
+load_vendor_game_opt() {
+	[ -d /sys/module/oplus_bsp_game_opt ] && return 0
+	for _ko in /vendor_dlkm/lib/modules/oplus_bsp_game_opt.ko \\
+		    /vendor/lib/modules/oplus_bsp_game_opt.ko; do
+		[ -f "$_ko" ] || continue
+		if insmod "$_ko"; then
+			echo "loaded $_ko"
+			return 0
+		fi
+	done
+	echo "oplus_bsp_game_opt.ko load failed"
+	return 1
+}
+"""
+
 CUSTOMIZE_16 = """#!/system/bin/sh
 # 安装前检查：缺任何一项，模块即使装上也无法让 hmbird 生效。
 ui_print "- 风驰 hmbird 用户态（一加15 16.0 插件）"
@@ -78,6 +97,12 @@ grep -q " ext_sched_class$" /proc/kallsyms 2>/dev/null || \\
 for s in bpf_iter_bits_new bpf_cpumask_weight; do
 	grep -qw "$s" /proc/kallsyms 2>/dev/null || \\
 		abort "内核缺少核心 kfunc $s，先刷带 bpf_core_kfuncs.patch 的 AK3"
+done
+
+for s in __tracepoint_android_vh_scx_select_cpu_dfl \\
+	 __tracepoint_android_vh_check_preempt_curr_scx; do
+	grep -qw "$s" /proc/kallsyms 2>/dev/null || \\
+		abort "内核缺少 game_opt tracepoint $s，先刷带 game_opt_hooks.patch 的 AK3"
 done
 
 
@@ -131,6 +156,12 @@ for s in bpf_iter_bits_new bpf_cpumask_weight; do
 		abort "内核缺少核心 kfunc $s，先刷带 bpf_core_kfuncs.patch 的 AK3"
 done
 
+for s in __tracepoint_android_vh_scx_select_cpu_dfl \\
+	 __tracepoint_android_vh_check_preempt_curr_scx; do
+	grep -qw "$s" /proc/kallsyms 2>/dev/null || \\
+		abort "内核缺少 game_opt tracepoint $s，先刷带 game_opt_hooks.patch 的 AK3"
+done
+
 # 17.0 比 16.0 v2 多调这 7 个 hb_bpf_*；缺一个 skeleton 就 -22。
 for s in hb_bpf_cfg_camera_sub_scene hb_bpf_cfg_uclamp_ctrl_get \\
 	 hb_bpf_consume_wake_boost hb_bpf_disallow_run_rq hb_bpf_get_allow_mask \\
@@ -173,6 +204,13 @@ chmod 0644 "$MOD/lib/libhmbird_v1.so" "$MOD/lib/libhmbird_v2.so" 2>/dev/null
 setprop sys.oplus.hmbird.manager.enable 1 2>/dev/null
 setprop persist.sys.oplus.hmbird.force_version true 2>/dev/null
 setprop persist.sys.oplus.hmbird.force_version_num __VERSION__ 2>/dev/null
+
+__GAME_OPT_LOAD__
+# 尽早显式加载原厂 game_opt.ko，让 /proc/game_opt 在 gameopt-service 启动前就位。
+{
+	echo "[$(date)] load vendor oplus_bsp_game_opt.ko"
+	load_vendor_game_opt
+} >"$MOD/game_opt.log" 2>&1 || true
 exit 0
 """
 
@@ -193,15 +231,27 @@ setprop sys.oplus.hmbird.manager.start.time.count 1 2>/dev/null
 # 从 16.0 模块切过来时清掉旧版本选择，17.0 不读这两个 prop。
 setprop persist.sys.oplus.hmbird.force_version false 2>/dev/null
 setprop persist.sys.oplus.hmbird.force_version_num 0 2>/dev/null
+
+__GAME_OPT_LOAD__
+# 尽早显式加载原厂 game_opt.ko，让 /proc/game_opt 在 gameopt-service 启动前就位。
+{
+	echo "[$(date)] load vendor oplus_bsp_game_opt.ko"
+	load_vendor_game_opt
+} >"$MOD/game_opt.log" 2>&1 || true
 exit 0
 """
 
-SEPOLICY = """# manager 以 u:r:ksu:s0 root 运行；Android 策略默认没有让 ksu 写 cpufreq
-# sysfs 的 allow（而且对这类访问是 dontaudit，logcat/dmesg 里看不到 avc），
-# open(O_WRONLY) 直接 EACCES。这里只放开 cpufreq sysfs 的读写，不放宽整个
-# sysfs。scaling_governor 的 type 是 sysfs_devices_system_cpu。
-allow ksu sysfs_devices_system_cpu:dir search;
-allow ksu sysfs_devices_system_cpu:file { open read write getattr setattr };
+SEPOLICY = """# manager 以 u:r:ksu:s0 root 运行；放行 cpufreq sysfs 读写。
+# KernelSU sepolicy.rule 语法为 allow <scontext> <tcontext> <tclass> <perms>;
+# （checkpolicy 的 :dir / :file 冒号写法会被 ksud 判 Parse error。）
+allow ksu sysfs_devices_system_cpu dir search;
+allow ksu sysfs_devices_system_cpu file { open read write getattr setattr };
+# RMX5010 无 hmbird service_contexts 映射，服务落到 default_android_service；
+# gameopt HAL 需要 find 该服务，并 binder call/transfer 到 manager 所在 ksu 域。
+allow hal_gameopt_oplus_aidl default_android_service service_manager find;
+allow hal_gameopt_oplus_aidl ksu binder { call transfer };
+# manager 回调 gameopt 所需。
+allow ksu hal_gameopt_oplus_aidl binder { call transfer };
 """
 
 RUN_16 = """#!/system/bin/sh
@@ -220,6 +270,9 @@ for p in policy0 policy6; do
 	g=/sys/devices/system/cpu/cpufreq/$p/scaling_governor
 	[ -e "$g" ] && chmod 0666 "$g" 2>/dev/null
 done
+__GAME_OPT_LOAD__
+# post-fs-data 阶段可能因依赖模块未就绪而失败，manager 启动前再补一次。
+load_vendor_game_opt
 export LD_LIBRARY_PATH="$MODDIR/lib"
 exec "$MODDIR/bin/oplusHmbirdBpfManager"
 """
@@ -251,6 +304,9 @@ for p in policy0 policy4 policy6 policy7; do
 	g=/sys/devices/system/cpu/cpufreq/$p/scaling_governor
 	[ -e "$g" ] && chmod 0666 "$g" 2>/dev/null
 done
+__GAME_OPT_LOAD__
+# post-fs-data 阶段可能因依赖模块未就绪而失败，manager 启动前再补一次。
+load_vendor_game_opt
 export LD_LIBRARY_PATH="$MODDIR/lib"
 exec "$MODDIR/bin/oplusHmbirdBpfManager"
 """
@@ -261,7 +317,7 @@ INITRC = """# hmbird 用户态 manager（一加15 16.0/17.0 插件）
 service hmbird_userspace /system/bin/sh /data/adb/modules/hmbird_userspace/run.sh
     user root
     group root system readproc
-    capabilities CHOWN DAC_OVERRIDE SYS_ADMIN NET_ADMIN SETGID SETUID SYS_NICE
+    capabilities CHOWN DAC_OVERRIDE SYS_ADMIN SYS_MODULE NET_ADMIN SETGID SETUID SYS_NICE
     seclabel u:r:ksu:s0
     disabled
     oneshot
@@ -396,9 +452,11 @@ def build16(manager, libs, version, out):
         encoding="utf-8")
     (stage / "customize.sh").write_text(CUSTOMIZE_16, encoding="utf-8")
     (stage / "post-fs-data.sh").write_text(
-        render(POST_FS_DATA_16.replace("__VERSION__", str(version))), encoding="utf-8")
+        render(POST_FS_DATA_16.replace("__VERSION__", str(version))
+               .replace("__GAME_OPT_LOAD__", GAME_OPT_LOAD)), encoding="utf-8")
     (stage / "run.sh").write_text(
-        RUN_16.replace("__VERSION__", str(version)), encoding="utf-8")
+        RUN_16.replace("__VERSION__", str(version))
+              .replace("__GAME_OPT_LOAD__", GAME_OPT_LOAD), encoding="utf-8")
     (stage / "initrc" / "hmbird_userspace.rc").write_text(INITRC, encoding="utf-8")
     (stage / "uninstall.sh").write_text(UNINSTALL_16, encoding="utf-8")
     (stage / "sepolicy.rule").write_text(SEPOLICY, encoding="utf-8")
@@ -435,8 +493,10 @@ def build17(manager17, libhmbirdm, out):
                  "需先刷带 17.0 kfunc/节点的 AK3 与 HMBIRD_EXT dtbo"),
         encoding="utf-8")
     (stage / "customize.sh").write_text(CUSTOMIZE_17, encoding="utf-8")
-    (stage / "post-fs-data.sh").write_text(POST_FS_DATA_17, encoding="utf-8")
-    (stage / "run.sh").write_text(RUN_17, encoding="utf-8")
+    (stage / "post-fs-data.sh").write_text(
+        POST_FS_DATA_17.replace("__GAME_OPT_LOAD__", GAME_OPT_LOAD), encoding="utf-8")
+    (stage / "run.sh").write_text(
+        RUN_17.replace("__GAME_OPT_LOAD__", GAME_OPT_LOAD), encoding="utf-8")
     (stage / "initrc" / "hmbird_userspace.rc").write_text(INITRC, encoding="utf-8")
     (stage / "uninstall.sh").write_text(UNINSTALL_17, encoding="utf-8")
     (stage / "sepolicy.rule").write_text(SEPOLICY, encoding="utf-8")

@@ -166,6 +166,36 @@ else
 	warn "读不到 $LOG：用户态模块没装或还没启动过，无法从日志判定内核代际"
 fi
 
+section "game_opt（厂商调频节点）"
+GO_TP_MISSING=""
+for s in __tracepoint_android_vh_scx_select_cpu_dfl \
+	 __tracepoint_android_vh_check_preempt_curr_scx; do
+	grep -qw "$s" /proc/kallsyms 2>/dev/null || GO_TP_MISSING="$GO_TP_MISSING $s"
+done
+if [ -n "$GO_TP_MISSING" ]; then
+	fail "内核缺 game_opt tracepoint：$GO_TP_MISSING（vendor oplus_bsp_game_opt.ko 会因 Unknown symbol 拒收）"
+else
+	pass "game_opt 所需两个 tracepoint 已在 kallsyms"
+fi
+if [ -d /sys/module/oplus_bsp_game_opt ]; then
+	pass "厂商 oplus_bsp_game_opt.ko 已加载"
+else
+	fail "厂商 oplus_bsp_game_opt.ko 未加载：/proc/game_opt 不会建立，gameopt FreqControl 会失败并 detach"
+	info "看 ${MODROOT:-/data/adb/modules/hmbird_userspace}/game_opt.log 与 dmesg（Unknown symbol / disagrees about version）"
+fi
+if [ -d /proc/game_opt ]; then
+	pass "/proc/game_opt 已建立"
+else
+	fail "/proc/game_opt 不存在"
+fi
+for f in /proc/game_opt/cpu_max_freq /proc/game_opt/cpu_min_freq; do
+	if [ -e "$f" ]; then
+		pass "$f 在位（$(rd "$f" 2>/dev/null | head -c 32)）"
+	else
+		fail "缺少 $f"
+	fi
+done
+
 section "调速器"
 GOV=$(rd /sys/devices/system/cpu/cpufreq/policy0/scaling_governor)
 AV=$(rd /sys/devices/system/cpu/cpufreq/policy0/scaling_available_governors)

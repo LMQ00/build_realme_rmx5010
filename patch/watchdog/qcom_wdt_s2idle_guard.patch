@@ -1,0 +1,110 @@
+--- a/kernel/power/suspend.c
++++ b/kernel/power/suspend.c
+@@ -31,6 +31,8 @@
+ #include <linux/compiler.h>
+ #include <linux/moduleparam.h>
+ #include <linux/wakeup_reason.h>
++#include <linux/device.h>
++#include <linux/platform_device.h>
+ #include <trace/hooks/suspend.h>
+ 
+ #include "power.h"
+@@ -399,6 +401,70 @@
+ 	local_irq_enable();
+ }
+ 
++/*
++ * RMX5010 (realme GT7 Pro) keeps the vendor gh-watchdog wakeup_enable at its
++ * factory default 1.  With that setting qcom_wdt_pet_suspend() renews vWDOG
++ * and deletes its pet timer instead of disabling the watchdog (the disable
++ * branch runs only when wakeup_enable == 0 or on hibernation), and s2idle
++ * freezes timers so the pet timer cannot run either; a single s2idle window
++ * longer than the ~20s bark timeout then panics the device.
++ *
++ * Keep wakeup_enable untouched at 1 and use the vendor driver's own
++ * hibernation path instead: set the per-driver hibernation flag (wdog_dd
++ * offset 0x408, same byte written by qcom_wdt_hibernation_notifier) around
++ * the s2idle device-suspend/resume window.  qcom_wdt_pet_suspend() then takes
++ * its existing disable_wdt branch (ops->disable_wdt, SMC mode 2) and
++ * qcom_wdt_pet_resume() re-enables vWDOG and restarts the pet timer/kthread
++ * after resume.  This matches the previously verified wakeup_enable=0
++ * mitigation while leaving the sysfs/default wakeup_enable value at 1.
++ */
++#define QCOM_GH_WDT_HIBERNATION_OFFSET	0x408
++#define QCOM_GH_WDT_WAKEUP_ENABLE_OFFSET	0x26
++
++static int qcom_gh_wdt_s2idle_match(struct device *dev, const void *data)
++{
++	return dev->driver && !strcmp(dev->driver->name, "gh-watchdog");
++}
++
++static void qcom_gh_wdt_s2idle_guard(bool enable)
++{
++	struct device *dev;
++	u8 *wd;
++	u8 old, wakeup;
++
++	dev = bus_find_device(&platform_bus_type, NULL, NULL,
++			      qcom_gh_wdt_s2idle_match);
++	if (!dev) {
++		if (enable)
++			pr_warn_once("gh-watchdog s2idle guard: device not found\n");
++		return;
++	}
++
++	device_lock(dev);
++	wd = dev_get_drvdata(dev);
++	if (!wd) {
++		if (enable)
++			pr_warn_once("gh-watchdog s2idle guard: %s has no drvdata\n",
++				     dev_name(dev));
++		goto out;
++	}
++
++	old = READ_ONCE(wd[QCOM_GH_WDT_HIBERNATION_OFFSET]);
++	wakeup = READ_ONCE(wd[QCOM_GH_WDT_WAKEUP_ENABLE_OFFSET]);
++	if (enable) {
++		WRITE_ONCE(wd[QCOM_GH_WDT_HIBERNATION_OFFSET], 1);
++		pr_info_once("gh-watchdog s2idle guard: %s armed (hibernation %u->1, wakeup_enable=%u kept)\n",
++			     dev_name(dev), old, wakeup);
++	} else {
++		WRITE_ONCE(wd[QCOM_GH_WDT_HIBERNATION_OFFSET], 0);
++		pr_info_once("gh-watchdog s2idle guard: %s disarmed (hibernation %u->0, wakeup_enable=%u kept)\n",
++			     dev_name(dev), old, wakeup);
++	}
++out:
++	device_unlock(dev);
++	put_device(dev);
++}
++
+ /**
+  * suspend_enter - Make the system enter the given sleep state.
+  * @state: System sleep state to enter.
+@@ -506,6 +572,7 @@
+ {
+ 	int error;
+ 	bool wakeup = false;
++	bool wdt_guard_armed = false;
+ 
+ 	if (!sleep_state_supported(state))
+ 		return -ENOSYS;
+@@ -521,6 +588,10 @@
+ 
+ 	suspend_console();
+ 	suspend_test_start();
++	if (state == PM_SUSPEND_TO_IDLE) {
++		qcom_gh_wdt_s2idle_guard(true);
++		wdt_guard_armed = true;
++	}
+ 	error = dpm_suspend_start(PMSG_SUSPEND);
+ 	if (error) {
+ 		pr_err("Some devices failed to suspend, or early wake event detected\n");
+@@ -545,6 +616,8 @@
+ 	trace_suspend_resume(TPS("resume_console"), state, false);
+ 
+  Close:
++	if (wdt_guard_armed)
++		qcom_gh_wdt_s2idle_guard(false);
+ 	platform_resume_end(state);
+ 	pm_suspend_target_state = PM_SUSPEND_ON;
+ 	trace_android_vh_resume_end(NULL);
