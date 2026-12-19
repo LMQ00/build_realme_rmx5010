@@ -13,6 +13,7 @@
 #include "hmbird_II/hmbird_II_export.h"
 #include "hmbird_II/hmbird_II.h"
 #include "hmbird_II/hmbird_II_freqgov.h"
+#include "hmbird_II/hmbird_II_legacy.h"
 #include "hmbird_kfunc.h"
 #include "hmbird_common.h"
 #include "hmbird_dfx.h"
@@ -194,9 +195,37 @@ __bpf_kfunc void hb_bpf_set_prefer_idle(struct task_struct *p)
 __bpf_kfunc u64 hb_bpf_task_sched_prop(struct task_struct *p)
 {
 	struct scx_entity *scx = get_oplus_ext_entity(p);
+	struct hmbird_legacy_entity *legacy;
+	u64 prop;
+	s32 cpu;
+
 	if (unlikely(!scx))
 		return 0;
-	return scx->sched_prop;
+
+	prop = READ_ONCE(scx->sched_prop);
+	legacy = hmbird_legacy_entity(p);
+	if (unlikely(!legacy))
+		return prop;
+
+	/*
+	 * oplus_bsp_game_opt.ko's es4g critical-thread path marks threads in
+	 * the old hmbird_entity (top_task_prop bit0 + critical_affinity_cpu).
+	 * Translate them into hmbird_II sched_prop so they get priority and
+	 * placement on the BPF scheduler instead of being ignored.
+	 */
+	if (READ_ONCE(legacy->top_task_prop) & 1UL) {
+		prop |= HMBIRD_SCHED_PROP_PREFER_PREEMPT;
+		if (!(prop & HMBIRD_SCHED_PROP_PREFER_PRI_MASK))
+			prop |= HMBIRD_SCHED_PROP_PREFER_PRI1;
+	}
+	cpu = READ_ONCE(legacy->critical_affinity_cpu);
+	if (cpu >= 0 && cpu < 8) {
+		prop &= ~HMBIRD_SCHED_PROP_PREFER_CPU_MASK;
+		prop |= (((u64)1 << cpu) << HMBIRD_SCHED_PROP_PREFER_CPU_SHIFT) &
+			HMBIRD_SCHED_PROP_PREFER_CPU_MASK;
+		prop |= HMBIRD_SCHED_PROP_PREFER_CPU_SET;
+	}
+	return prop;
 }
 
 __bpf_kfunc int hb_bpf_sched_setscheduler(struct task_struct *p, int policy, int sched_priority)

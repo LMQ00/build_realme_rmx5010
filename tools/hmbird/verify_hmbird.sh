@@ -195,6 +195,28 @@ for f in /proc/game_opt/cpu_max_freq /proc/game_opt/cpu_min_freq; do
 		fail "缺少 $f"
 	fi
 done
+if [ -e /proc/game_opt/es4g/es4ga_ctrl ]; then
+	pass "/proc/game_opt/es4g/es4ga_ctrl 在位（OGKI init 过门，HAL critical thread ioctl 可落）"
+else
+	fail "/proc/game_opt/es4g 缺失：game_opt OGKI init 没过门（rq[15] 兼容层未生效）"
+fi
+LEGACY_MISSING=""
+for s in hmbird_II_legacy_bridge_init hmbird_II_legacy_scx_enable; do
+	grep -qw "$s" /proc/kallsyms 2>/dev/null || LEGACY_MISSING="$LEGACY_MISSING $s"
+done
+if [ -n "$LEGACY_MISSING" ]; then
+	fail "内核缺 hmbird_II legacy 兼容桥符号：$LEGACY_MISSING"
+else
+	pass "hmbird_II legacy 兼容桥符号在位（rq[14] ops facade + rq[15]/task entity）"
+fi
+HB=$(rd /proc/sys/hmbird_II/heavy_boost 2>/dev/null)
+info "heavy_boost=${HB:-<空>}"
+HB_TYPE=$(printf '%s' "$HB" | sed -n 's/.*type=\([0-9]*\).*/\1/p')
+if [ -n "$HB_TYPE" ] && [ $((HB_TYPE & 6)) -eq 6 ]; then
+	pass "heavy_boost 已开启 HEAVY|TOP_TASK boost（type=$HB_TYPE）"
+else
+	warn "heavy_boost 未同时打开 bit2/bit4（type=${HB_TYPE:-?}），HEAVY/TOP_TASK boost 分支会被跳过"
+fi
 
 section "调速器"
 GOV=$(rd /sys/devices/system/cpu/cpufreq/policy0/scaling_governor)
@@ -204,6 +226,10 @@ info "available=${AV:-<空>}"
 case " $AV " in
 *" hmbird "*) pass "hmbird governor 已注册（模块 hmbird_freqgov_init 成功）" ;;
 *) fail "hmbird governor 未注册" ;;
+esac
+case " $AV " in
+*" scx "*) fail "available governors 出现旧 scx：game_opt 的 cpufreq_scx_gov 没被阻断，会和 hmbird_II governor 抢调频" ;;
+*) pass "available governors 未出现旧 scx（game_opt scx governor 已被阻断）" ;;
 esac
 if [ "$GOV" = "hmbird" ]; then
 	pass "policy0 当前就用 hmbird governor"

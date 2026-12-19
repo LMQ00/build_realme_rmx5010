@@ -77,7 +77,13 @@ static struct hmbird_gov_tunables *global_tunables;
 bool hmbird_gov_heavy_boost_flag[MAX_CLUSTERS] = {false};
 
 struct heavy_boost_params heavy_boost_param = {
-	.type = 0,
+	/*
+	 * RMX5010: manager 17.0's stock HAL XML only carries state=true and
+	 * never writes /proc/sys/hmbird_II/heavy_boost, so type stayed 0 and
+	 * the governor skipped both HEAVY and TOP_TASK boost branches. Default
+	 * to both flags enabled; an explicit sysctl write still overrides it.
+	 */
+	.type = HMBIRD_CPUFREQ_HEAVY_BOOST_FLAG | HMBIRD_CPUFREQ_TOP_TASK_BOOST_FLAG,
 	.bottom_perf = 400,
 	.boost_weight = 140,
 };

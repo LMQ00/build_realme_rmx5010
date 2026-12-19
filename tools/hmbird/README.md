@@ -32,6 +32,13 @@ cgroup_init 之前的旧 AK3；`not found in kernel or module BTFs` 则说明还
 
 判定依据和真机实测记录见 `patch/sched_ext/RUNTIME.md`。
 
+2026-12-19 起 `verify_hmbird.sh` 还只读检查 `/proc/game_opt/es4g/es4ga_ctrl`
+（game_opt OGKI init 过门）、`/proc/kallsyms` 的旧 hmbird ABI 兼容桥符号、
+`/proc/sys/hmbird_II/heavy_boost` 的 type bit2/bit4，以及
+`scaling_available_governors` 不出现旧 `scx`（防止 game_opt 的 cpufreq_scx
+governor 与 hmbird_II 冲突）。`check_kcfi.py` 是 CI 用的 vmlinux KCFI 校验
+（`hmbird_II_legacy_*.scx_enable/boost_*` 的 4 字节 type hash）。
+
 ### governor 权限（2026-12-12）
 
 真机上 manager 的 `setGovernor` 在 `policy0/scaling_governor` 报

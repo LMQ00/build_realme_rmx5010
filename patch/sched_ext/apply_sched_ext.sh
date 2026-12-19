@@ -120,6 +120,19 @@ else
 	die "game_opt_hooks.patch 无法应用（源码树不匹配）"
 fi
 
+echo "==> 阻断 game_opt 的旧 scx 调频器（保 hmbird_II hmbird governor 唯一）"
+# 放行 game_opt OGKI init 后，hmbird_cpufreq_init() 会注册它自己的 "scx"
+# governor。hmbird_II 已注册 "hmbird" governor，且 game_opt 的部分 hook 假设
+# scx governor 持有 governor_data；任其注册会与 hmbird_II 调频控制冲突。
+if grep -q 'legacy scx governor blocked' "$KDIR/drivers/cpufreq/cpufreq.c" 2>/dev/null; then
+	echo "    scx_gov_conflict.patch 已存在，跳过"
+elif patch -d "$KDIR" -p1 --dry-run --forward -s < "$HERE/scx_gov_conflict.patch" 2>/dev/null; then
+	patch -d "$KDIR" -p1 --forward -s < "$HERE/scx_gov_conflict.patch"
+	echo "    scx_gov_conflict.patch 已应用"
+else
+	die "scx_gov_conflict.patch 无法应用（源码树不匹配）"
+fi
+
 echo "==> 回移 6.12 的 BPF 子程序参数/RCU 退出语义"
 # v2 插件的 multimedia_select_cpu 用 map_value 指针调用静态子程序
 # hmbird_pick_idle_preempt_cpu_wrapper，并在 bpf_rcu_read_lock() 内返回；

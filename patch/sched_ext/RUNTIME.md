@@ -814,6 +814,66 @@ game_opt 仍缺依赖模块（memlat/oplus_bsp_kpie/qcom_lpm 等），先看
 `/data/adb/modules/hmbird_userspace/game_opt.log` 与 dmesg 的 Unknown symbol；
 不要为了加载 game_opt 而 insmod 冲突的厂商 `oplus_bsp_sched_ext.ko`。
 
+### 5.13 阶段 1 握手 + game_opt es4g/OGKI 兼容桥（2026-12-19）
+
+真机现象：attach 窗口内王者关键/音频线程被拖慢欠载；`/proc/game_opt/es4g`
+缺失、HAL 每秒 `set critical thread failed`；`/proc/sys/hmbird_II/heavy_boost`
+是 `type=0`（HEAVY/TOP_TASK boost 分支未走）。
+
+本轮内核侧改动：
+
+- **rq[14] ops facade（阶段 1）**：`hmbird_II_legacy.c` 按一代
+  `struct hmbird_ops` 布局提供 8 个函数指针（`hmbird_II_legacy_ops`），
+  `ops[0].scx_enable` 返回 `__hb_ops_enabled`；`rq[14]` 在所有 possible CPU
+  写入该指针。sched_assist `is_hmbird_enable()` 通过 KCFI hash `0x7f318e9b`
+  后返回 true，5 个让位分支恢复。boost getters 按 KCFI hash
+  `0x36b1c5a6`/`0x837de525` 实现，`boost_enable` 返回 0（scx governor 已被
+  阻断，旧 boost 路径不会驱动调频），另两个返回 heavy_boost 参数。
+- **rq[15] + task entity 兼容层**：game_opt OGKI init 要求所有 possible CPU
+  的 `rq[15]` 非 0。为每 CPU 提供零初始化 `hmbird_legacy_rq`（`+0xe0..0xe3`
+  为 pipeline/exclusive/period_disallow/nonperiod_disallow），并给所有任务
+  `task->android_oem_data1[1]` 分配 `0x120` 字节 `hmbird_legacy_entity`
+  （`+0xb0 sched_prop`、`+0xb8 top_task_prop`、`+0x10c
+  critical_affinity_cpu=-1`，另含 sched_assist 读写的 `+0xb0/+0x110`）。
+  `dup_task_struct` 钩子给新任务分配，`android_vh_free_task` 释放；late_initcall
+  扫描已有进程/每 CPU idle/init_task。任一早期任务分配失败时不写 `rq[15]`，
+  保持 game_opt gate 关闭，避免控制空实体。
+- **game_opt scx governor 冲突**：放行 OGKI init 后 `hmbird_cpufreq_init()`
+  会注册第二个 `scx` governor。新增 `scx_gov_conflict.patch` 在
+  `cpufreq_register_governor()` 对名称 `scx` 返回 `-EEXIST`（并打
+  `cpufreq: legacy scx governor blocked ...`），保证 available governors 只有
+  hmbird_II 的 `hmbird`，避免其 hook 错把 `hmbird_gov_policy` 当
+  `scx_gov_policy` 使用。
+- **critical thread 桥接**：`hb_bpf_task_sched_prop()` 读取旧 entity：
+  `top_task_prop & 1` 映射 `PREFER_PREEMPT`（无 pri 时补 `PREFER_PRI1`），
+  `critical_affinity_cpu` 0..7 映射 `PREFER_CPU` mask + `PREFER_CPU_SET`，
+  其余 `scx->sched_prop` 位保持不变。HAL/game_opt 标记的关键线程由此进入
+  hmbird_II 的优先级/选核逻辑。
+- **heavy_boost 默认值**：`hmbird_II_freqgov.c` 的默认
+  `heavy_boost_param.type` 改为 `HEAVY|TOP_TASK`（6），HAL/manager 不写该
+  节点时 governor 不再跳过 boost 分支；后续显式 sysctl 写入仍可覆盖。
+- **CI/离线自证**：`hmbird_II_legacy.c` 含 rq/task 偏移的
+  `_Static_assert`（0xed0/0xed8/0xdc0/0xdc8）；CI 增补 System.map 符号、
+  `tools/hmbird/check_kcfi.py` 校验 4 个 KCFI hash、cpufreq 阻断源码断言、
+  heavy_boost 默认值与 AK3 标记；`verify_hmbird.sh` 增加
+  `/proc/game_opt/es4g/es4ga_ctrl`、available governors 无 `scx`、
+  legacy 桥符号、heavy_boost type 只读检查；`test_game_opt_legacy.py` 离线
+  断言全部链路。
+
+残余风险（真机必须确认）：
+
+- game_opt 的 pipeline swap 路径仍默认关闭（`es4g` gpa_config 未传
+  pipeline）；若 HAL 主动发 pipeline 命令，它会走 `scx_boost_or_reset_all` /
+  `update_real_isolate_cpumask`，虽已阻断 scx governor，但旧代码对
+  `governor_data` 的假设与 hmbird_II 不一致，未验证前不要启用 pipeline。
+  `cluster_head` 因 scx governor 注册提前返回而保持未初始化，该路径同样
+  依赖它。
+- 真机需确认：开机后 dmesg 出现 `hmbird_II: legacy bridge installed`、
+  `/proc/game_opt/es4g/es4ga_ctrl` 存在、HAL logcat 无持续
+  `set critical thread failed`、attach 时关键/音频线程不再欠载、退出回 walt
+  且无新 panic/WARN；`/proc/sys/hmbird_II/heavy_boost` 应显示 type=6（若
+  HAL/manager 写回 0 则以实际写源为准）。
+
 ## 6. 现有 FLASH.md 验证项的边界
 
 `FLASH.md` 第 3 节的检查只能证明“内置 hmbird_II 初始化 + 控制面出现 +

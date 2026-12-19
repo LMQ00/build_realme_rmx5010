@@ -1,0 +1,36 @@
+cpufreq: block legacy game_opt scx governor when hmbird_II is built-in
+
+RMX5010's vendor oplus_bsp_game_opt.ko registers its own "scx" cpufreq
+governor from es4g_assist_ogki_init() -> hmbird_cpufreq_init(). When the
+hmbird_II bridge fills rq->android_oem_data1[15], that init path now runs
+and would add a second frequency governor next to hmbird_II's "hmbird"
+governor. The vendor hooks also assume their scx governor owns
+policy->governor_data, which is not true while hmbird_II's governor is
+selected.
+
+Reject the legacy "scx" governor registration in hmbird_II builds so
+frequency control stays with hmbird_II; hmbird_cpufreq_init() returns
+early and the rest of the es4g proc/ioctl node setup is unaffected.
+
+diff --git a/drivers/cpufreq/cpufreq.c b/drivers/cpufreq/cpufreq.c
+--- a/drivers/cpufreq/cpufreq.c
++++ b/drivers/cpufreq/cpufreq.c
+@@ -2528,6 +2528,18 @@ int cpufreq_register_governor(struct cpufreq_governor *governor)
+ 	if (!governor)
+ 		return -EINVAL;
+ 
++#ifdef CONFIG_OPLUS_BSP_SCHED_EXT
++	/*
++	 * RMX5010: game_opt's legacy cpufreq_scx governor conflicts with
++	 * hmbird_II's "hmbird" governor and assumes it owns governor_data
++	 * when its hooks run. Keep hmbird_II as the only frequency controller.
++	 */
++	if (!strcmp(governor->name, "scx")) {
++		pr_warn("cpufreq: legacy scx governor blocked (hmbird_II owns frequency control)\n");
++		return -EEXIST;
++	}
++#endif
++
+ 	if (cpufreq_disabled())
+ 		return -ENODEV;
+ 

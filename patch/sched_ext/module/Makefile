@@ -18,6 +18,7 @@ oplus_bsp_sched_ext-y := \
 	hmbird_II/hmbird_II.o \
 	hmbird_II/hmbird_II_critical_task_monitor.o \
 	hmbird_II/hmbird_II_freqgov.o \
+	hmbird_II/hmbird_II_legacy.o \
 	hmbird_II/hmbird_II_shadow_tick.o \
 	hmbird_II/hmbird_II_sysctl.o
 

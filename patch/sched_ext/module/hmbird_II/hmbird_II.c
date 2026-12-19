@@ -15,6 +15,7 @@
 #include "../hmbird_minidump.h"
 #include "hmbird_common.h"
 #include "hmbird_II_critical_task_monitor.h"
+#include "hmbird_II_legacy.h"
 #include <linux/sched/ext.h>
 #include <linux/random.h>
 #include <trace/hooks/sched.h>
@@ -223,6 +224,8 @@ void android_vh_dup_task_struct_handler(void *unused,
 
 	if (!tsk || !orig)
 		return;
+
+	hmbird_legacy_task_fork(tsk);
 
 	scx = get_oplus_ext_entity(tsk);
 	orig_scx = get_oplus_ext_entity(orig);
@@ -513,6 +516,7 @@ int hmbird_II_init(void)
 	register_trace_android_vh_scx_enabled(android_vh_scx_enabled, NULL);
 	register_trace_android_vh_scx_ops_enable_state(android_vh_scx_ops_enable_state, NULL);
 	register_trace_android_vh_dup_task_struct(android_vh_dup_task_struct_handler, NULL);
+	register_trace_android_vh_free_task(hmbird_legacy_task_free_hook, NULL);
 	register_trace_android_vh_scx_task_switch_finish(trace_task_change_cpumask, NULL);
 	register_trace_android_vh_scx_set_cpus_allowed(trace_set_cpus_allowed_common, NULL);
 	register_trace_android_vh_scx_sched_lpm_disallowed_time(
@@ -520,11 +524,13 @@ int hmbird_II_init(void)
 #ifdef CONFIG_OPLUS_SYSTEM_KERNEL_QCOM
 	register_trace_android_vh_scx_restore_flags(android_vh_scx_restore_flags, NULL);
 #endif
+	hmbird_II_legacy_bridge_init();
 	return 0;
 }
 
 void hmbird_II_exit(void)
 {
+	unregister_trace_android_vh_free_task(hmbird_legacy_task_free_hook, NULL);
 	hmbird_sysctl_deinit();
 	critical_task_monitor_deinit();
 	ko_exceps_update(KO_DEINITED, jiffies);

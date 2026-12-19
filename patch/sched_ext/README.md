@@ -463,6 +463,35 @@ balance 循环在 `scx_switched_all()` 时跳过 fair。idle-kick 的
   `/sys/kernel/btf/oplus_bsp_sched_ext` 与 `/sys/module/oplus_bsp_sched_ext/sections`
   不存在。
 
+## 旧 hmbird ABI 兼容桥（2026-12-19）
+
+`hmbird_II_legacy.c` 把内置 hmbird_II 接到原厂 sched_assist/game_opt 期望
+的旧 hmbird 槽位：
+
+- `rq->android_oem_data1[14]`：指向 8 项 `hmbird_legacy_ops` facade
+  （`ops[0].scx_enable` 返回 `__hb_ops_enabled`，其余按 stock 原型和 KCFI
+  hash 实现）；sched_assist `is_hmbird_enable()` 据此让位。
+- `rq->android_oem_data1[15]`：每 possible CPU 零初始化
+  `hmbird_legacy_rq`（`+0xe0..+0xe3` 供 game_opt es4g 隔离标志）；只有所有
+  已有任务都拿到兼容实体时才填，避免 game_opt 解引用空任务实体。
+- `task->android_oem_data1[1]`：`0x120` 字节 `hmbird_legacy_entity`
+  （`sched_prop` 0xb0、`top_task_prop` 0xb8、`critical_affinity_cpu` 0x10c
+  初始 -1），`dup_task_struct` 分配、`android_vh_free_task` 释放，
+  late_initcall 预置已有任务/idle/init_task。
+- `hb_bpf_task_sched_prop()` 把旧 entity 的 `top_task_prop & 1` 映射为
+  hmbird_II `PREFER_PREEMPT`/`PREFER_PRI1`，把
+  `critical_affinity_cpu` 映射为 `PREFER_CPU` 位，game_opt 的 critical
+  thread 才真正进入 hmbird_II 调度。
+- `scx_gov_conflict.patch` 在 `cpufreq_register_governor()` 拒绝 game_opt
+  注册的旧 `scx` governor，避免与 hmbird_II 的 `hmbird` governor 冲突；
+  `hmbird_II_freqgov.c` 的 heavy_boost 默认 type 打开
+  `HEAVY|TOP_TASK` (6)。
+- 布局偏移用 `_Static_assert` 锁定；CI 增加 `check_kcfi.py`、
+  System.map/源码断言和 AK3 标记；离线测试见
+  `tools/hmbird/test_game_opt_legacy.py`，细节与残余风险见
+  [RUNTIME.md](RUNTIME.md) §5.13。pipeline swap 仍未启用，HAL/manager 若
+  写 `pipeline=true` 属未验证路径。
+
 ## 风险（必读）
 
 1. **KMI/ABI：强制加载不是“ABI 没变”**：genksyms 的符号 CRC 会递归包含

@@ -155,6 +155,7 @@ jobs:
           python3 -m py_compile tools/flash/build_flash_kit.py
           python3 -m py_compile tools/hmbird/build_userspace_module.py
           python3 -m py_compile tools/hmbird/check_btf_tracepoints.py
+          python3 -m py_compile tools/hmbird/check_kcfi.py
           python3 -m py_compile tools/walt/align_export_crc.py
           python3 -m unittest discover -s tools/dtbo -p 'test_*.py' 
           python3 -m unittest discover -s tools/flash -p 'test_*.py'
@@ -1069,13 +1070,51 @@ jobs:
                    hb_bpf_get_allow_mask hb_bpf_get_hmbird_feature_param \
                    hb_bpf_sched_prop_update_masked \
                    hmbird_get_topapp_boost_tbl hmbird_sched_taskset_affinity \
-                   get_hmbird_feature_param cfg_lpm_disallow_window_get; do
+                   get_hmbird_feature_param cfg_lpm_disallow_window_get \
+                   hmbird_II_legacy_bridge_init hmbird_II_legacy_scx_enable \
+                   hmbird_II_legacy_boost_enable hmbird_II_legacy_boost_bottom_freq \
+                   hmbird_II_legacy_boost_weight hmbird_II_legacy_ops; do
             if ! grep -q " $s$" out/System.map; then
               echo "::error::System.map 缺少内置 hmbird_II 符号 $s（CONFIG_OPLUS_BSP_SCHED_EXT 不是 y？）"
               exit 1
             fi
             grep " $s$" out/System.map
           done
+          # 阶段 1/2B 兼容桥：sched_assist 的 is_hmbird_enable 读 rq[14] facade
+          # 并校验 ops[0] 的 KCFI hash；game_opt es4g 读 rq[15] 且给任务写
+          # android_oem_data1[1] 兼容实体。源码/断言/产物三层都要在。
+          grep -q 'hmbird_II: legacy bridge installed' \
+            drivers/oplus/sched_ext/hmbird_II/hmbird_II_legacy.c || {
+            echo "::error::hmbird_II_legacy.c 缺少兼容桥安装标记"
+            exit 1
+          }
+          for off in 'offsetof(struct rq, android_oem_data1) == 0xe60' \
+                     'HMBIRD_LEGACY_OPS_IDX * sizeof(u64) == 0xed0' \
+                     'HMBIRD_LEGACY_RQ_IDX * sizeof(u64) == 0xed8' \
+                     'offsetof(struct task_struct, android_oem_data1) == 0xdc0'; do
+            if ! grep -Fq "$off" drivers/oplus/sched_ext/hmbird_II/hmbird_II_legacy.c; then
+              echo "::error::兼容桥缺少编译期偏移断言：$off"
+              exit 1
+            fi
+          done
+          python3 "$GITHUB_WORKSPACE/tools/hmbird/check_kcfi.py" \
+            --vmlinux out/vmlinux --map out/System.map
+          # game_opt 旧 scx governor 必须被阻断，否则它与 hmbird_II 的 hmbird
+          # governor 抢调频，且其 hook 会把 hmbird_gov_policy 当 scx_gov_policy。
+          grep -q 'legacy scx governor blocked' drivers/cpufreq/cpufreq.c || {
+            echo "::error::cpufreq.c 缺少 game_opt scx governor 阻断（scx_gov_conflict.patch 没应用？）"
+            exit 1
+          }
+          grep -q 'HMBIRD_SCHED_PROP_PREFER_PREEMPT' \
+            drivers/oplus/sched_ext/hmbird_kfunc.c || {
+            echo "::error::hb_bpf_task_sched_prop 没把 game_opt critical thread 映射到 hmbird_II sched_prop"
+            exit 1
+          }
+          grep -q 'HMBIRD_CPUFREQ_HEAVY_BOOST_FLAG | HMBIRD_CPUFREQ_TOP_TASK_BOOST_FLAG' \
+            drivers/oplus/sched_ext/hmbird_II/hmbird_II_freqgov.c || {
+            echo "::error::heavy_boost 默认值没有同时打开 HEAVY/TOP_TASK boost"
+            exit 1
+          }
           # 17.0 的 lpm_disallow_window 消费 hook：缺失时节点只是存数。
           if ! grep -q " __tracepoint_android_vh_scx_sched_lpm_disallowed_time$" out/System.map; then
             echo "::error::System.map 缺少 __tracepoint_android_vh_scx_sched_lpm_disallowed_time（lpm_disallow_hook.patch 没应用？）"
@@ -1911,7 +1950,16 @@ jobs:
           if [ "${DEVICES_NAME:-}" = "realme_GT7pro" ]; then
             printf 'watchdog_guard=qcom_gh_wdt_s2idle\n' \
               >> AnyKernel3/hmbird_builtin.txt
+            printf 'sched_assist_handshake=ops_facade_rq14\n' \
+              >> AnyKernel3/hmbird_builtin.txt
+            printf 'game_opt_es4g_compat=rq15_task_entity\n' \
+              >> AnyKernel3/hmbird_builtin.txt
+            printf 'heavy_boost_default=type6\n' \
+              >> AnyKernel3/hmbird_builtin.txt
             grep -qx 'watchdog_guard=qcom_gh_wdt_s2idle' AnyKernel3/hmbird_builtin.txt
+            grep -qx 'sched_assist_handshake=ops_facade_rq14' AnyKernel3/hmbird_builtin.txt
+            grep -qx 'game_opt_es4g_compat=rq15_task_entity' AnyKernel3/hmbird_builtin.txt
+            grep -qx 'heavy_boost_default=type6' AnyKernel3/hmbird_builtin.txt
           fi
           # 标记必须与构建变体一致：产物名的后缀和包内标记同源。
           grep -qx "walt_init_mode=$WALT_MODE" AnyKernel3/hmbird_builtin.txt
