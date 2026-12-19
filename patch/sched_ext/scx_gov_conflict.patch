@@ -1,4 +1,4 @@
-cpufreq: block legacy game_opt scx governor when hmbird_II is built-in
+cpufreq: hide legacy game_opt scx governor when hmbird_II is built-in
 
 RMX5010's vendor oplus_bsp_game_opt.ko registers its own "scx" cpufreq
 governor from es4g_assist_ogki_init() -> hmbird_cpufreq_init(). When the
@@ -8,29 +8,51 @@ governor. The vendor hooks also assume their scx governor owns
 policy->governor_data, which is not true while hmbird_II's governor is
 selected.
 
-Reject the legacy "scx" governor registration in hmbird_II builds so
-frequency control stays with hmbird_II; hmbird_cpufreq_init() returns
-early and the rest of the es4g proc/ioctl node setup is unaffected.
+Hide the legacy "scx" governor from cpufreq_governor_list but return
+success from cpufreq_register_governor(): hmbird_cpufreq_init() then
+continues to initialize cluster_head/num_sched_clusters/scx_cluster, so
+the es4g pipeline paths do not dereference an uninitialized cluster_head.
+Also skip unregistering the hidden governor.
 
 diff --git a/drivers/cpufreq/cpufreq.c b/drivers/cpufreq/cpufreq.c
 --- a/drivers/cpufreq/cpufreq.c
 +++ b/drivers/cpufreq/cpufreq.c
-@@ -2528,6 +2528,18 @@ int cpufreq_register_governor(struct cpufreq_governor *governor)
+@@ -2528,6 +2528,23 @@ int cpufreq_register_governor(struct cpufreq_governor *governor)
  	if (!governor)
  		return -EINVAL;
  
 +#ifdef CONFIG_OPLUS_BSP_SCHED_EXT
 +	/*
-+	 * RMX5010: game_opt's legacy cpufreq_scx governor conflicts with
-+	 * hmbird_II's "hmbird" governor and assumes it owns governor_data
-+	 * when its hooks run. Keep hmbird_II as the only frequency controller.
++	 * RMX5010: game_opt registers its legacy cpufreq_scx governor from
++	 * hmbird_cpufreq_init(), right before it initializes cluster_head/
++	 * num_sched_clusters/scx_cluster. It must not become a second
++	 * frequency controller next to hmbird_II's "hmbird" governor, and its
++	 * hooks assume scx_gov_policy in policy->governor_data. Hide it from
++	 * the governor list but return success so game_opt finishes its
++	 * cluster initialization instead of leaving cluster_head empty (the
++	 * pipeline path dereferences it).
 +	 */
 +	if (!strcmp(governor->name, "scx")) {
-+		pr_warn("cpufreq: legacy scx governor blocked (hmbird_II owns frequency control)\n");
-+		return -EEXIST;
++		pr_warn("cpufreq: legacy scx governor hidden (hmbird_II owns frequency control)\n");
++		return 0;
 +	}
 +#endif
 +
  	if (cpufreq_disabled())
  		return -ENODEV;
+ 
+@@ -2552,6 +2569,14 @@ void cpufreq_unregister_governor(struct cpufreq_governor *governor)
+ 	if (!governor)
+ 		return;
+ 
++#ifdef CONFIG_OPLUS_BSP_SCHED_EXT
++	/* Never linked into cpufreq_governor_list by cpufreq_register_governor(). */
++	if (!strcmp(governor->name, "scx")) {
++		pr_warn("cpufreq: legacy scx governor unregister skipped (not registered)\n");
++		return;
++	}
++#endif
++
+ 	if (cpufreq_disabled())
+ 		return;
  

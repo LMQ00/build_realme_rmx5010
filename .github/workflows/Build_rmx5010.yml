@@ -1099,22 +1099,44 @@ jobs:
           done
           python3 "$GITHUB_WORKSPACE/tools/hmbird/check_kcfi.py" \
             --vmlinux out/vmlinux --map out/System.map
-          # game_opt 旧 scx governor 必须被阻断，否则它与 hmbird_II 的 hmbird
-          # governor 抢调频，且其 hook 会把 hmbird_gov_policy 当 scx_gov_policy。
-          grep -q 'legacy scx governor blocked' drivers/cpufreq/cpufreq.c || {
-            echo "::error::cpufreq.c 缺少 game_opt scx governor 阻断（scx_gov_conflict.patch 没应用？）"
+          # game_opt 旧 scx governor 必须被藏起（不注册进 governor list），否则
+          # 它与 hmbird_II 的 hmbird governor 抢调频，且其 hook 会把
+          # hmbird_gov_policy 当 scx_gov_policy；同时 register 要返回 0，让
+          # game_opt 继续初始化 cluster_head，避免 pipeline 路径 NULL 解引用。
+          grep -Fq 'legacy scx governor hidden' drivers/cpufreq/cpufreq.c || {
+            echo "::error::cpufreq.c 缺少 game_opt scx governor 隐藏（scx_gov_conflict.patch 没应用？）"
             exit 1
           }
-          grep -q 'HMBIRD_SCHED_PROP_PREFER_PREEMPT' \
+          grep -Fq 'legacy scx governor unregister skipped' drivers/cpufreq/cpufreq.c || {
+            echo "::error::cpufreq.c 缺少 hidden scx unregister 守卫"
+            exit 1
+          }
+          grep -Fq 'HMBIRD_SCHED_PROP_SCENE_II' \
+            drivers/oplus/sched_ext/hmbird_kfunc.c || {
+            echo "::error::hb_bpf_task_sched_prop 没设 SCENE_II，17.0 BPF 会丢弃 critical thread 的 sched_prop"
+            exit 1
+          }
+          grep -Fq 'HMBIRD_SCHED_PROP_PREFER_PREEMPT' \
             drivers/oplus/sched_ext/hmbird_kfunc.c || {
             echo "::error::hb_bpf_task_sched_prop 没把 game_opt critical thread 映射到 hmbird_II sched_prop"
             exit 1
           }
-          grep -q 'HMBIRD_CPUFREQ_HEAVY_BOOST_FLAG | HMBIRD_CPUFREQ_TOP_TASK_BOOST_FLAG' \
+          grep -Fq 'HMBIRD_CPUFREQ_HEAVY_BOOST_FLAG | HMBIRD_CPUFREQ_TOP_TASK_BOOST_FLAG' \
             drivers/oplus/sched_ext/hmbird_II/hmbird_II_freqgov.c || {
             echo "::error::heavy_boost 默认值没有同时打开 HEAVY/TOP_TASK boost"
             exit 1
           }
+          # 17.0 BPF 只发 1/3/5，必须在 governor 里从运行态合成 HEAVY/TOP_TASK
+          # boost，否则 heavy_boost 的 2/4 分支永远不执行。
+          for pat in 'hmbird_curr_is_top_task' \
+                     'HMBIRD_CPUFREQ_TOP_TASK_BOOST_FLAG) &&' \
+                     'HMBIRD_CPUFREQ_HEAVY_BOOST_FLAG) &&' \
+                     'rq->scx.cpuperf_target >= heavy_boost_param.bottom_perf'; do
+            grep -Fq "$pat" drivers/oplus/sched_ext/hmbird_II/hmbird_II_freqgov.c || {
+              echo "::error::hmbirdgov_update_freq 缺少 heavy_boost 合成触发：$pat"
+              exit 1
+            }
+          done
           # 17.0 的 lpm_disallow_window 消费 hook：缺失时节点只是存数。
           if ! grep -q " __tracepoint_android_vh_scx_sched_lpm_disallowed_time$" out/System.map; then
             echo "::error::System.map 缺少 __tracepoint_android_vh_scx_sched_lpm_disallowed_time（lpm_disallow_hook.patch 没应用？）"

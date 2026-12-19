@@ -103,23 +103,37 @@ class GameOptLegacyBridgeTests(unittest.TestCase):
         body = body[:body.index("\n}") + 2]
         self.assertIn("hmbird_legacy_entity(p)", body)
         self.assertIn("top_task_prop", body)
+        self.assertIn("HMBIRD_SCHED_PROP_SCENE_II", body)
         self.assertIn("HMBIRD_SCHED_PROP_PREFER_PREEMPT", body)
         self.assertIn("HMBIRD_SCHED_PROP_PREFER_PRI1", body)
+        self.assertIn("top_task_prop) & 0xffUL", body)
         self.assertIn("critical_affinity_cpu", body)
         self.assertIn("HMBIRD_SCHED_PROP_PREFER_CPU_SET", body)
         self.assertIn("cpu >= 0 && cpu < 8", body)
 
-    def test_heavy_boost_default_enables_both_flags(self):
+    def test_heavy_boost_default_and_real_triggers(self):
         self.assertIn(
             ".type = HMBIRD_CPUFREQ_HEAVY_BOOST_FLAG | HMBIRD_CPUFREQ_TOP_TASK_BOOST_FLAG,",
             self.freqgov)
+        # 17.0 BPF never sends flags 2/4; the governor must synthesize both
+        # boost branches from scheduler state or heavy_boost is a no-op.
+        self.assertIn("static bool hmbird_curr_is_top_task(struct rq *rq)", self.freqgov)
+        self.assertIn("hmbird_curr_is_top_task(rq)", self.freqgov)
+        self.assertIn("HMBIRD_CPUFREQ_TOP_TASK_BOOST_FLAG) &&", self.freqgov)
+        self.assertIn("HMBIRD_CPUFREQ_HEAVY_BOOST_FLAG) &&", self.freqgov)
+        self.assertIn("rq->scx.cpuperf_target >= heavy_boost_param.bottom_perf",
+                      self.freqgov)
+        self.assertIn("get_boost_cpuperf(rq);", self.freqgov)
 
     def test_cpufreq_conflict_guard_and_apply_order(self):
         self.assertIn('if (!strcmp(governor->name, "scx"))', self.cpufreq_patch)
-        self.assertIn("legacy scx governor blocked", self.cpufreq_patch)
-        self.assertIn("return -EEXIST;", self.cpufreq_patch)
+        self.assertIn("legacy scx governor hidden", self.cpufreq_patch)
+        self.assertIn("legacy scx governor unregister skipped", self.cpufreq_patch)
+        self.assertIn("return 0;", self.cpufreq_patch)
+        self.assertNotIn("return -EEXIST;", self.cpufreq_patch)
+        self.assertIn("cluster_head", self.cpufreq_patch)
         self.assertIn("scx_gov_conflict.patch 已存在", self.apply)
-        self.assertIn("legacy scx governor blocked", self.apply)
+        self.assertIn("legacy scx governor hidden", self.apply)
         self.assertIn("hmbird_II/hmbird_II_legacy.o", self.makefile)
         for path in ("module/hmbird_II/hmbird_II_legacy.c",
                      "module/hmbird_II/hmbird_II_legacy.h",
@@ -131,9 +145,11 @@ class GameOptLegacyBridgeTests(unittest.TestCase):
                 "check_kcfi.py",
                 "hmbird_II_legacy_bridge_init",
                 "hmbird_II_legacy_scx_enable",
-                "legacy scx governor blocked",
+                "legacy scx governor hidden",
+                "HMBIRD_SCHED_PROP_SCENE_II",
                 "HMBIRD_SCHED_PROP_PREFER_PREEMPT",
                 "HMBIRD_CPUFREQ_HEAVY_BOOST_FLAG | HMBIRD_CPUFREQ_TOP_TASK_BOOST_FLAG",
+                "hmbird_curr_is_top_task",
                 "sched_assist_handshake=ops_facade_rq14",
                 "game_opt_es4g_compat=rq15_task_entity",
                 "heavy_boost_default=type6"):

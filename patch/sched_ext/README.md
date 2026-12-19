@@ -478,14 +478,18 @@ balance 循环在 `scx_switched_all()` 时跳过 fair。idle-kick 的
   （`sched_prop` 0xb0、`top_task_prop` 0xb8、`critical_affinity_cpu` 0x10c
   初始 -1），`dup_task_struct` 分配、`android_vh_free_task` 释放，
   late_initcall 预置已有任务/idle/init_task。
-- `hb_bpf_task_sched_prop()` 把旧 entity 的 `top_task_prop & 1` 映射为
-  hmbird_II `PREFER_PREEMPT`/`PREFER_PRI1`，把
-  `critical_affinity_cpu` 映射为 `PREFER_CPU` 位，game_opt 的 critical
-  thread 才真正进入 hmbird_II 调度。
-- `scx_gov_conflict.patch` 在 `cpufreq_register_governor()` 拒绝 game_opt
-  注册的旧 `scx` governor，避免与 hmbird_II 的 `hmbird` governor 冲突；
-  `hmbird_II_freqgov.c` 的 heavy_boost 默认 type 打开
-  `HEAVY|TOP_TASK` (6)。
+- `hb_bpf_task_sched_prop()` 把旧 entity 的 `top_task_prop & 0xff` /
+  `critical_affinity_cpu` 识别为 critical，置 `SCENE_II`（17.0 BPF 按
+  bit61 门控）、`PREFER_PREEMPT`/`PREFER_PRI1`，并把 CPU 映射为
+  `PREFER_CPU` 位，game_opt 的 critical thread 才真正进入 hmbird_II 调度。
+- `scx_gov_conflict.patch` 在 `cpufreq_register_governor()` 把 game_opt 的旧
+  `scx` governor 从 governor list 隐藏但返回成功，避免与 hmbird_II 的
+  `hmbird` governor 冲突，同时让 `hmbird_cpufreq_init()` 继续初始化
+  `cluster_head`（否则 pipeline 路径空指针）；unregister 也跳过隐藏项。
+- `hmbird_II_freqgov.c` 的 heavy_boost 默认 type 打开
+  `HEAVY|TOP_TASK` (6)。17.0 BPF 只发 1/3/5，所以 governor 在正常更新里
+  从 `rq->curr` 的 legacy top task 合成 TOP_TASK boost、从高
+  `cpuperf_target` window rollover 合成 HEAVY boost（BPF 显式 2/4 仍保留）。
 - 布局偏移用 `_Static_assert` 锁定；CI 增加 `check_kcfi.py`、
   System.map/源码断言和 AK3 标记；离线测试见
   `tools/hmbird/test_game_opt_legacy.py`，细节与残余风险见

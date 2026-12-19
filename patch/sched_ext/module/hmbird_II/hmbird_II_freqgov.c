@@ -11,6 +11,7 @@
 
 #include "hmbird_II.h"
 #include "hmbird_II_freqgov.h"
+#include "hmbird_II_legacy.h"
 
 #define CREATE_TRACE_POINTS
 #include "trace_freqgov.h"
@@ -597,6 +598,21 @@ static inline void get_boost_cpuperf(struct rq *rq)
 	}
 }
 
+/*
+ * 17.0 libhmbirdm only sends WINDOW_ROLLOVER/TASK_UCLAMP/CAMERA flags to
+ * hb_bpf_cpuperf_set, never the legacy HEAVY/TOP_TASK boost flags. Synthesize
+ * them from the scheduler state so heavy_boost actually takes effect:
+ *  - TOP_TASK: current task is a game_opt critical/top thread (legacy entity)
+ *  - HEAVY: normal window-rollover update already asks for >= bottom_perf
+ */
+static bool hmbird_curr_is_top_task(struct rq *rq)
+{
+	struct task_struct *curr = READ_ONCE(rq->curr);
+	struct hmbird_legacy_entity *legacy = hmbird_legacy_entity(curr);
+
+	return legacy && (READ_ONCE(legacy->top_task_prop) & 0xffUL);
+}
+
 static void hmbirdgov_update_freq(struct update_util_data *cb, u64 time, unsigned int flags)
 {
 	struct hmbird_gov_cpu *hg_cpu = container_of(cb, struct hmbird_gov_cpu, update_util);
@@ -613,7 +629,23 @@ static void hmbirdgov_update_freq(struct update_util_data *cb, u64 time, unsigne
 				hmbird_heavy_boost_systrace_c(policy->cpu, 0);
 			goto clear;
 		}
-		hmbird_gov_update_cpufreq(policy, rq->scx.cpuperf_target);
+		if ((heavy_boost_param.type & HMBIRD_CPUFREQ_TOP_TASK_BOOST_FLAG) &&
+		    hmbird_curr_is_top_task(rq)) {
+			get_boost_cpuperf(rq);
+			hmbird_gov_update_cpufreq(policy, rq->scx.cpuperf_target);
+			if (unlikely(hmbird_debug & HMBIRD_DEBUG_SYSTRACE))
+				hmbird_top_task_boost_systrace_c(policy->cpu, rq->scx.cpuperf_target);
+		} else if ((heavy_boost_param.type & HMBIRD_CPUFREQ_HEAVY_BOOST_FLAG) &&
+			   flag == HMBIRD_CPUFREQ_WINDOW_ROLLOVER_FLAG &&
+			   rq->scx.cpuperf_target >= heavy_boost_param.bottom_perf) {
+			get_boost_cpuperf(rq);
+			hmbird_gov_heavy_boost_flag[cluster_id] = true;
+			hmbird_gov_update_cpufreq(policy, rq->scx.cpuperf_target);
+			if (unlikely(hmbird_debug & HMBIRD_DEBUG_SYSTRACE))
+				hmbird_heavy_boost_systrace_c(policy->cpu, rq->scx.cpuperf_target);
+		} else {
+			hmbird_gov_update_cpufreq(policy, rq->scx.cpuperf_target);
+		}
 	}
 	if (flag == HMBIRD_CPUFREQ_HEAVY_BOOST_FLAG) {
 		if (!(heavy_boost_param.type & HMBIRD_CPUFREQ_HEAVY_BOOST_FLAG))

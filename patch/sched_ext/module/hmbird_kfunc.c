@@ -198,6 +198,7 @@ __bpf_kfunc u64 hb_bpf_task_sched_prop(struct task_struct *p)
 	struct hmbird_legacy_entity *legacy;
 	u64 prop;
 	s32 cpu;
+	bool critical = false;
 
 	if (unlikely(!scx))
 		return 0;
@@ -209,21 +210,25 @@ __bpf_kfunc u64 hb_bpf_task_sched_prop(struct task_struct *p)
 
 	/*
 	 * oplus_bsp_game_opt.ko's es4g critical-thread path marks threads in
-	 * the old hmbird_entity (top_task_prop bit0 + critical_affinity_cpu).
+	 * the old hmbird_entity (top_task_prop low byte + critical_affinity_cpu).
 	 * Translate them into hmbird_II sched_prop so they get priority and
-	 * placement on the BPF scheduler instead of being ignored.
+	 * placement on the BPF scheduler instead of being ignored. The 17.0 BPF
+	 * programs gate sched_prop on SCENE_II (bit61), so set it too.
 	 */
-	if (READ_ONCE(legacy->top_task_prop) & 1UL) {
-		prop |= HMBIRD_SCHED_PROP_PREFER_PREEMPT;
-		if (!(prop & HMBIRD_SCHED_PROP_PREFER_PRI_MASK))
-			prop |= HMBIRD_SCHED_PROP_PREFER_PRI1;
-	}
+	if (READ_ONCE(legacy->top_task_prop) & 0xffUL)
+		critical = true;
 	cpu = READ_ONCE(legacy->critical_affinity_cpu);
 	if (cpu >= 0 && cpu < 8) {
+		critical = true;
 		prop &= ~HMBIRD_SCHED_PROP_PREFER_CPU_MASK;
 		prop |= (((u64)1 << cpu) << HMBIRD_SCHED_PROP_PREFER_CPU_SHIFT) &
 			HMBIRD_SCHED_PROP_PREFER_CPU_MASK;
 		prop |= HMBIRD_SCHED_PROP_PREFER_CPU_SET;
+	}
+	if (critical) {
+		prop |= HMBIRD_SCHED_PROP_SCENE_II | HMBIRD_SCHED_PROP_PREFER_PREEMPT;
+		if (!(prop & HMBIRD_SCHED_PROP_PREFER_PRI_MASK))
+			prop |= HMBIRD_SCHED_PROP_PREFER_PRI1;
 	}
 	return prop;
 }

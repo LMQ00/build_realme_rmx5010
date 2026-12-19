@@ -839,19 +839,38 @@ game_opt 仍缺依赖模块（memlat/oplus_bsp_kpie/qcom_lpm 等），先看
   扫描已有进程/每 CPU idle/init_task。任一早期任务分配失败时不写 `rq[15]`，
   保持 game_opt gate 关闭，避免控制空实体。
 - **game_opt scx governor 冲突**：放行 OGKI init 后 `hmbird_cpufreq_init()`
-  会注册第二个 `scx` governor。新增 `scx_gov_conflict.patch` 在
-  `cpufreq_register_governor()` 对名称 `scx` 返回 `-EEXIST`（并打
-  `cpufreq: legacy scx governor blocked ...`），保证 available governors 只有
-  hmbird_II 的 `hmbird`，避免其 hook 错把 `hmbird_gov_policy` 当
-  `scx_gov_policy` 使用。
+  会注册自己的 `scx` governor。新增 `scx_gov_conflict.patch` 在
+  `cpufreq_register_governor()` 对名称 `scx` 打印
+  `cpufreq: legacy scx governor hidden ...` 并**返回 0 但不加入
+  `cpufreq_governor_list`**（unregister 也跳过），这样 available governors
+  只有 hmbird_II 的 `hmbird`、不会出现第二个调频器，同时 game_opt 的
+  `hmbird_cpufreq_init()` 继续执行并建立 `cluster_head` /
+  `num_sched_clusters` / `scx_cluster`。若直接返回 -EEXIST，cluster_head
+  保持全零，之后 `es4g` pipeline 的 `scx_boost_or_reset_all()` 会解引用
+  空链表而 oops。隐藏 governor 永远不会 start，因此
+  `scx_gov_start()` 设置的每 cluster boost 标志保持 0，
+  `scx_boost_or_reset_all()` 遍历已初始化的 cluster 链表时全部跳过。
 - **critical thread 桥接**：`hb_bpf_task_sched_prop()` 读取旧 entity：
-  `top_task_prop & 1` 映射 `PREFER_PREEMPT`（无 pri 时补 `PREFER_PRI1`），
-  `critical_affinity_cpu` 0..7 映射 `PREFER_CPU` mask + `PREFER_CPU_SET`，
-  其余 `scx->sched_prop` 位保持不变。HAL/game_opt 标记的关键线程由此进入
+  `top_task_prop & 0xff` 或 `critical_affinity_cpu` 0..7 判定为 critical，
+  置 `PREFER_PREEMPT`（无 pri 时补 `PREFER_PRI1`）、`critical_affinity_cpu`
+  映射为 `PREFER_CPU` mask + `PREFER_CPU_SET`，并**置 `SCENE_II` (bit61)**
+  ——17.0 BPF 会按 bit61 门控 `sched_prop`，不置则整段被清零；其余
+  `scx->sched_prop` 位保持不变。HAL/game_opt 标记的关键线程由此进入
   hmbird_II 的优先级/选核逻辑。
-- **heavy_boost 默认值**：`hmbird_II_freqgov.c` 的默认
-  `heavy_boost_param.type` 改为 `HEAVY|TOP_TASK`（6），HAL/manager 不写该
-  节点时 governor 不再跳过 boost 分支；后续显式 sysctl 写入仍可覆盖。
+- **heavy_boost 默认值与真实触发**：17.0 libhmbirdm 的 BPF 调
+  `hb_bpf_cpuperf_set()` 只用 flags 1/3/5（window rollover / task uclamp /
+  camera），从不发旧的 HEAVY(2)/TOP_TASK(4) flag，所以只把默认
+  `heavy_boost_param.type` 改成 6 并不会让 boost 分支运行。现在
+  `hmbirdgov_update_freq()` 在正常 flag(1/3/5) 下自行合成：
+  * `TOP_TASK_BOOST`：当前 `rq->curr` 的 legacy entity
+    `top_task_prop & 0xff` 非 0（game_opt critical/top 线程）；
+  * `HEAVY_BOOST`：window rollover 且 `rq->scx.cpuperf_target >=
+    bottom_perf`（BPF 已经要求重载频率），或 BPF 显式发 2/4；
+  命中后调用 `get_boost_cpuperf()`（floor 到 bottom_perf 或按
+  boost_weight 放大）再更新频率并打 heavy/top boost systrace；HEAVY 仍置
+  `hmbird_gov_heavy_boost_flag` 保持一次 rollover。后续显式 sysctl 写
+  type=0 可关闭。注意这是内核侧合成触发（17.0 BPF 无 2/4），属新行为，
+  需真机 A/B 观察频率/温度。
 - **CI/离线自证**：`hmbird_II_legacy.c` 含 rq/task 偏移的
   `_Static_assert`（0xed0/0xed8/0xdc0/0xdc8）；CI 增补 System.map 符号、
   `tools/hmbird/check_kcfi.py` 校验 4 个 KCFI hash、cpufreq 阻断源码断言、
@@ -864,10 +883,15 @@ game_opt 仍缺依赖模块（memlat/oplus_bsp_kpie/qcom_lpm 等），先看
 
 - game_opt 的 pipeline swap 路径仍默认关闭（`es4g` gpa_config 未传
   pipeline）；若 HAL 主动发 pipeline 命令，它会走 `scx_boost_or_reset_all` /
-  `update_real_isolate_cpumask`，虽已阻断 scx governor，但旧代码对
-  `governor_data` 的假设与 hmbird_II 不一致，未验证前不要启用 pipeline。
-  `cluster_head` 因 scx governor 注册提前返回而保持未初始化，该路径同样
-  依赖它。
+  `update_real_isolate_cpumask`。现在 cluster_head 已由
+  `hmbird_cpufreq_init()` 正常初始化，hidden scx governor 从未 start 使
+  `scx_boost_or_reset_all()` 的 per-cluster 标志为 0 而跳过
+  `policy->governor_data` 解引用；但 pipeline 其余 game_opt 状态机未在真机
+  验证，仍建议不要在验收时开启 pipeline。
+- heavy_boost 的 2/4 分支现在是内核从 `rq->curr` / `cpuperf_target` 合成
+  触发，不是 stock BPF 原路径；真机要观察频率是否提高、是否过热/耗电，
+  并确认没有意外把普通重载抬满频。`rq->curr` 读取在 BPF/调频回调的
+  RCU/调度上下文内，未加锁但只做启发式判断。
 - 真机需确认：开机后 dmesg 出现 `hmbird_II: legacy bridge installed`、
   `/proc/game_opt/es4g/es4ga_ctrl` 存在、HAL logcat 无持续
   `set critical thread failed`、attach 时关键/音频线程不再欠载、退出回 walt

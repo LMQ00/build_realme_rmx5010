@@ -124,7 +124,7 @@ echo "==> 阻断 game_opt 的旧 scx 调频器（保 hmbird_II hmbird governor �
 # 放行 game_opt OGKI init 后，hmbird_cpufreq_init() 会注册它自己的 "scx"
 # governor。hmbird_II 已注册 "hmbird" governor，且 game_opt 的部分 hook 假设
 # scx governor 持有 governor_data；任其注册会与 hmbird_II 调频控制冲突。
-if grep -q 'legacy scx governor blocked' "$KDIR/drivers/cpufreq/cpufreq.c" 2>/dev/null; then
+if grep -q 'legacy scx governor hidden' "$KDIR/drivers/cpufreq/cpufreq.c" 2>/dev/null; then
 	echo "    scx_gov_conflict.patch 已存在，跳过"
 elif patch -d "$KDIR" -p1 --dry-run --forward -s < "$HERE/scx_gov_conflict.patch" 2>/dev/null; then
 	patch -d "$KDIR" -p1 --forward -s < "$HERE/scx_gov_conflict.patch"
