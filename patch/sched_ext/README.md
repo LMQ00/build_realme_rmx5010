@@ -496,16 +496,14 @@ balance 循环在 `scx_switched_all()` 时跳过 fair。idle-kick 的
   [RUNTIME.md](RUNTIME.md) §5.13。pipeline swap 仍未启用，HAL/manager 若
   写 `pipeline=true` 属未验证路径。
 
-## attach 音频路径修复（2026-12-19 第二轮：回滚回归后单变量）
+## 音频/蓝牙 CFS 抢占提示单变量修复与 5045/5046 回归回滚（2026-12-19 续作）
 
-`78e733b`（audio-5045）同时启用 RT 豁免、CFS 音频/蓝牙 comm
-`PREFER_PREEMPT_0` 提优和 `hb_bpf_is_ux/get_ux_state` 读取 6.6 sched_assist
-UX 状态，真机王者 attach 后约 49s 触发 sched_ext watchdog
-`runnable task stall`（`watchdog failed to check in for 30.004s`）与
-SystemUI ANR（无 panic/Oops）。本轮回滚后两项会打开高优先级 CFS 路径的改动，
-只保留 `android_vh_task_should_scx()` 的 RT 豁免（仅 CFS 进入 BPF，FIFO
-音频/蓝牙线程留在核心 RT），CI 拒绝音频 comm 提优/UX 状态读取重新出现，
-AK3 标记 `audio_path_guard=rt_exempt_only`。audio-5045 整包作废；细节见
+5045/5046 的 `android_vh_task_should_scx` RT 豁免（`prio >= MAX_RT_PRIO`）真机
+attach 约 46–49s 触发 sched_ext watchdog `runnable task stall`/系统 UI ANR，
+已完整回滚到 5044 基线（`prio > 10`，UX kfunc 恢复 false/0 桩）。当前唯一
+音频改动：`hb_bpf_task_sched_prop()` 只对 CFS 音频/蓝牙 comm 复用 5044 已有的
+`SCENE_II | PREFER_PREEMPT_0` critical 优先级提示，不改变 sched_ext 任务分类/
+入队/RT 类；CI 已加回滚防回归断言。细节与验收顺序见
 [RUNTIME.md](RUNTIME.md) §5.14。
 
 ## 风险（必读）
@@ -532,10 +530,7 @@ AK3 标记 `audio_path_guard=rt_exempt_only`。audio-5045 整包作废；细节�
    - `hb_bpf_task_inlock()` → `false`：BPF 调度器无法识别锁保护中的任务，
      “持锁任务优先/不迁移”一类策略不会生效；
    - `hb_bpf_is_ux()` → `false`、`hb_bpf_get_ux_state()` → `0`：
-     UX/top-app 感知失效，依赖这些信号的提频/放置分支走默认路径。
-     2026-12-19 曾接入原厂 sched_assist UX 状态（audio-5045），但真机 attach
-     触发 sched_ext watchdog runnable task stall/SystemUI ANR，已回滚；后续若
-     重试必须单变量并先验证 attach 稳定性（见 RUNTIME §5.14）；
+     UX/top-app 感知失效，依赖这些信号的提频/放置分支走默认路径；
    - `hb_bpf_locking_state_systrace_c()` 为空实现，systrace 里没有 lock 事件。
    `set_ttwu_callback` 由 `oplus_bsp_waker_identify.ko` 提供，找不到时
    critical task monitor 的 waker/wakee 计数关闭。频率调速器、CameraScene、

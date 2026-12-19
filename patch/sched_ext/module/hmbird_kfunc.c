@@ -9,6 +9,7 @@
 #include <linux/mmu_context.h>
 #include <kernel/sched/sched.h>
 #include <linux/kprobes.h>
+#include <linux/string.h>
 #include "hmbird_CameraScene/hmbird_CameraScene.h"
 #include "hmbird_II/hmbird_II_export.h"
 #include "hmbird_II/hmbird_II.h"
@@ -29,6 +30,54 @@ LOOKUP_KERNEL_SYMBOL(find_user_dsq);
 static int hmbird_II_lookup_symbols(void)
 {
 	return lookup_find_user_dsq();
+}
+
+/*
+ * CFS audio/Bluetooth threads lose their CFS nice priority once the BPF
+ * scheduler takes over all SCHED_OTHER tasks. Give only those known comms the
+ * same preempt/priority hint that game_opt critical threads already use
+ * (SCENE_II | PREFER_PREEMPT_0). This does not change task_should_scx, RT
+ * class membership or UX kfunc behaviour.
+ */
+struct hb_audio_comm_prefix {
+	const char *prefix;
+	size_t len;
+};
+
+#define HB_AUDIO_PREFIX(s) { s, sizeof(s) - 1 }
+
+static const struct hb_audio_comm_prefix hb_audio_comm_prefixes[] = {
+	HB_AUDIO_PREFIX("audio"),
+	HB_AUDIO_PREFIX("gameaudio"),
+	HB_AUDIO_PREFIX("fastmixer"),
+	HB_AUDIO_PREFIX("soundpool"),
+	HB_AUDIO_PREFIX("bt_"),
+	HB_AUDIO_PREFIX("btif"),
+	HB_AUDIO_PREFIX("bta_"),
+	HB_AUDIO_PREFIX("btaudio"),
+	HB_AUDIO_PREFIX("a2dp"),
+	HB_AUDIO_PREFIX("lhdc"),
+	HB_AUDIO_PREFIX("ldac"),
+	HB_AUDIO_PREFIX("bluetooth"),
+	HB_AUDIO_PREFIX("oplus_a2dp"),
+	HB_AUDIO_PREFIX("oplus_bt"),
+	HB_AUDIO_PREFIX("oplus_audio"),
+};
+
+static bool hb_is_audio_bt_task(struct task_struct *p)
+{
+	int i;
+
+	if (!p || p->prio < MAX_RT_PRIO || p->prio >= MAX_PRIO)
+		return false;
+
+	for (i = 0; i < ARRAY_SIZE(hb_audio_comm_prefixes); i++) {
+		if (strncasecmp(p->comm, hb_audio_comm_prefixes[i].prefix,
+				hb_audio_comm_prefixes[i].len) == 0)
+			return true;
+	}
+
+	return false;
 }
 
 __bpf_kfunc_start_defs();
@@ -205,8 +254,6 @@ __bpf_kfunc u64 hb_bpf_task_sched_prop(struct task_struct *p)
 
 	prop = READ_ONCE(scx->sched_prop);
 	legacy = hmbird_legacy_entity(p);
-	if (unlikely(!legacy))
-		return prop;
 
 	/*
 	 * oplus_bsp_game_opt.ko's es4g critical-thread path marks threads in
@@ -215,17 +262,21 @@ __bpf_kfunc u64 hb_bpf_task_sched_prop(struct task_struct *p)
 	 * placement on the BPF scheduler instead of being ignored. The 17.0 BPF
 	 * programs gate sched_prop on SCENE_II (bit61), so set it too.
 	 */
-	if (READ_ONCE(legacy->top_task_prop) & 0xffUL)
-		critical = true;
-	cpu = READ_ONCE(legacy->critical_affinity_cpu);
-	if (cpu >= 0 && cpu < 8) {
-		critical = true;
-		prop &= ~HMBIRD_SCHED_PROP_PREFER_CPU_MASK;
-		prop |= (((u64)1 << cpu) << HMBIRD_SCHED_PROP_PREFER_CPU_SHIFT) &
-			HMBIRD_SCHED_PROP_PREFER_CPU_MASK;
-		prop |= HMBIRD_SCHED_PROP_PREFER_CPU_SET;
+	if (likely(legacy)) {
+		if (READ_ONCE(legacy->top_task_prop) & 0xffUL)
+			critical = true;
+		cpu = READ_ONCE(legacy->critical_affinity_cpu);
+		if (cpu >= 0 && cpu < 8) {
+			critical = true;
+			prop &= ~HMBIRD_SCHED_PROP_PREFER_CPU_MASK;
+			prop |= (((u64)1 << cpu) << HMBIRD_SCHED_PROP_PREFER_CPU_SHIFT) &
+				HMBIRD_SCHED_PROP_PREFER_CPU_MASK;
+			prop |= HMBIRD_SCHED_PROP_PREFER_CPU_SET;
+		}
 	}
-	if (critical) {
+
+	/* Single-variable audio fix: promote CFS audio/BT threads. */
+	if (critical || hb_is_audio_bt_task(p)) {
 		prop |= HMBIRD_SCHED_PROP_SCENE_II | HMBIRD_SCHED_PROP_PREFER_PREEMPT;
 		if (!(prop & HMBIRD_SCHED_PROP_PREFER_PRI_MASK))
 			prop |= HMBIRD_SCHED_PROP_PREFER_PRI1;

@@ -898,52 +898,51 @@ game_opt 仍缺依赖模块（memlat/oplus_bsp_kpie/qcom_lpm 等），先看
   且无新 panic/WARN；`/proc/sys/hmbird_II/heavy_boost` 应显示 type=6（若
   HAL/manager 写回 0 则以实际写源为准）。
 
-### 5.14 audio-5045 回归回滚与 attach 音频路径单变量修复（2026-12-19 第二轮）
+### 5.14 5045/5046 stall 回归回滚 + CFS 音频/蓝牙抢占提示单变量修复（2026-12-19 续作）
 
-音效实验 A/A2 锁定 hmbird_II attach 是王者蓝牙电流声/HAL write timeout 的
-必要条件后，`78e733b`（整包 audio-5045）同时做了三项改动：
-① `android_vh_task_should_scx()` 只把 CFS（`prio >= MAX_RT_PRIO`）交给
-BPF，RT/FIFO 线程留在核心 RT；② `hb_bpf_task_sched_prop()` 按 comm 前缀
-给 CFS 音频/蓝牙线程加 `PREFER_PREEMPT_0`；③ `hb_bpf_is_ux()`/
-`get_ux_state()` 读取 6.6 原厂 sched_assist 每任务对象的 UX 状态。
+真机回归（`out/rmx5010-game-stutter-analysis-20261219/AUDIO-5045-FREEZE-20261219.md`、
+`AUDIO-5046-FREEZE-20261219.md`）：
 
-真机回归（`out/rmx5010-game-stutter-analysis-20261219/AUDIO-5045-FREEZE-20261219.md`）：
-王者 attach 约 49s 后 dmesg 出现
-`hmbird_II: scx disabled` / `sched_ext: BPF scheduler "hmbird_II" disabled
-(runnable task stall)` / `watchdog failed to check in for 30.004s`
-（`scx_tick+0x90/0x94`），随后 system_server watchdog 触发、StatusBar/
-SystemUI 因输入超时 ANR 被杀重启，loadavg 峰值 56.75；无 panic/Oops/BUG，
-`scx_ops_disable_workfn` 在数毫秒内完成 detach，说明不是 rq 锁死/CPU 无限
-循环。`scx_watchdog_timestamp` 只由 `system_unbound_wq` 上的 delayed work
-更新，30s 未 check-in 表示该 CFS workqueue 在切换后被持续饿死。
+- 5044 基线（commit `da35eb1`）多次游戏中未出现 stall；
+- 5045（`78e733b`：`android_vh_task_should_scx` RT 豁免 + CFS 音频/蓝牙提优 +
+  sched_assist UX 状态读取）attach 约 49s 触发
+  `sched_ext: BPF scheduler "hmbird_II" disabled (runnable task stall)`、
+  `watchdog failed to check in for 30.004s`，随后 system_server pre_watchdog /
+  SystemUI ANR；
+- 5046（`655d7e1`）完整回滚 UX 与 CFS 提优、只留 RT 豁免，仍于登录界面
+  attach 约 46s 复现同款 stall（被点名 `binder:7245_6[8040]` 31.876s 未运行），
+  说明 **根因是 `android_vh_task_should_scx` 的 RT 豁免本身**，不是 UX 读取或
+  CFS 音频提优。把原本 `prio > 10`（RT/FIFO 任务也交给配套 BPF 调度器）改为
+  `prio >= MAX_RT_PRIO` 后，RT 任务改走核心 RT 类；6.6 sched_ext 回移下这与
+  BPF 调度/抢占路径的交互改变了任务入队/抢占状态，导致普通 CFS 任务（含
+  watchdog kworker/binder）长时间得不到调度，最终触发 sched_ext watchdog
+  forced detach。因此 5045、5046 均作废。
 
-根因判断：BPF 程序本身与新增 kfunc 都是有限循环、无锁，不可能持 rq 锁死
-循环；回归来自 78e733b 打开了原本休眠的高优先级调度路径——UX 状态 kfunc
-此前恒 false/0，现在大量 sched_assist UX 任务在 BPF 的 `is_0_latency_aware`/
-`get_task_prio`/`task_prio_type=9` 分支进入高优先级；再叠加音频/蓝牙 comm
-前缀的 `PREFER_PREEMPT_0` 与全部 RT 线程移出 ext，王者高负载下高优先级任务
-占满 BPF DSQ，普通 CFS 任务（含 kworker/watchdog 工作队列、SystemUI）被长期
-饿死，最终触发 sched_ext watchdog stall 和系统 UI ANR。
+本轮处理：
 
-本轮处理（保守回滚 + 单变量）：
+- **完整回滚到 5044 基线（`da35eb1`）**：`hmbird_II.c` 的
+  `android_vh_task_should_scx()` 恢复 `hb_task_should_scx(policy) && prio > 10`；
+  `hmbird_kfunc.c` 的 `hb_bpf_is_ux()/get_ux_state()` 恢复 6.6 安全桩
+  （false/0）；不再改 sched_ext 任务分类/入队、也不碰 RT 类归属。
+- **单变量音频修复**：只在 `hb_bpf_task_sched_prop()` 中，对 CFS（`prio` 在
+  `MAX_RT_PRIO..MAX_PRIO`）音频/蓝牙 comm（`audio*`/`gameaudio*`/`fastmixer*`/
+  `soundpool*`/`bt_*`/`btif*`/`bta_*`/`btaudio*`/`a2dp*`/`lhdc*`/`ldac*`/
+  `bluetooth*`/`oplus_a2dp*`/`oplus_bt*`/`oplus_audio*`，大小写不敏感）复用
+  5044 已有的 critical 线程提示 `SCENE_II | PREFER_PREEMPT | PREFER_PRI1`
+  （即 `PREFER_PREEMPT_0`）。这是 BPF 读取的优先级字段，不改变任务是否进入
+  sched_ext、也不改 RT/UX；与 game_opt critical thread 使用同一路径，而该
+  路径在 5044 attach 中未触发 stall。限制在 CFS 范围，避免改动仍由 BPF 调度
+  的 RT 任务。若真机仍 stall，直接回滚到 5044 基线。
+- **回归闸门**：`Build_rmx5010.yml` 的 Check sched_ext symbols 断言
+  `android_vh_task_should_scx` 必须保持 `prio > 10`、`hmbird_II.c` 不得出现
+  `prio >= MAX_RT_PRIO`、UX kfunc 必须保持 `return false`/`return 0`、
+  `hb_sched_assist_task_state` 不得回归；AK3 marker 为
+  `audio_path_guard=cfs_prio_boost_only`；`test_game_opt_legacy.py` 增加对应
+  离线断言。
 
-- **回滚 `78e733b` 的 UX 状态读取与 CFS 音频/蓝牙 comm 提优**：
-  `hb_bpf_is_ux()`/`get_ux_state()` 恢复 false/0 安全桩，移除
-  `hb_is_audio_bt_task()`，`hb_bpf_task_sched_prop()` 只保留 game_opt
-  critical 映射；`hb_sched_assist_task_state` 硬编码私有偏移也不再用。
-- **仅保留单变量 RT 豁免**：`android_vh_task_should_scx()` 仅
-  `prio >= MAX_RT_PRIO && hb_task_should_scx(policy)` 才置 should_scx，
-  FastMixer/AudioOut_*/蓝牙 RT 线程留在核心 RT 类（与无 attach 状态一致），
-  不改变 CFS 任务的 BPF 优先级/UX 行为。CI 增加该条件检查，并显式拒绝
-  `hb_is_audio_bt_task` / `hb_sched_assist_task_state` 被重新引入；AK3
-  标记改为 `audio_path_guard=rt_exempt_only`。`audio-5045` 整包作废。
-- 单变量 RT 豁免仍不能完全排除风险：若真机 attach 再次出现 watchdog/stall，
-  立即整包回滚到 5044（`da35eb1`）基线，再单独验证 UX 或 comm 提优；
-  当前先验证 RT 豁免是否在不影响 attach 稳定性的前提下改善蓝牙音频欠载。
-  残余风险：RT 豁免会让相机等其它 RT 负载也回到核心 RT；若 RT 豁免不足以
-  消除电流声，后续单变量只能先试 CFS 音频 comm 提优，且需观察
-  `scx_watchdog_timestamp`/loadavg/SystemUI 是否稳定，不能同时恢复 UX 状态
-  读取。
+真机验收顺序：先确认 5044 基线行为（attach 后 60–120s 无 `runnable task stall`/
+watchdog/ANR、com.android.systemui 无 ANR），再进王者听蓝牙 LHDC/SBC 电流声与
+logcat `HAL write timeout`/`dropped wake`；仍异常则抓现场并回滚 5044。
 
 ## 6. 现有 FLASH.md 验证项的边界
 

@@ -111,22 +111,31 @@ class GameOptLegacyBridgeTests(unittest.TestCase):
         self.assertIn("HMBIRD_SCHED_PROP_PREFER_CPU_SET", body)
         self.assertIn("cpu >= 0 && cpu < 8", body)
 
-    def test_audio_rt_exempt_only_rollback_guard(self):
+    def test_audio_path_cfs_prio_boost_only(self):
+        # 5044 baseline task classification must stay untouched; 5045/5046
+        # RT exemption caused sched_ext watchdog stalls.
         hook = self.iic[self.iic.index("android_vh_task_should_scx("):]
         hook = hook[:hook.index("\n}") + 2]
-        self.assertIn("prio >= MAX_RT_PRIO && hb_task_should_scx(policy)", hook)
-        self.assertNotIn("prio > 10", self.iic)
-        # audio-5045 的 UX 状态读取和 CFS 音频 comm 提优触发 watchdog
-        # runnable task stall，已回滚；这里防止误加回。
-        self.assertNotIn("hb_is_audio_bt_task", self.kfunc)
+        self.assertIn("hb_task_should_scx(policy) && prio > 10", hook)
+        self.assertNotIn("prio >= MAX_RT_PRIO", self.iic)
+        # UX kfuncs stay safe stubs (5045 regression factor).
         self.assertNotIn("hb_sched_assist_task_state", self.kfunc)
-        self.assertNotIn("android_oem_data1[0]", self.kfunc)
         ux = self.kfunc[self.kfunc.index("hb_bpf_is_ux(struct task_struct *p)"):]
         ux = ux[:ux.index("\n}") + 2]
         self.assertIn("return false;", ux)
-        ux = self.kfunc[self.kfunc.index("hb_bpf_get_ux_state(struct task_struct *p)"):]
-        ux = ux[:ux.index("\n}") + 2]
-        self.assertIn("return 0;", ux)
+        ux2 = self.kfunc[self.kfunc.index("hb_bpf_get_ux_state(struct task_struct *p)"):]
+        ux2 = ux2[:ux2.index("\n}") + 2]
+        self.assertIn("return 0;", ux2)
+        # Single variable: CFS audio/BT comms get the existing critical hint.
+        self.assertIn("hb_is_audio_bt_task", self.kfunc)
+        body = self.kfunc[self.kfunc.index("hb_bpf_task_sched_prop("):]
+        body = body[:body.index("\n}") + 2]
+        self.assertIn("critical || hb_is_audio_bt_task(p)", body)
+        helper = self.kfunc[self.kfunc.index("hb_is_audio_bt_task(struct task_struct *p)"):]
+        helper = helper[:helper.index("\n}") + 2]
+        self.assertIn("p->prio < MAX_RT_PRIO || p->prio >= MAX_PRIO", helper)
+        for prefix in ('"audio"', '"fastmixer"', '"a2dp"', '"lhdc"', '"oplus_a2dp"'):
+            self.assertIn("HB_AUDIO_PREFIX(%s)" % prefix, self.kfunc)
 
     def test_heavy_boost_default_and_real_triggers(self):
         self.assertIn(
@@ -170,8 +179,9 @@ class GameOptLegacyBridgeTests(unittest.TestCase):
                 "sched_assist_handshake=ops_facade_rq14",
                 "game_opt_es4g_compat=rq15_task_entity",
                 "heavy_boost_default=type6",
-                "audio_path_guard=rt_exempt_only",
-                "prio >= MAX_RT_PRIO && hb_task_should_scx(policy)"):
+                "audio_path_guard=cfs_prio_boost_only",
+                "hb_task_should_scx(policy) && prio > 10",
+                "hb_is_audio_bt_task(p)"):
             self.assertIn(text, self.yml)
         for text in (
                 "/proc/game_opt/es4g/es4ga_ctrl",

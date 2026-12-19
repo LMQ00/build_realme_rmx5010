@@ -1121,20 +1121,36 @@ jobs:
             echo "::error::hb_bpf_task_sched_prop 没把 game_opt critical thread 映射到 hmbird_II sched_prop"
             exit 1
           }
-          # attach 时只把 CFS 任务交给 BPF：RT/FIFO 音频/蓝牙线程留在核心 RT。
-          # UX 状态读取/CFS 音频 comm 提优在 audio-5045 中触发 runnable task
-          # stall（watchdog 30s 未 check-in）已回滚；此处同时防止它们被误加回。
-          grep -Fq 'prio >= MAX_RT_PRIO && hb_task_should_scx(policy)' \
+          # 音频路径单变量修复（5045/5046 回归后）：只扩展既有 critical sched_prop
+          # 提示给 CFS 音频/蓝牙线程；task_should_scx 必须保持 5044 的 prio > 10，
+          # UX kfunc 必须保持 false/0 桩，禁止再引入 RT 豁免/UX 读取导致 stall。
+          grep -Fq 'hb_task_should_scx(policy) && prio > 10' \
             drivers/oplus/sched_ext/hmbird_II/hmbird_II.c || {
-            echo "::error::android_vh_task_should_scx 未把 RT/FIFO 任务留在核心 RT，或缺 RT 豁免"
+            echo "::error::android_vh_task_should_scx 必须保持 5044 基线 prio > 10，禁止 RT/FIFO 豁免"
             exit 1
           }
-          if grep -Fq 'hb_is_audio_bt_task' drivers/oplus/sched_ext/hmbird_kfunc.c; then
-            echo "::error::audio-5045 的 CFS 音频 comm 提优已因 stall 回归回滚，不应重新出现"
+          if grep -Fq 'prio >= MAX_RT_PRIO' drivers/oplus/sched_ext/hmbird_II/hmbird_II.c; then
+            echo "::error::hmbird_II.c 仍含 RT 豁免（prio >= MAX_RT_PRIO），会重现 sched_ext watchdog stall"
             exit 1
           fi
           if grep -Fq 'hb_sched_assist_task_state' drivers/oplus/sched_ext/hmbird_kfunc.c; then
-            echo "::error::audio-5045 的 sched_assist UX 状态读取已因 stall 回归回滚，不应重新出现"
+            echo "::error::hb_bpf_is_ux/get_ux_state 的 sched_assist 读取 regressed（5045 stall 因子）"
+            exit 1
+          fi
+          if ! sed -n '/hb_bpf_is_ux(struct task_struct \*p)/,/^}/p' drivers/oplus/sched_ext/hmbird_kfunc.c | grep -Fq 'return false;'; then
+            echo "::error::hb_bpf_is_ux 必须保持 6.6 安全桩 return false"
+            exit 1
+          fi
+          if ! sed -n '/hb_bpf_get_ux_state(struct task_struct \*p)/,/^}/p' drivers/oplus/sched_ext/hmbird_kfunc.c | grep -Fq 'return 0;'; then
+            echo "::error::hb_bpf_get_ux_state 必须保持 6.6 安全桩 return 0"
+            exit 1
+          fi
+          if ! grep -Fq 'hb_is_audio_bt_task(p)' drivers/oplus/sched_ext/hmbird_kfunc.c; then
+            echo "::error::hb_bpf_task_sched_prop 缺少 CFS 音频/蓝牙线程单变量提优"
+            exit 1
+          fi
+          if grep -Fq 'prio >= MAX_RT_PRIO' drivers/oplus/sched_ext/hmbird_kfunc.c; then
+            echo "::error::音频 helper 不允许按 RT prio 筛选，只能覆盖 CFS 音频/蓝牙线程"
             exit 1
           fi
           grep -Fq 'HMBIRD_CPUFREQ_HEAVY_BOOST_FLAG | HMBIRD_CPUFREQ_TOP_TASK_BOOST_FLAG' \
@@ -1994,13 +2010,13 @@ jobs:
               >> AnyKernel3/hmbird_builtin.txt
             printf 'heavy_boost_default=type6\n' \
               >> AnyKernel3/hmbird_builtin.txt
-            printf 'audio_path_guard=rt_exempt_only\n' \
+            printf 'audio_path_guard=cfs_prio_boost_only\n' \
               >> AnyKernel3/hmbird_builtin.txt
             grep -qx 'watchdog_guard=qcom_gh_wdt_s2idle' AnyKernel3/hmbird_builtin.txt
             grep -qx 'sched_assist_handshake=ops_facade_rq14' AnyKernel3/hmbird_builtin.txt
             grep -qx 'game_opt_es4g_compat=rq15_task_entity' AnyKernel3/hmbird_builtin.txt
             grep -qx 'heavy_boost_default=type6' AnyKernel3/hmbird_builtin.txt
-            grep -qx 'audio_path_guard=rt_exempt_only' AnyKernel3/hmbird_builtin.txt
+            grep -qx 'audio_path_guard=cfs_prio_boost_only' AnyKernel3/hmbird_builtin.txt
           fi
           # 标记必须与构建变体一致：产物名的后缀和包内标记同源。
           grep -qx "walt_init_mode=$WALT_MODE" AnyKernel3/hmbird_builtin.txt
