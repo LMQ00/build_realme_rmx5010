@@ -183,7 +183,14 @@ static void android_vh_task_should_scx(void *unused, int *should_scx, int policy
 {
 	if (hmbird_enable != HMBIRD_II_SCENE)
 		return;
-	if (hb_task_should_scx(policy) && prio > 10)
+
+	/*
+	 * Only hand CFS tasks to the BPF scheduler. RT/FIFO tasks (AudioFlinger
+	 * FastMixer/AudioOut_*, BT RT threads) must stay on the core RT class:
+	 * moving them into sched_ext drops the hard RT guarantee and lets game
+	 * load delay the low-latency audio path until the HAL write times out.
+	 */
+	if (prio >= MAX_RT_PRIO && hb_task_should_scx(policy))
 		*should_scx = 1;
 }
 

@@ -898,6 +898,60 @@ game_opt 仍缺依赖模块（memlat/oplus_bsp_kpie/qcom_lpm 等），先看
   且无新 panic/WARN；`/proc/sys/hmbird_II/heavy_boost` 应显示 type=6（若
   HAL/manager 写回 0 则以实际写源为准）。
 
+### 5.14 hmbird_II attach 音频/蓝牙欠载修复（2026-12-19 续作）
+
+真机对照（`out/rmx5010-game-stutter-analysis-20261219/EXPERIMENT-A-*`、
+`EXPERIMENT-A2-*`）：v3 内核下 game_opt `es4g`/critical thread/heavy_boost
+已生效；禁用 `hmbird_userspace`（无 hmbird manager/attach、`scx_enabled=0`、
+governor=walt）后，无论是否加载 `game_opt.ko`，王者蓝牙 LHDC/SBC 都无电流声，
+游戏内 `HAL write timeout`/`dropped wake` 计数为 0；启用 attach 后两者均复现
+（`AudioFlinger: write() 34ms>30ms HAL write timeout! output 13`）。因此问题
+在 hmbird_II attach 本身，game_opt 存在不是充分条件；之前 v2（无 `es4g`）
+同样复现，也排除了本轮兼容桥是主因。
+
+代码侧定位到三个 attach 后改变音频路径的调度行为，并在本轮修正：
+
+- **RT/FIFO 线程被拉进 sched_ext**：`android_vh_task_should_scx()` 原来用
+  `prio > 10` 作为条件，除最高优先级的中断线程外，连同 FIFO 的
+  `FastMixer`（rtpri 3 / prio 96）、`AudioOut_*`（prio 98）、蓝牙 RT 线程都
+  切成 ext 类，由 BPF 调度器代替核心 RT 调度；attach 前它们由 RT 类硬保证。
+  BPF 在负载下任何一次延迟都会让 AudioFlinger 写 HAL 超过 20ms×1.5 阈值或
+  让 A2DP 编码端欠载。现在只把 CFS 任务（`prio >= MAX_RT_PRIO`）交给 BPF，
+  RT/FIFO 任务留在核心 `rt_sched_class`（`sched_fork`/`__setscheduler_prio`/
+  `scx_setscheduler_class` 的 rt 分支都会生效）。
+- **CFS 音频生产/效果/蓝牙线程在 BPF 中失优**：`AudioTrack`/`GameAudioEffect`/
+  `AudioBoost`/`AudioFlinger` 等为 nice -16，`oplus_a2dp_*`/`bt_*` 线程多为
+  nice 0；BPF 接管后没有 CFS nice 权重/RT 语义。在
+  `hb_bpf_task_sched_prop()` 里按 comm 前缀识别音频/蓝牙线程，置
+  `SCENE_II | PREFER_PREEMPT | PREFER_PRI1`（即 `PREFER_PREEMPT_0`），与
+  game_opt critical 线程同级；不再要求 legacy entity 存在。
+- **UX/sched_assist kfunc 仍是桩**：原 `hb_bpf_is_ux()` 固定 false、
+  `hb_bpf_get_ux_state()` 固定 0，而 stock 17.0 从共享 task 实体读
+  sched_assist 的 UX 状态位。6.6 上原厂 `oplus_bsp_sched_assist.ko` 把每任务
+  状态放在 `task->android_oem_data1[0]`（0xdc0），UX 两个 32 位字在
+  `+0x78/+0x7c`；现在 `hb_bpf_is_ux/get_ux_state` 按同一布局读取并还原 stock
+  的位掩码语义（`0x7c0f/0x17c0f/0x20000/0xff000000`），并用
+  `_Static_assert` 锁定偏移。`hb_bpf_task_prio_type()` 也据此把 ext 中的 UX
+  任务报成 9 而非 7，BPF 的 `is_0_latency_aware`/`get_task_prio` 分支才真正
+  生效。`hb_bpf_task_inlock()` 仍为 false（6.6 没有 locking-protection 任务
+  状态，属已知降级）。
+
+本轮未改 `cpus_reserved` 语义：HAL 游戏态写 `0xe0`（默认 `0xf0`）只是 BPF
+core_ctl 允许停放的核心集合，负载升高时会 `try_to_reserved(..., false)` 解停；
+保留该机制避免改变整机功耗策略。若真机仍复现，下一步再单变量对照
+`cpus_reserved=0xf0/0`、关闭 manager 写 `uclamp_ctrl=1`/`feature=5` 以及
+抓 attach 期 `AudioTrack`/`oplus_a2dp_*` 的 sched/CPU 时间线。
+
+CI/离线自证：`Build_rmx5010.yml` 的 Check sched_ext symbols 增加 RT 豁免、
+音频/蓝牙 comm 提优、sched_assist 偏移与 UX kfunc 实读断言；AK3
+`hmbird_builtin.txt` 增加 `audio_path_guard=rt_exempt+prio_boost+ux_state`；
+`test_game_opt_legacy.py` 增加对应离线断言。残余风险：音频线程 comm 前缀
+依赖原厂命名（`Audio*`/`FastMixer`/`bt_*`/`a2dp`/`lhdc`/`oplus_a2dp*` 等），
+若 HAL/编码线程改名需要补前缀；`hb_bpf_get_ux_state` 直接读 6.6
+sched_assist 任务对象，若厂商 sched_assist 升级改变布局需同步更新并通过 CI
+偏移断言；真机需确认 attach 后无 HAL write timeout/电流声，且游戏帧率/功耗
+无回退。
+
 ## 6. 现有 FLASH.md 验证项的边界
 
 `FLASH.md` 第 3 节的检查只能证明“内置 hmbird_II 初始化 + 控制面出现 +

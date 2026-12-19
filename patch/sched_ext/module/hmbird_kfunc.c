@@ -9,6 +9,7 @@
 #include <linux/mmu_context.h>
 #include <kernel/sched/sched.h>
 #include <linux/kprobes.h>
+#include <linux/string.h>
 #include "hmbird_CameraScene/hmbird_CameraScene.h"
 #include "hmbird_II/hmbird_II_export.h"
 #include "hmbird_II/hmbird_II.h"
@@ -29,6 +30,69 @@ LOOKUP_KERNEL_SYMBOL(find_user_dsq);
 static int hmbird_II_lookup_symbols(void)
 {
 	return lookup_find_user_dsq();
+}
+
+/*
+ * 6.6 vendor sched_assist keeps its per-task UX state in
+ * task->android_oem_data1[0] (base 0xdc0); the two 32-bit UX words are at
+ * +0x78/+0x7c. These offsets are the ones oplus_bsp_sched_assist.ko uses and
+ * match what the stock 17.0 BPF scheduler reads through hb_bpf_is_ux() /
+ * hb_bpf_get_ux_state(). Keep them explicit so a task_struct layout change
+ * breaks the build instead of silently turning UX boost off.
+ */
+struct hb_sched_assist_task_state {
+	u8	pad0[0x78];
+	u32	ux_state;		/* +0x78 */
+	u32	ux_state_hi;		/* +0x7c */
+};
+
+_Static_assert(offsetof(struct hb_sched_assist_task_state, ux_state) == 0x78,
+	       "sched_assist ux_state offset changed");
+_Static_assert(offsetof(struct hb_sched_assist_task_state, ux_state_hi) == 0x7c,
+	       "sched_assist ux_state_hi offset changed");
+_Static_assert(offsetof(struct task_struct, android_oem_data1) == 0xdc0,
+	       "task_struct.android_oem_data1 offset changed");
+
+#define HB_UX_STATE_LOW_MASK		0x7c0fUL
+#define HB_UX_STATE_HI_MASK		0x17c0fUL
+#define HB_UX_STATE_TYPE_MASK		0xff000000UL
+#define HB_UX_STATE_TYPE_FLAG		0x20000UL
+
+static struct hb_sched_assist_task_state *
+hb_sched_assist_state(struct task_struct *p)
+{
+	struct hb_sched_assist_task_state *state;
+
+	if (!p)
+		return NULL;
+
+	state = (struct hb_sched_assist_task_state *)(unsigned long)
+		READ_ONCE(p->android_oem_data1[0]);
+	if (!state || (unsigned long)state >= (unsigned long)-0x1000UL)
+		return NULL;
+
+	return state;
+}
+
+/* Keep the audio/BT userspace threads out of the scx scheduling latency. */
+static bool hb_is_audio_bt_task(struct task_struct *p)
+{
+	static const char * const prefixes[] = {
+		"audio", "gameaudio", "fastmixer", "soundpool",
+		"bt_", "btif", "bta_", "btaudio", "a2dp", "lhdc", "ldac",
+		"bluetooth", "oplus_a2dp", "oplus_bt", "oplus_audio",
+	};
+	int i;
+
+	if (!p || p->prio < MAX_RT_PRIO || p->prio >= MAX_PRIO)
+		return false;
+
+	for (i = 0; i < ARRAY_SIZE(prefixes); i++) {
+		if (strncasecmp(p->comm, prefixes[i], strlen(prefixes[i])) == 0)
+			return true;
+	}
+
+	return false;
 }
 
 __bpf_kfunc_start_defs();
@@ -57,15 +121,50 @@ __bpf_kfunc u32 hb_bpf_get_tl_from_perf(unsigned int cpu, u32 perf)
 	return get_tl_from_perf(cpu, perf);
 }
 
-/* The OPLUS sched_assist module is not part of the 6.6 backport. */
+/*
+ * Read the vendor sched_assist UX state. 17.0 hmbird_II prioritises UX tasks
+ * (and checks latency aware in select_cpu/tick) from these same bits; leaving
+ * them at zero made every UX/audio-marked thread look like a plain CFS task
+ * when the BPF scheduler took over.
+ */
 __bpf_kfunc bool hb_bpf_is_ux(struct task_struct *p)
 {
-	return false;
+	struct hb_sched_assist_task_state *state;
+	u32 s0, s1, v;
+
+	if (!p || p->prio < MAX_RT_PRIO || p->prio >= MAX_PRIO)
+		return false;
+
+	state = hb_sched_assist_state(p);
+	if (!state)
+		return false;
+
+	s0 = READ_ONCE(state->ux_state);
+	s1 = READ_ONCE(state->ux_state_hi);
+	v = s0 | ((s1 & HB_UX_STATE_HI_MASK) ? s1 : 0);
+	return (v & HB_UX_STATE_LOW_MASK) != 0;
 }
 
 __bpf_kfunc int hb_bpf_get_ux_state(struct task_struct *p)
 {
-	return 0;
+	struct hb_sched_assist_task_state *state;
+	u32 s0, s1, sel, ret;
+
+	state = hb_sched_assist_state(p);
+	if (!state)
+		return 0;
+
+	s0 = READ_ONCE(state->ux_state);
+	s1 = READ_ONCE(state->ux_state_hi);
+	sel = s0 & HB_UX_STATE_HI_MASK;
+	if (s1 & HB_UX_STATE_HI_MASK)
+		sel = (s0 & HB_UX_STATE_HI_MASK) |
+		      (s1 & HB_UX_STATE_LOW_MASK) | HB_UX_STATE_TYPE_FLAG;
+	ret = (s0 & HB_UX_STATE_TYPE_MASK) | sel;
+	if (!(sel & HB_UX_STATE_LOW_MASK))
+		return 0;
+
+	return (int)ret;
 }
 
 __bpf_kfunc bool hb_bpf_is_vip_mvp(struct task_struct *p)
@@ -205,8 +304,6 @@ __bpf_kfunc u64 hb_bpf_task_sched_prop(struct task_struct *p)
 
 	prop = READ_ONCE(scx->sched_prop);
 	legacy = hmbird_legacy_entity(p);
-	if (unlikely(!legacy))
-		return prop;
 
 	/*
 	 * oplus_bsp_game_opt.ko's es4g critical-thread path marks threads in
@@ -215,17 +312,26 @@ __bpf_kfunc u64 hb_bpf_task_sched_prop(struct task_struct *p)
 	 * placement on the BPF scheduler instead of being ignored. The 17.0 BPF
 	 * programs gate sched_prop on SCENE_II (bit61), so set it too.
 	 */
-	if (READ_ONCE(legacy->top_task_prop) & 0xffUL)
-		critical = true;
-	cpu = READ_ONCE(legacy->critical_affinity_cpu);
-	if (cpu >= 0 && cpu < 8) {
-		critical = true;
-		prop &= ~HMBIRD_SCHED_PROP_PREFER_CPU_MASK;
-		prop |= (((u64)1 << cpu) << HMBIRD_SCHED_PROP_PREFER_CPU_SHIFT) &
-			HMBIRD_SCHED_PROP_PREFER_CPU_MASK;
-		prop |= HMBIRD_SCHED_PROP_PREFER_CPU_SET;
+	if (likely(legacy)) {
+		if (READ_ONCE(legacy->top_task_prop) & 0xffUL)
+			critical = true;
+		cpu = READ_ONCE(legacy->critical_affinity_cpu);
+		if (cpu >= 0 && cpu < 8) {
+			critical = true;
+			prop &= ~HMBIRD_SCHED_PROP_PREFER_CPU_MASK;
+			prop |= (((u64)1 << cpu) << HMBIRD_SCHED_PROP_PREFER_CPU_SHIFT) &
+				HMBIRD_SCHED_PROP_PREFER_CPU_MASK;
+			prop |= HMBIRD_SCHED_PROP_PREFER_CPU_SET;
+		}
 	}
-	if (critical) {
+
+	/*
+	 * Audio production/effect and BT threads are CFS (-16 or 0); when the
+	 * BPF scheduler replaces CFS they no longer get CFS nice/RT treatment.
+	 * Give them the same preempt/priority class as game critical threads so
+	 * the low-latency FAST output and A2DP encoder keep their cadence.
+	 */
+	if (critical || hb_is_audio_bt_task(p)) {
 		prop |= HMBIRD_SCHED_PROP_SCENE_II | HMBIRD_SCHED_PROP_PREFER_PREEMPT;
 		if (!(prop & HMBIRD_SCHED_PROP_PREFER_PRI_MASK))
 			prop |= HMBIRD_SCHED_PROP_PREFER_PRI1;

@@ -163,9 +163,10 @@ Kbuild 以 `CONFIG_OPLUS_BSP_SCHED_EXT=y` 编进 vmlinux：
   否则 `hmbird_switch_t`/`meta_desc_t` 等类型与模块自带 minidump 定义冲突；
 - `get_oplus_ext_entity()` 改为取内嵌的 `p->scx.oplus`，不再依赖
   `oplus_task_struct`（6.6 里该结构没有 6.12 的 `cpus_mask_back/need_back`）；
-- 6.6 没有 `oplus sched_assist` 模块的符号：`hb_bpf_task_inlock`/
-  `hb_bpf_is_ux`/`hb_bpf_get_ux_state` 返回安全默认值，
-  `hb_tracing_mark_write()` 用 `trace_printk` 兜底；
+- 6.6 没有 in-tree 的 `oplus sched_assist` 实现：`hb_bpf_is_ux`/
+  `hb_bpf_get_ux_state` 直接读原厂 6.6 `oplus_bsp_sched_assist.ko` 的每任务
+  对象（`task->android_oem_data1[0]`，UX 字 +0x78/+0x7c）；`hb_bpf_task_inlock`
+  仍返回 false；`hb_tracing_mark_write()` 用 `trace_printk` 兜底；
 - `set_ttwu_callback()` 改为 `symbol_get()` 运行时解析，模块不再对
   `oplus_bsp_waker_identify.ko` 产生链接依赖；
 - Kbuild 显式加 `-DCONFIG_OPLUS_SYSTEM_KERNEL_QCOM`：模块用这个配置区分
@@ -496,6 +497,18 @@ balance 循环在 `scx_switched_all()` 时跳过 fair。idle-kick 的
   [RUNTIME.md](RUNTIME.md) §5.13。pipeline swap 仍未启用，HAL/manager 若
   写 `pipeline=true` 属未验证路径。
 
+## hmbird_II attach 音频/蓝牙欠载修复（2026-12-19 续作）
+
+真机 A/A2 对照把王者蓝牙电流声/`AudioFlinger` HAL write timeout 锁定在
+hmbird_II attach（game_opt 是否存在均不影响）。本轮：
+`android_vh_task_should_scx()` 不再把 RT/FIFO 任务切成 ext（`FastMixer`/
+`AudioOut_*`/蓝牙 RT 线程回到核心 RT 类）；`hb_bpf_task_sched_prop()` 给 CFS
+音频生产/效果/蓝牙线程（comm 前缀 `Audio*`/`FastMixer`/`bt_*`/`a2dp`/`lhdc`/
+`oplus_a2dp*` 等）置 `PREFER_PREEMPT_0`；`hb_bpf_is_ux()/get_ux_state()` 读取
+6.6 原厂 sched_assist 在 `task->android_oem_data1[0]` 的任务对象
+（UX 字 +0x78/+0x7c），不再返回 false/0 桩。细节与残余风险见
+[RUNTIME.md](RUNTIME.md) §5.14。
+
 ## 风险（必读）
 
 1. **KMI/ABI：强制加载不是“ABI 没变”**：genksyms 的符号 CRC 会递归包含
@@ -515,12 +528,12 @@ balance 循环在 `scx_switched_all()` 时跳过 fair。idle-kick 的
    内核上会因缺符号加载失败，不会和内置实现抢名字。如果它意外加载成功，
    `/proc/sys/hmbird_II` 和 governor 会冲突。
 3. **sched_assist 功能降级（行为差距）**：6.6 源码里没有 6.12 的
-   `oplus_task_struct`/sched_assist 实现，所以模块里三个 kfunc 固定返回
-   安全值：
+   `oplus_task_struct`/sched_assist 实现。`hb_bpf_is_ux()`/
+   `hb_bpf_get_ux_state()` 已改为读取 6.6 原厂 `oplus_bsp_sched_assist.ko`
+   的每任务对象（`task->android_oem_data1[0]`，UX 字 +0x78/+0x7c），UX
+   放置/提优信号恢复；仍有两个固定兜底：
    - `hb_bpf_task_inlock()` → `false`：BPF 调度器无法识别锁保护中的任务，
      “持锁任务优先/不迁移”一类策略不会生效；
-   - `hb_bpf_is_ux()` → `false`、`hb_bpf_get_ux_state()` → `0`：
-     UX/top-app 感知失效，依赖这些信号的提频/放置分支走默认路径；
    - `hb_bpf_locking_state_systrace_c()` 为空实现，systrace 里没有 lock 事件。
    `set_ttwu_callback` 由 `oplus_bsp_waker_identify.ko` 提供，找不到时
    critical task monitor 的 waker/wakee 计数关闭。频率调速器、CameraScene、

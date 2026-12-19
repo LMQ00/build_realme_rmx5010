@@ -111,6 +111,34 @@ class GameOptLegacyBridgeTests(unittest.TestCase):
         self.assertIn("HMBIRD_SCHED_PROP_PREFER_CPU_SET", body)
         self.assertIn("cpu >= 0 && cpu < 8", body)
 
+    def test_audio_path_rt_exempt_prio_boost_and_ux_state(self):
+        # AudioFlinger FastMixer/AudioOut_* and BT RT threads must stay on the
+        # core RT class when hmbird_II is attached.
+        hook = self.iic[self.iic.index("android_vh_task_should_scx("):]
+        hook = hook[:hook.index("\n}") + 2]
+        self.assertIn("prio >= MAX_RT_PRIO && hb_task_should_scx(policy)", hook)
+        self.assertNotIn("prio > 10", self.iic)
+        # CFS audio/effect/BT threads get the same preempt/priority class as
+        # game critical threads.
+        self.assertIn("hb_is_audio_bt_task", self.kfunc)
+        body = self.kfunc[self.kfunc.index("hb_bpf_task_sched_prop"):]
+        body = body[:body.index("\n}") + 2]
+        self.assertIn("hb_is_audio_bt_task(p)", body)
+        self.assertIn("critical || hb_is_audio_bt_task(p)", body)
+        for prefix in ('"audio"', '"fastmixer"', '"a2dp"', '"lhdc"', '"oplus_a2dp"'):
+            self.assertIn(prefix, self.kfunc)
+        # UX kfuncs read the 6.6 vendor sched_assist task state, not stubs.
+        self.assertIn("offsetof(struct hb_sched_assist_task_state, ux_state) == 0x78",
+                      self.kfunc)
+        self.assertIn("offsetof(struct hb_sched_assist_task_state, ux_state_hi) == 0x7c",
+                      self.kfunc)
+        self.assertIn("offsetof(struct task_struct, android_oem_data1) == 0xdc0",
+                      self.kfunc)
+        self.assertIn("hb_sched_assist_state(p)", self.kfunc)
+        self.assertIn("p->android_oem_data1[0]", self.kfunc)
+        self.assertNotIn("/* The OPLUS sched_assist module is not part of the 6.6 backport. */",
+                         self.kfunc)
+
     def test_heavy_boost_default_and_real_triggers(self):
         self.assertIn(
             ".type = HMBIRD_CPUFREQ_HEAVY_BOOST_FLAG | HMBIRD_CPUFREQ_TOP_TASK_BOOST_FLAG,",
@@ -152,7 +180,11 @@ class GameOptLegacyBridgeTests(unittest.TestCase):
                 "hmbird_curr_is_top_task",
                 "sched_assist_handshake=ops_facade_rq14",
                 "game_opt_es4g_compat=rq15_task_entity",
-                "heavy_boost_default=type6"):
+                "heavy_boost_default=type6",
+                "audio_path_guard=rt_exempt+prio_boost+ux_state",
+                "prio >= MAX_RT_PRIO && hb_task_should_scx(policy)",
+                "hb_is_audio_bt_task(p)",
+                "offsetof(struct hb_sched_assist_task_state, ux_state) == 0x78"):
             self.assertIn(text, self.yml)
         for text in (
                 "/proc/game_opt/es4g/es4ga_ctrl",
