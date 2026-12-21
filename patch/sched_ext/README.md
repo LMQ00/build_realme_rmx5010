@@ -64,7 +64,11 @@ patch/walt612/                      # 6.12 kernel/sched/walt 进树，取代厂�
    `android_vh_scx_select_cpu_dfl` 与 `android_vh_check_preempt_curr_scx`
    声明并在 `kernel/sched/vendor_hooks.c` 导出；core/ext.c 在
    `scx_select_cpu_dfl()` 里询问首选取核、在 `wakeup_preempt_scx()` 里询问
-   是否立即抢占。原厂 sched_ext KO 与本树 genksyms 算出的两个
+   是否立即抢占；5049 另在 `wakeup_preempt_scx()` 增加
+   `!preempt && rt_prio(p->prio) && p->prio < rq->curr->prio` 的 core RT 唤醒抢占回退
+   （hmbird_II 用 `prio > 10` 把 RT 音频/BT 线程收入 ext，而 game_opt
+   critical_task 不含音频 tid；不回退则 RT 线程唤醒无法抢占游戏 CFS 任务）。
+   原厂 sched_ext KO 与本树 genksyms 算出的两个
    `__tracepoint_*` CRC 不同，CI 在链接后用
    `tools/walt/align_export_crc.py --crc-table patch/sched_ext/vendor_gameopt_crc.tsv`
    对齐 `__kcrctab_gpl` 并重新 objcopy 出 Image（同时 `--check` vmlinux/Image）。
@@ -434,6 +438,18 @@ balance 循环在 `scx_switched_all()` 时跳过 fair。idle-kick 的
   `wakeup_preempt_scx()` 消费 `(struct rq *rq, struct task_struct *p,
   int wake_flags, int *preempt)`。厂商 game_opt 注册的 probe 参数位置与
   原厂 sched_ext 调用点一致。
+- 5049 单变量（H2）：`hmbird_II` 的 `android_vh_task_should_scx()` 用
+  `prio > 10` 把 FIFO 音频/BT 线程（FastMixer p->prio 96、AudioOut_D 98、
+  bt_main_thread 98、sgame AudioTrack 97）收入 ext；game_opt 的
+  `critical_task` 不含这些音频 tid，`android_vh_check_preempt_curr_scx`
+  返回 preempt=0，而 BPF 对 sched_prop=0 的 RT 任务在 select_cpu 里把
+  task_ctx->prio_type 置 -1、enqueue 不 resched_curr。于是 RT 音频线程
+  唤醒后不能抢占正在运行的游戏 CFS 任务，只能等下一次 tick/dispatch，
+  对应实测 HAL write 32–36ms timeout。`wakeup_preempt_scx()` 在 game_opt
+  hook 之后补 `if (!preempt && rt_prio(p->prio) && p->prio < rq->curr->prio)
+  resched_curr(rq)`（并 `pr_info_once` 打出首次
+  `sched_ext: RT wakeup preempt` 便于真机确认），**不改变 RT/BT 线程的
+  sched_class**，不重复 5046 全 RT 豁免导致的 runnable/DSQ 记账变化。
 - CRC：原厂 `oplus_bsp_game_opt.ko` 的 `__versions` 期望
   `__tracepoint_android_vh_scx_select_cpu_dfl=0x76ea25e7`、
   `__tracepoint_android_vh_check_preempt_curr_scx=0x890e50b1`；本树 genksyms
@@ -524,8 +540,13 @@ balance 循环在 `scx_switched_all()` 时跳过 fair。idle-kick 的
      “持锁任务优先/不迁移”一类策略不会生效；
    - `hb_bpf_is_ux()` / `hb_bpf_get_ux_state()` 已按 stock 17.0 的位运算读取
      `task->android_oem_data1[0]` 指向的 `oplus_task_struct` (+0x78/+0x7c)，
-     并在 BPF attach 时解析 `global_sched_assist_enabled` 门控；本次只改这
-     一个变量，affinity/can_run_on/priq 等其余 17.0 hook 仍未接；
+     并在 BPF attach 时解析 `global_sched_assist_enabled` 门控；5048 已验证
+     6m07s 连续 attach 无 runnable task stall，但未消除 HAL write timeout；
+     affinity/can_run_on/priq 等其余 17.0 hook 仍未接；
+   - 5049 在 `wakeup_preempt_scx()` 恢复 ext 内 RT 线程的唤醒抢占（仅
+     `rt_prio && prio < curr->prio`），针对 5048 后仍存在的蓝牙电流音/
+     HAL write timeout（H2），不修改 RT 线程 sched_class；其余 5046 式
+     全 RT 豁免仍未启用；
    - `hb_bpf_locking_state_systrace_c()` 为空实现，systrace 里没有 lock 事件。
    `set_ttwu_callback` 由 `oplus_bsp_waker_identify.ko` 提供，找不到时
    critical task monitor 的 waker/wakee 计数关闭。频率调速器、CameraScene、

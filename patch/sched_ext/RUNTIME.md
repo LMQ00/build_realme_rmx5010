@@ -768,9 +768,12 @@ task*、hb_sched_switch 是 bool+4 参），说明该检查不是只查名字。
 - sysctl 的 scene conflict 路径只告警并跳过（不覆盖 CameraScene 的 bit62），
   未复刻 stock KO 的“clear scene”特殊写法。
 - 5044 基线长 attach 约 105s 后仍会触发 `runnable task stall`（victim 为
-  netd binder 线程），本提交只做 UX 状态读取这一个变量的修复，未改
-  runnable/DSQ/watchdog 记账；对照 6.12 upstream 的 watchdog/balance/
-  consume 记账代码与本回移一致，长 attach 根因仍未定，必须上机单变量验证。
+  netd binder 线程）；5048 只做 UX 状态读取这个变量后，用户真机 6m07s
+  连续 attach 未复现 stall，但 HAL write timeout/电流音仍在；5049 在
+  `wakeup_preempt_scx()` 增加 ext 内 RT 线程唤醒抢占回退（H2），不改
+  sched_class、不重复 5046 全 RT 豁免；是否消除 HAL timeout/电流音及
+  是否仍无 stall 需真机单变量验收（建议先长 attach，再游戏+蓝牙听感与
+  dmesg/logcat 对照）。
 
 ### 5.12 game_opt 所需 tracepoint 与 /proc/game_opt 恢复（2026-12-16）
 
@@ -793,7 +796,10 @@ gameopt 侧立即发 type=2 退出（非 5s 看门狗），`/proc/game_opt/cpu_m
 - `core/ext.c`：`scx_select_cpu_dfl()` 在 RCU 保护下询问 game_opt 的
   首选 CPU（检查 online/active/p->cpus_ptr 后才采用），
   `wakeup_preempt_scx()` 询问 `preempt` 并 `resched_curr(rq)`；未加载
-  game_opt 时 tracepoint 静态键关闭，默认选核/抢占行为不变。
+  game_opt 时 tracepoint 静态键关闭。5049 另在 `wakeup_preempt_scx()`
+  增加 `!preempt && rt_prio(p->prio) && p->prio < rq->curr->prio` 时
+  `resched_curr(rq)` 的 core RT 唤醒抢占回退（首次触发打印
+  `sched_ext: RT wakeup preempt ...`），不改变 RT 任务 sched_class。
 - `patch/sched_ext/vendor_gameopt_crc.tsv`：记录原厂 game_opt.ko `__versions`
   的期望 CRC：两个 game_opt tracepoint 为 `0x76ea25e7`/`0x890e50b1`，
   已存在的 lpm hook 为 `0xe6d5ecb8`。本树 genksyms 对前两个算出

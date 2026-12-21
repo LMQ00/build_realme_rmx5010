@@ -3273,10 +3273,34 @@ static void wakeup_preempt_scx(struct rq *rq, struct task_struct *p, int wake_fl
 {
 	int preempt = 0;
 
-	/* 厂商 game_opt 可按场景要求唤醒任务立即抢占当前任务。 */
+	/*
+	 * 厂商 game_opt 可按场景要求唤醒任务立即抢占当前任务。
+	 */
 	trace_android_vh_check_preempt_curr_scx(rq, p, wake_flags, &preempt);
 	if (preempt)
 		resched_curr(rq);
+
+	/*
+	 * RMX5010 6.6: hmbird_II 通过 android_vh_task_should_scx() 的
+	 * prio > 10 把 RT/FIFO 音频与蓝牙线程也收入 ext。game_opt 的
+	 * critical_task 列表不含音频 tid，因此这些 RT 唤醒时 preempt
+	 * 为 0；BPF 对 sched_prop=0 的 RT 任务在 select_cpu 里把
+	 * task_ctx->prio_type 置 -1，enqueue 也就不会 resched_curr。
+	 * 结果是 RT 音频/BT 线程被唤醒后无法抢占正在运行的游戏 CFS
+	 * 任务，只能等下一次 tick/dispatch，实测 HAL write 阻塞
+	 * 32–36ms（>30ms 阈值）。这里恢复 core RT 的唤醒抢占语义，
+	 * 但不改变 RT 任务所属 sched_class（避免 5046 全 RT 豁免的
+	 * runnable/DSQ 记账变化）。
+	 */
+	if (!preempt && rt_prio(p->prio) && p->prio < rq->curr->prio) {
+		if (unlikely(p->prio < 100 && rq->curr->prio >= 100)) {
+			pr_info_once("sched_ext: RT wakeup preempt %s[%d] prio=%d over %s[%d] prio=%d\n",
+				     p->comm, p->pid, p->prio,
+				     rq->curr->comm, rq->curr->pid,
+				     rq->curr->prio);
+		}
+		resched_curr(rq);
+	}
 }
 static void switched_to_scx(struct rq *rq, struct task_struct *p) {}
 

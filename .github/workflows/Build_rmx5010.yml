@@ -1182,6 +1182,23 @@ jobs:
             echo "::error::ext.c 的 wakeup_preempt_scx 没有调用 game_opt preempt hook"
             exit 1
           }
+          # 5049 单变量 H2：ext 内的 RT 音频/BT 线程仍走 BPF，但 game_opt
+          # critical_task 不含音频 tid；wakeup_preempt_scx 必须恢复 core RT
+          # 的唤醒抢占（rt_prio && prio < curr->prio -> resched_curr），
+          # 且不能退回 5046 的 prio>=MAX_RT_PRIO 全 RT 豁免（会 stall）。
+          grep -Fq 'if (!preempt && rt_prio(p->prio) && p->prio < rq->curr->prio)' kernel/sched/ext.c || {
+            echo "::error::ext.c 的 wakeup_preempt_scx 缺少 RT 唤醒抢占回退"
+            exit 1
+          }
+          grep -Fq 'RT wakeup preempt' kernel/sched/ext.c || {
+            echo "::error::ext.c 缺少 RT wakeup preempt 运行时观测日志"
+            exit 1
+          }
+          grep -Fq 'hb_task_should_scx(policy) && prio > 10' \
+            drivers/oplus/sched_ext/hmbird_II/hmbird_II.c || {
+            echo "::error::hmbird_II 的 task_should_scx 被改成了 5046 的全 RT 豁免"
+            exit 1
+          }
           # CRC 必须等于原厂 game_opt.ko __versions 里的值（vmlinux 与最终 Image）。
           python3 "$GITHUB_WORKSPACE/tools/walt/align_export_crc.py" \
             --vmlinux out/vmlinux \

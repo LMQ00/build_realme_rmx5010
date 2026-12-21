@@ -130,6 +130,17 @@ class Hmbird17SysctlTests(unittest.TestCase):
         self.assertNotIn("/* The OPLUS sched_assist module is not part of the "
                          "6.6 backport. */", self.kfunc)
 
+    def test_ext_wakeup_preempt_restores_rt_without_class_exemption(self):
+        ext = read("patch/sched_ext/core/ext.c")
+        self.assertIn("trace_android_vh_check_preempt_curr_scx(rq, p, wake_flags, &preempt)",
+                      ext)
+        self.assertIn("if (!preempt && rt_prio(p->prio) && p->prio < rq->curr->prio)", ext)
+        self.assertIn("RT wakeup preempt", ext)
+        # 5049 只恢复 ext 内 RT 唤醒抢占，不改变 RT 任务的 sched_class。
+        self.assertIn("if (hb_task_should_scx(policy) && prio > 10)", self.iic)
+        self.assertNotIn("prio >= MAX_RT_PRIO && hb_task_should_scx", self.iic)
+        self.assertIn("resched_curr(rq);", ext)
+
     def test_sha_manifests_cover_changed_sources(self):
         for root in ("patch/sched_ext", "patch/walt612"):
             manifest = read(root + "/SHA256SUMS")
