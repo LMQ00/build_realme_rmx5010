@@ -770,10 +770,15 @@ task*、hb_sched_switch 是 bool+4 参），说明该检查不是只查名字。
 - 5044 基线长 attach 约 105s 后仍会触发 `runnable task stall`（victim 为
   netd binder 线程）；5048 只做 UX 状态读取这个变量后，用户真机 6m07s
   连续 attach 未复现 stall，但 HAL write timeout/电流音仍在；5049 在
-  `wakeup_preempt_scx()` 增加 ext 内 RT 线程唤醒抢占回退（H2），不改
-  sched_class、不重复 5046 全 RT 豁免；是否消除 HAL timeout/电流音及
-  是否仍无 stall 需真机单变量验收（建议先长 attach，再游戏+蓝牙听感与
-  dmesg/logcat 对照）。
+  `wakeup_preempt_scx()` 增加 ext 内 RT 线程唤醒抢占回退（H2），真机
+  14min attach 无 stall、路径已触发但 HAL timeout 未减少；5050 在
+  `do_enqueue_task()` 对 ext 内 RT 任务直接走目标 rq 的 local DSQ
+  （`hmbird_rt_enqueue_local()`：唤醒/put_prev 一律按 rtprio 升序插入
+  local DSQ、同 prio 保持 FIFO，4ms slice、清当前 slice 立即抢占
+  CFS/低优 RT），绕过 BPF 全局 RT DSQ 排队；不改 sched_class、
+  不重复 5046 全 RT 豁免；5049 的首次日志改为累计计数限频日志。是否
+  消除 HAL timeout/电流音及是否仍无 stall 需真机单变量验收（建议先长
+  attach，再游戏+蓝牙听感与 dmesg/logcat 对照）。
 
 ### 5.12 game_opt 所需 tracepoint 与 /proc/game_opt 恢复（2026-12-16）
 
@@ -798,8 +803,11 @@ gameopt 侧立即发 type=2 退出（非 5s 看门狗），`/proc/game_opt/cpu_m
   `wakeup_preempt_scx()` 询问 `preempt` 并 `resched_curr(rq)`；未加载
   game_opt 时 tracepoint 静态键关闭。5049 另在 `wakeup_preempt_scx()`
   增加 `!preempt && rt_prio(p->prio) && p->prio < rq->curr->prio` 时
-  `resched_curr(rq)` 的 core RT 唤醒抢占回退（首次触发打印
+  `resched_curr(rq)` 的 core RT 唤醒抢占回退（打印
   `sched_ext: RT wakeup preempt ...`），不改变 RT 任务 sched_class。
+  5050 进一步在 `do_enqueue_task()` 对 `rt_prio(p->prio)` 直接调用
+  `hmbird_rt_enqueue_local()` 进 local DSQ 并立即抢占 CFS（4ms slice，
+  按 rtprio 排序），仍保持 ext class；RT 日志改为首次+每 5s 限频累计计数。
 - `patch/sched_ext/vendor_gameopt_crc.tsv`：记录原厂 game_opt.ko `__versions`
   的期望 CRC：两个 game_opt tracepoint 为 `0x76ea25e7`/`0x890e50b1`，
   已存在的 lpm hook 为 `0xe6d5ecb8`。本树 genksyms 对前两个算出

@@ -1344,6 +1344,59 @@ static bool scx_rq_online(struct rq *rq)
 	return likely((rq->scx.flags & SCX_RQ_ONLINE) && cpu_active(cpu_of(rq)));
 }
 
+/*
+ * 5050: ext 内的 RT(FIFO) 音频/BT/HAL 线程不进入 BPF 的全局 RT DSQ，
+ * 直接按 rtprio 插入目标 rq 的 local DSQ，并立即抢占 ext 的 CFS/低优 RT
+ * 任务。sched_class 仍是 ext（不是 5046 式 RT 豁免），BPF 的 select_cpu/
+ * runnable/running/stopping/tick 回调仍照常运行；只是不再为 RT 任务走
+ * 全局 DSQ 的排队与 ops.dispatch 拉取，避免 HAL writer/rt3 等 50-125ms
+ * 的 runqueue wait。slice 用与 BPF 一致的 4ms，保证 RT 线程间可轮转。
+ */
+static void hmbird_rt_enqueue_local(struct rq *rq, struct task_struct *p)
+{
+	struct scx_dispatch_q *dsq = &rq->scx.local_dsq;
+	struct list_head *pos;
+	bool preempt = false;
+
+	lockdep_assert_rq_held(rq);
+	WARN_ON_ONCE(p->scx.dsq || !list_empty(&p->scx.dsq_list.node));
+	WARN_ON_ONCE((p->scx.dsq_flags & SCX_TASK_DSQ_ON_PRIQ) ||
+		     !RB_EMPTY_NODE(&p->scx.dsq_priq));
+	WARN_ON_ONCE(!RB_EMPTY_ROOT(&dsq->priq));
+
+	touch_core_sched(rq, p);
+
+	/*
+	 * 唤醒、迁移和 put_prev 重入队都必须按 rtprio 升序插入：插到第一个
+	 * 更低优先级任务之前；同优先级用严格 > 比较，插在同 prio 之后保持
+	 * FIFO/轮转。put_prev 前 balance_one 可能已把 CFS/低优任务放进
+	 * local DSQ，若把重入队的 RT 任务无条件放到绝对队尾会优先级反转。
+	 */
+	list_for_each(pos, &dsq->list) {
+		struct task_struct *t = list_entry(pos, struct task_struct,
+						   scx.dsq_list.node);
+		if (t->prio > p->prio)
+			break;
+	}
+
+	list_add_tail(&p->scx.dsq_list.node, pos);
+	dsq->seq++;
+	p->scx.dsq_seq = dsq->seq;
+	dsq_mod_nr(dsq, 1);
+	p->scx.dsq = dsq;
+	p->scx.ddsp_dsq_id = SCX_DSQ_INVALID;
+	p->scx.ddsp_enq_flags = 0;
+	p->scx.slice = 4000000ULL;
+
+	if (p != rq->curr && rq->curr->sched_class == &ext_sched_class &&
+	    p->prio < rq->curr->prio) {
+		rq->curr->scx.slice = 0;
+		preempt = true;
+	}
+	if (preempt || sched_class_above(&ext_sched_class, rq->curr->sched_class))
+		resched_curr(rq);
+}
+
 static void do_enqueue_task(struct rq *rq, struct task_struct *p, u64 enq_flags,
 			    int sticky_cpu)
 {
@@ -1369,6 +1422,12 @@ static void do_enqueue_task(struct rq *rq, struct task_struct *p, u64 enq_flags,
 
 	if (p->scx.ddsp_dsq_id != SCX_DSQ_INVALID)
 		goto direct;
+
+	/* 5050: RT 任务直接走 local DSQ，绕过 BPF 全局 RT DSQ 排队。 */
+	if (rt_prio(p->prio)) {
+		hmbird_rt_enqueue_local(rq, p);
+		return;
+	}
 
 	/* see %SCX_OPS_ENQ_EXITING */
 	if (!static_branch_unlikely(&scx_ops_enq_exiting) &&
@@ -3269,6 +3328,23 @@ static void switched_from_scx(struct rq *rq, struct task_struct *p)
 	scx_ops_disable_task(p);
 }
 
+static atomic64_t scx_rt_preempt_count = ATOMIC64_INIT(0);
+static unsigned long scx_rt_preempt_last_print;
+
+static void scx_rt_preempt_log(struct task_struct *p, struct rq *rq)
+{
+	u64 count = atomic64_inc_return(&scx_rt_preempt_count);
+	unsigned long now = jiffies;
+
+	if (count == 1 ||
+	    time_after_eq(now, READ_ONCE(scx_rt_preempt_last_print) + 5 * HZ)) {
+		WRITE_ONCE(scx_rt_preempt_last_print, now);
+		pr_info("sched_ext: RT wakeup preempt #%llu %s[%d] prio=%d over %s[%d] prio=%d\n",
+			count, p->comm, p->pid, p->prio,
+			rq->curr->comm, rq->curr->pid, rq->curr->prio);
+	}
+}
+
 static void wakeup_preempt_scx(struct rq *rq, struct task_struct *p, int wake_flags)
 {
 	int preempt = 0;
@@ -3293,12 +3369,8 @@ static void wakeup_preempt_scx(struct rq *rq, struct task_struct *p, int wake_fl
 	 * runnable/DSQ 记账变化）。
 	 */
 	if (!preempt && rt_prio(p->prio) && p->prio < rq->curr->prio) {
-		if (unlikely(p->prio < 100 && rq->curr->prio >= 100)) {
-			pr_info_once("sched_ext: RT wakeup preempt %s[%d] prio=%d over %s[%d] prio=%d\n",
-				     p->comm, p->pid, p->prio,
-				     rq->curr->comm, rq->curr->pid,
-				     rq->curr->prio);
-		}
+		if (unlikely(p->prio < 100 && rq->curr->prio >= 100))
+			scx_rt_preempt_log(p, rq);
 		resched_curr(rq);
 	}
 }

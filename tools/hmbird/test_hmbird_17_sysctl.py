@@ -141,6 +141,52 @@ class Hmbird17SysctlTests(unittest.TestCase):
         self.assertNotIn("prio >= MAX_RT_PRIO && hb_task_should_scx", self.iic)
         self.assertIn("resched_curr(rq);", ext)
 
+    def test_rt_enqueue_local_bypasses_bpf_dsq(self):
+        ext = read("patch/sched_ext/core/ext.c")
+        # 5050: ext 内 RT 任务直接按 rtprio 进 local DSQ，并立即抢占 CFS/低优 RT；
+        # 仍保留 ext sched_class（不是 5046 全 RT 豁免）。
+        self.assertIn("hmbird_rt_enqueue_local(rq, p);", ext)
+        self.assertIn("if (rt_prio(p->prio)) {", ext)
+        self.assertIn("p->scx.slice = 4000000ULL;", ext)
+        self.assertIn("rq->curr->scx.slice = 0;", ext)
+        self.assertIn("scx_rt_preempt_log(p, rq);", ext)
+        self.assertNotIn('pr_info_once("sched_ext: RT wakeup preempt', ext)
+        self.assertIn("if (hb_task_should_scx(policy) && prio > 10)", self.iic)
+        self.assertNotIn("prio >= MAX_RT_PRIO && hb_task_should_scx", self.iic)
+
+    def test_rt_local_dsq_keeps_priority_order(self):
+        ext = read("patch/sched_ext/core/ext.c")
+        seg = ext[ext.index("static void hmbird_rt_enqueue_local"):]
+        seg = seg[:seg.index("static void do_enqueue_task")]
+        # 插入点必须无条件按 prio 排序；put_prev 重入队不能走绝对队尾捷径，
+        # 否则 balance_one 已放入 local DSQ 的 CFS/低优任务会排在 RT 前面。
+        before_add = seg[:seg.index("list_add_tail(&p->scx.dsq_list.node, pos);")]
+        self.assertIn("if (t->prio > p->prio)", before_add)
+        self.assertNotIn("pos = &dsq->list;", before_add)
+        self.assertNotIn("p == rq->curr", before_add)
+
+        # 按源码中的比较式模拟 local DSQ 插入顺序：RT(96) 应排在 CFS(110)
+        # 和低优 RT(98) 之前；同 prio 的 RT(96) 应排在已排队 96 之后。
+        def insert(queue, name, prio):
+            pos = len(queue)
+            for i, (_, tprio) in enumerate(queue):
+                if tprio > prio:
+                    pos = i
+                    break
+            queue.insert(pos, (name, prio))
+            return queue
+
+        q = []
+        insert(q, "UnityMain-cfs", 110)
+        insert(q, "AudioOut_D-rt98", 98)
+        insert(q, "FastMixer-rt96", 96)       # put_prev/slice 到期重入队
+        self.assertEqual([n for n, _ in q],
+                         ["FastMixer-rt96", "AudioOut_D-rt98", "UnityMain-cfs"])
+        q = [("FastMixerA-rt96", 96), ("AudioOut_D-rt98", 98)]
+        insert(q, "HALwriter-rt96", 96)       # 同 prio 保持 FIFO
+        self.assertEqual([n for n, _ in q],
+                         ["FastMixerA-rt96", "HALwriter-rt96", "AudioOut_D-rt98"])
+
     def test_sha_manifests_cover_changed_sources(self):
         for root in ("patch/sched_ext", "patch/walt612"):
             manifest = read(root + "/SHA256SUMS")

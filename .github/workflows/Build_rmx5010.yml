@@ -1194,6 +1194,29 @@ jobs:
             echo "::error::ext.c 缺少 RT wakeup preempt 运行时观测日志"
             exit 1
           }
+          grep -Fq 'scx_rt_preempt_log(p, rq);' kernel/sched/ext.c || {
+            echo "::error::ext.c 的 RT wakeup preempt 日志未改为限频累加计数"
+            exit 1
+          }
+          # 5050 单变量 H2：RT 音频/BT/HAL 线程在 ext 内直接进目标 rq 的
+          # local DSQ（按 rtprio 排序 + 立即抢占 CFS），绕过 BPF 全局 RT DSQ
+          # 排队；仍保持 ext sched_class，不回退 5046 全 RT 豁免。
+          grep -Fq 'hmbird_rt_enqueue_local(rq, p);' kernel/sched/ext.c || {
+            echo "::error::ext.c 缺少 RT 任务 local DSQ 快速路径"
+            exit 1
+          }
+          grep -Fq 'p->scx.slice = 4000000ULL;' kernel/sched/ext.c || {
+            echo "::error::ext.c 的 RT local DSQ 缺少 4ms slice"
+            exit 1
+          }
+          grep -Fq 'if (t->prio > p->prio)' kernel/sched/ext.c || {
+            echo "::error::ext.c 的 RT local DSQ 缺少按 rtprio 排序插入"
+            exit 1
+          }
+          if grep -Fq 'pos = &dsq->list;' kernel/sched/ext.c; then
+            echo "::error::ext.c 的 RT local DSQ 不得把 put_prev 重入队放到绝对队尾"
+            exit 1
+          fi
           grep -Fq 'hb_task_should_scx(policy) && prio > 10' \
             drivers/oplus/sched_ext/hmbird_II/hmbird_II.c || {
             echo "::error::hmbird_II 的 task_should_scx 被改成了 5046 的全 RT 豁免"

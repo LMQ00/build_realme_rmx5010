@@ -450,6 +450,18 @@ balance 循环在 `scx_switched_all()` 时跳过 fair。idle-kick 的
   resched_curr(rq)`（并 `pr_info_once` 打出首次
   `sched_ext: RT wakeup preempt` 便于真机确认），**不改变 RT/BT 线程的
   sched_class**，不重复 5046 全 RT 豁免导致的 runnable/DSQ 记账变化。
+- 5050 单变量（H2 续）：5049 真机 14min attach 无 stall、RT wakeup preempt
+  路径已触发，但 HAL write timeout 未减少（output13 32–36ms，HAL writer/rt3
+  schedstat wait 最大 85–125ms）——RT 任务虽被唤醒抢占，仍要经 BPF 全局 RT
+  DSQ 排队/ops.dispatch 拉取。`do_enqueue_task()` 对 `rt_prio(p->prio)` 的 ext
+  任务改走 `hmbird_rt_enqueue_local()`：直接插入目标 rq 的 local DSQ（唤醒、
+  迁移和 put_prev 重入队都按 rtprio 升序插到第一个更低优先级任务前，同 prio
+  用严格 `>` 插在同 prio 之后保持 FIFO/轮转，避免 put_prev 前 balance_one
+  已放入的 CFS 任务造成优先级反转），slice=4ms；若当前是 ext 的 CFS/低优 RT（`p->prio
+  < rq->curr->prio`）则清当前 slice 并 `resched_curr()`。**不改 sched_class、
+  不把 RT/BT 排除出 ext**（避免 5046 式 runnable/DSQ 记账变化），BPF 的
+  select_cpu/runnable/running/stopping/tick 仍照常调用；5049 的
+  `pr_info_once` 改为累计计数限频日志（首次 + 每 5s 输出 `#count`）。
 - CRC：原厂 `oplus_bsp_game_opt.ko` 的 `__versions` 期望
   `__tracepoint_android_vh_scx_select_cpu_dfl=0x76ea25e7`、
   `__tracepoint_android_vh_check_preempt_curr_scx=0x890e50b1`；本树 genksyms
@@ -544,9 +556,11 @@ balance 循环在 `scx_switched_all()` 时跳过 fair。idle-kick 的
      6m07s 连续 attach 无 runnable task stall，但未消除 HAL write timeout；
      affinity/can_run_on/priq 等其余 17.0 hook 仍未接；
    - 5049 在 `wakeup_preempt_scx()` 恢复 ext 内 RT 线程的唤醒抢占（仅
-     `rt_prio && prio < curr->prio`），针对 5048 后仍存在的蓝牙电流音/
-     HAL write timeout（H2），不修改 RT 线程 sched_class；其余 5046 式
-     全 RT 豁免仍未启用；
+     `rt_prio && prio < curr->prio`）；5050 进一步让 ext 内 RT 任务在
+     `do_enqueue_task()` 直接进目标 rq 的 local DSQ（按 rtprio 排序、4ms
+     slice、清当前 slice 立即抢占），绕过 BPF 全局 RT DSQ 排队，针对 5048/5049
+     后仍存在的蓝牙电流音/HAL write timeout（H2），不修改 RT 线程
+     sched_class；其余 5046 式全 RT 豁免仍未启用；
    - `hb_bpf_locking_state_systrace_c()` 为空实现，systrace 里没有 lock 事件。
    `set_ttwu_callback` 由 `oplus_bsp_waker_identify.ko` 提供，找不到时
    critical task monitor 的 waker/wakee 计数关闭。频率调速器、CameraScene、
