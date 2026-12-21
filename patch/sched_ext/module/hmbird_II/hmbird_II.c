@@ -45,6 +45,13 @@ unsigned int hmbird_enable = 0;
 static unsigned long (*addr_kallsyms_lookup_name)(const char *name);
 LOOKUP_KERNEL_SYMBOL(kallsyms_lookup_name);
 
+void *hmbird_lookup_kernel_symbol(const char *name)
+{
+	if (!addr_kallsyms_lookup_name || !name)
+		return NULL;
+	return (void *)(unsigned long)addr_kallsyms_lookup_name(name);
+}
+
 struct sched_class *addr_stop_sched_class;
 struct sched_class *addr_dl_sched_class;
 struct sched_class *addr_rt_sched_class;

@@ -57,15 +57,83 @@ __bpf_kfunc u32 hb_bpf_get_tl_from_perf(unsigned int cpu, u32 perf)
 	return get_tl_from_perf(cpu, perf);
 }
 
-/* The OPLUS sched_assist module is not part of the 6.6 backport. */
+/*
+ * RMX5010 的原厂 oplus_bsp_sched_assist.ko 仍维护 UX 状态：
+ * task->android_oem_data1[0] (OTS_IDX=0) 指向 oplus_task_struct，
+ * ux_state/sub_ux_state 位于 +0x78/+0x7c。模块在 late_initcall 时
+ * sched_assist 还未加载，所以在 BPF ops.init (attach 时) 解析
+ * global_sched_assist_enabled 做与 stock 17.0 一致的开关门控。
+ */
+struct hmbird_oplus_ux_fields {
+	u8 pad[0x78];
+	u32 ux_state;
+	u32 sub_ux_state;
+};
+
+_Static_assert(offsetof(struct hmbird_oplus_ux_fields, ux_state) == 0x78,
+	       "oplus_task_struct.ux_state offset changed");
+_Static_assert(offsetof(struct hmbird_oplus_ux_fields, sub_ux_state) == 0x7c,
+	       "oplus_task_struct.sub_ux_state offset changed");
+
+static int *addr_global_sched_assist_enabled;
+
+static void hmbird_resolve_sched_assist_state(void)
+{
+	if (!addr_global_sched_assist_enabled)
+		addr_global_sched_assist_enabled = hmbird_lookup_kernel_symbol(
+			"global_sched_assist_enabled");
+}
+
+static inline bool hmbird_get_ux_fields(struct task_struct *p,
+					u32 *ux_state, u32 *sub_ux_state)
+{
+	void *ots;
+
+	if (!p)
+		return false;
+
+	ots = (void *)READ_ONCE(p->android_oem_data1[0]);
+	if (IS_ERR_OR_NULL(ots))
+		return false;
+
+	*ux_state = READ_ONCE(((struct hmbird_oplus_ux_fields *)ots)->ux_state);
+	*sub_ux_state = READ_ONCE(((struct hmbird_oplus_ux_fields *)ots)->sub_ux_state);
+	return true;
+}
+
 __bpf_kfunc bool hb_bpf_is_ux(struct task_struct *p)
 {
-	return false;
+	u32 ux_state, sub_ux_state, state;
+
+	if (!p || p->prio < 100 || p->prio >= 140)
+		return false;
+	if (!addr_global_sched_assist_enabled ||
+	    !READ_ONCE(*addr_global_sched_assist_enabled))
+		return false;
+	if (!hmbird_get_ux_fields(p, &ux_state, &sub_ux_state))
+		return false;
+
+	state = ux_state;
+	if (sub_ux_state & 0x17c0f)
+		state |= sub_ux_state;
+	return (state & 0x7c0f) != 0;
 }
 
 __bpf_kfunc int hb_bpf_get_ux_state(struct task_struct *p)
 {
-	return 0;
+	u32 ux_state, sub_ux_state, state, sub_state;
+
+	if (!hmbird_get_ux_fields(p, &ux_state, &sub_ux_state))
+		return 0;
+
+	state = ux_state & 0x17c0f;
+	sub_state = sub_ux_state & 0x7c0f;
+	if (sub_ux_state & 0x17c0f)
+		state = state | sub_state | 0x20000;
+	state |= ux_state & 0xff000000;
+	if (!(state & 0x7c0f))
+		return 0;
+	return state;
 }
 
 __bpf_kfunc bool hb_bpf_is_vip_mvp(struct task_struct *p)
@@ -297,6 +365,7 @@ __bpf_kfunc void hb_bpf_resched_curr(struct rq *rq)
 __bpf_kfunc void hb_bpf_hmbird_II_init_deinit(bool init)
 {
 	if (init) {
+		hmbird_resolve_sched_assist_state();
 		cpu_rq(0)->scx.flags |= SCX_RQ_BYPASS_HOOK;
 		hmbird_enable = HMBIRD_II_SCENE;
 	} else {

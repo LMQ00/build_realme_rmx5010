@@ -120,6 +120,16 @@ class Hmbird17SysctlTests(unittest.TestCase):
         script = read("patch/sched_ext/apply_sched_ext.sh")
         self.assertIn("lpm_disallow_hook.patch", script)
 
+    def test_ux_state_reads_vendor_oplus_task_struct(self):
+        self.assertIn("android_oem_data1[0]", self.kfunc)
+        self.assertIn("0x17c0f", self.kfunc)
+        self.assertIn("0x7c0f", self.kfunc)
+        self.assertIn("global_sched_assist_enabled", self.kfunc)
+        self.assertIn("hmbird_lookup_kernel_symbol", self.kfunc)
+        self.assertIn("void *hmbird_lookup_kernel_symbol", self.iic)
+        self.assertNotIn("/* The OPLUS sched_assist module is not part of the "
+                         "6.6 backport. */", self.kfunc)
+
     def test_sha_manifests_cover_changed_sources(self):
         for root in ("patch/sched_ext", "patch/walt612"):
             manifest = read(root + "/SHA256SUMS")

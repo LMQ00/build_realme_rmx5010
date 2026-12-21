@@ -1121,6 +1121,22 @@ jobs:
             echo "::error::hb_bpf_task_sched_prop 没把 game_opt critical thread 映射到 hmbird_II sched_prop"
             exit 1
           }
+          # UX 状态读取（单变量修复）：必须从 android_oem_data1[0] 的原厂
+          # oplus_task_struct(+0x78/+0x7c) 读取，并保留 stock 的
+          # global_sched_assist_enabled 门控；解析失败时安全退回 false/0。
+          for pat in 'android_oem_data1[0]' '0x17c0f' '0x7c0f' \
+                     'global_sched_assist_enabled' \
+                     'hmbird_lookup_kernel_symbol'; do
+            grep -Fq "$pat" drivers/oplus/sched_ext/hmbird_kfunc.c || {
+              echo "::error::hmbird_kfunc.c 缺少 UX 状态语义：$pat"
+              exit 1
+            }
+          done
+          grep -Fq 'hmbird_resolve_sched_assist_state();' \
+            drivers/oplus/sched_ext/hmbird_kfunc.c || {
+            echo "::error::hb_bpf_hmbird_II_init_deinit 没有在 attach 时解析 sched_assist 开关"
+            exit 1
+          }
           grep -Fq 'HMBIRD_CPUFREQ_HEAVY_BOOST_FLAG | HMBIRD_CPUFREQ_TOP_TASK_BOOST_FLAG' \
             drivers/oplus/sched_ext/hmbird_II/hmbird_II_freqgov.c || {
             echo "::error::heavy_boost 默认值没有同时打开 HEAVY/TOP_TASK boost"

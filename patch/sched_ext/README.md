@@ -163,9 +163,12 @@ Kbuild 以 `CONFIG_OPLUS_BSP_SCHED_EXT=y` 编进 vmlinux：
   否则 `hmbird_switch_t`/`meta_desc_t` 等类型与模块自带 minidump 定义冲突；
 - `get_oplus_ext_entity()` 改为取内嵌的 `p->scx.oplus`，不再依赖
   `oplus_task_struct`（6.6 里该结构没有 6.12 的 `cpus_mask_back/need_back`）；
-- 6.6 没有 `oplus sched_assist` 模块的符号：`hb_bpf_task_inlock`/
-  `hb_bpf_is_ux`/`hb_bpf_get_ux_state` 返回安全默认值，
-  `hb_tracing_mark_write()` 用 `trace_printk` 兜底；
+- 6.6 没有 `oplus sched_assist` 的导出符号：`hb_bpf_is_ux`/
+  `hb_bpf_get_ux_state` 直接读取 RMX5010 原厂 `oplus_task_struct`
+  （`task->android_oem_data1[0]`，+0x78/+0x7c）的 UX 状态，并在 BPF
+  ops.init 解析 `global_sched_assist_enabled` 做与 stock 一致的开关门控；
+  `hb_bpf_task_inlock` 仍返回 `false`，`hb_tracing_mark_write()` 用
+  `trace_printk` 兜底；
 - `set_ttwu_callback()` 改为 `symbol_get()` 运行时解析，模块不再对
   `oplus_bsp_waker_identify.ko` 产生链接依赖；
 - Kbuild 显式加 `-DCONFIG_OPLUS_SYSTEM_KERNEL_QCOM`：模块用这个配置区分
@@ -514,13 +517,15 @@ balance 循环在 `scx_switched_all()` 时跳过 fair。idle-kick 的
    `oplus_bsp_sched_ext.ko`，与内置实现不是同一份；原厂那份在 sched_ext
    内核上会因缺符号加载失败，不会和内置实现抢名字。如果它意外加载成功，
    `/proc/sys/hmbird_II` 和 governor 会冲突。
-3. **sched_assist 功能降级（行为差距）**：6.6 源码里没有 6.12 的
-   `oplus_task_struct`/sched_assist 实现，所以模块里三个 kfunc 固定返回
-   安全值：
-   - `hb_bpf_task_inlock()` → `false`：BPF 调度器无法识别锁保护中的任务，
+3. **sched_assist 功能降级（行为差距）**：RMX5010 原厂
+   `oplus_bsp_sched_assist.ko` 仍在运行并维护 `oplus_task_struct`，但 6.6
+   树没有它的可链接导出符号：
+   - `hb_bpf_task_inlock()` 仍 → `false`：BPF 调度器无法识别锁保护中的任务，
      “持锁任务优先/不迁移”一类策略不会生效；
-   - `hb_bpf_is_ux()` → `false`、`hb_bpf_get_ux_state()` → `0`：
-     UX/top-app 感知失效，依赖这些信号的提频/放置分支走默认路径；
+   - `hb_bpf_is_ux()` / `hb_bpf_get_ux_state()` 已按 stock 17.0 的位运算读取
+     `task->android_oem_data1[0]` 指向的 `oplus_task_struct` (+0x78/+0x7c)，
+     并在 BPF attach 时解析 `global_sched_assist_enabled` 门控；本次只改这
+     一个变量，affinity/can_run_on/priq 等其余 17.0 hook 仍未接；
    - `hb_bpf_locking_state_systrace_c()` 为空实现，systrace 里没有 lock 事件。
    `set_ttwu_callback` 由 `oplus_bsp_waker_identify.ko` 提供，找不到时
    critical task monitor 的 waker/wakee 计数关闭。频率调速器、CameraScene、

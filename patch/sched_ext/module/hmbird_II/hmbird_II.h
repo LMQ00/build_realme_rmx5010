@@ -184,6 +184,7 @@ extern unsigned int cfg_lpm_disallow_window_get(void);
 extern unsigned int get_hmbird_feature_param(unsigned int index);
 extern void hmbird_get_topapp_boost_tbl(int *nr_tbl, struct topapp_boost_ctl *tbl);
 extern bool hmbird_lpm_disallowed_time(int cpu);
+extern void *hmbird_lookup_kernel_symbol(const char *name);
 
 static inline void hmbird_sched_prop_set_prefer_cluster(struct task_struct *p,
 					unsigned int clusters, bool set)

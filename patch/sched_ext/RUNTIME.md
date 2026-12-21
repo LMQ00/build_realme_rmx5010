@@ -247,7 +247,7 @@ libbpf 又报了别的 struct_ops 成员缺失（按同样方法看 run.log）�
 |---|---|---|
 | `hb_bpf_cfg_busy_pct_get` | 读全局 `hb_busy_pct`（默认 100） | 新 sysctl `/proc/sys/hmbird_II/busy_pct` |
 | `hb_bpf_cfg_hmbird_feat_get` | 读全局 `hb_hmbird_feat`（默认 0） | 新 sysctl `/proc/sys/hmbird_II/feature` |
-| `hb_bpf_task_prio_type` | 按 sched_class + `p->prio < MAX_RT_PRIO` + ux/vip 返回 0/1/2/3/4/7/8 | ux/vip 仍是 6.6 的安全桩，5/6/9/10 不会出现 |
+| `hb_bpf_task_prio_type` | 按 sched_class + `p->prio < MAX_RT_PRIO` + ux/vip 返回 0/1/2/3/4/7/8/9/10/11 | ux 读原厂 `oplus_task_struct`（+0x78/+0x7c，`global_sched_assist_enabled` 门控）；vip 仍为安全桩 |
 | `hb_bpf_get_topapp_boost_tbl` | 加锁拷贝 0..2 条表项；表由 `/proc/sys/hmbird_II/topapp_boost` 写入 | 2026-12-15 起已接真实 sysctl，不再是恒空 |
 | `hb_bpf_get_hmbird_feature_param` | 读 `preempt_protect_threshold`（默认 100000，范围 0..1000000） | 由 `hmbird_feature_ctl_params/preempt_protect_threshold` 写入并触发 trace |
 | `hb_bpf_get_allow_mask` | 返回 mask_type 0/1/2；prefer_cluster / taskset_affinity 写 affinity_mask | setaffinity 的 mask1 路径未接（见 5.11 残留限制） |
@@ -767,6 +767,10 @@ task*、hb_sched_switch 是 bool+4 参），说明该检查不是只查名字。
   窗口剩余时间不外传）。
 - sysctl 的 scene conflict 路径只告警并跳过（不覆盖 CameraScene 的 bit62），
   未复刻 stock KO 的“clear scene”特殊写法。
+- 5044 基线长 attach 约 105s 后仍会触发 `runnable task stall`（victim 为
+  netd binder 线程），本提交只做 UX 状态读取这一个变量的修复，未改
+  runnable/DSQ/watchdog 记账；对照 6.12 upstream 的 watchdog/balance/
+  consume 记账代码与本回移一致，长 attach 根因仍未定，必须上机单变量验证。
 
 ### 5.12 game_opt 所需 tracepoint 与 /proc/game_opt 恢复（2026-12-16）
 
